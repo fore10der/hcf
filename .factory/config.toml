@@ -8,7 +8,7 @@ base_branch = "main"
 [executor]
 # Command run unattended inside the task worktree. It receives the full
 # implementation specification on stdin and via $FACTORY_SPEC_PATH.
-command = "claude -p --dangerously-skip-permissions"
+command = "omp --model=local-llm/qfn3.8"
 timeout_seconds = 3600
 # Credentials are read from the environment, never stored here in plaintext.
 # [executor.env]
