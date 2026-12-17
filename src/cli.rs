@@ -262,6 +262,7 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "branch": t.branch, "commit": t.commit,
             "workspace_path": t.workspace_path,
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
+            "executor_output_tail": t.executor_output_tail,
             "events": events,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
@@ -303,6 +304,12 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
                     println!("  [{}] {cmd}", if ok { "PASS" } else { "FAIL" });
                 }
             }
+        }
+    }
+    if let Some(tail) = &t.executor_output_tail {
+        println!("executor output (tail):");
+        for line in tail.lines() {
+            println!("  {line}");
         }
     }
     println!("specification:");

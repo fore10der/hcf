@@ -52,7 +52,7 @@ git status --short          # note your dirty state; it stays untouched
 
    factory show TASK-001
    # branch:      factory/TASK-001-add-dark-mode
-   # commit:      9f3c1ab factory(TASK-001): Add dark mode
+   # commit:      9f3c1ab
    # validation:
    #   [PASS] npm run typecheck
    #   [PASS] npm test

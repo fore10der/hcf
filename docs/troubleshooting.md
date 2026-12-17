@@ -68,8 +68,9 @@ the agent exited early.
 ### 12. Task fails at `validation`
 
 Executor succeeded; one of the configured `[validation] commands` exited
-non-zero. `factory show <TASK>` lists each command with PASS/FAIL and exit
-code. The worktree is retained at the path shown as `workspace:`.
+non-zero. `factory show <TASK>` lists each command with PASS/FAIL (exit
+codes are in `factory show --json`). The worktree is retained at the path
+shown as `workspace:`.
 
 ### 13. Task fails at `commit_creation`
 

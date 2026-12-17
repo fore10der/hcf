@@ -36,7 +36,7 @@ outcome, submitted_at.
 ### `factory show <task> [--json]`
 
 Full detail: specification, state, timestamps, failure stage/detail, branch
-and commit refs, validation results, workspace path.
+and commit refs, validation results, executor output tail, workspace path.
 
 ### `factory remove <task>`
 
@@ -46,7 +46,7 @@ a running or finished task exits 2.
 ### `factory history <task>`
 
 Chronological event log (submitted, claimed, workspace_created,
-executor_finished, validation, result_*, delivered, …).
+executor_finished, result_*, delivered, …).
 
 ### `factory worker [--poll-seconds <n>]`
 
