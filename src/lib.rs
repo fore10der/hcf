@@ -1,0 +1,22 @@
+//! Code Factory: from feature discussion to unattended implementation.
+//!
+//! Modular monolith shared by the `factory` CLI, the stdio MCP server and
+//! the background worker. Task lifecycle (storage + orchestrator) is
+//! independent of transport (cli/mcp) and of the executor implementation
+//! (executor trait), per R3.
+pub mod cli;
+pub mod config;
+pub mod error;
+pub mod executor;
+pub mod git;
+pub mod mcp;
+pub mod orchestrator;
+pub mod paths;
+pub mod projects;
+pub mod service;
+pub mod storage;
+pub mod task;
+pub mod validation;
+pub mod worker;
+
+pub use error::{FactoryError, Result};

@@ -1,0 +1,166 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FactoryError, Result};
+
+/// Persistent task states (R19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Queued,
+    Running,
+    Validating,
+    Completed,
+    Failed,
+    Withdrawn,
+    /// Terminal marker reached after a result state has been fully recorded.
+    Terminal,
+}
+
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Queued => "queued",
+            TaskState::Running => "running",
+            TaskState::Validating => "validating",
+            TaskState::Completed => "completed",
+            TaskState::Failed => "failed",
+            TaskState::Withdrawn => "withdrawn",
+            TaskState::Terminal => "terminal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "queued" => Ok(TaskState::Queued),
+            "running" => Ok(TaskState::Running),
+            "validating" => Ok(TaskState::Validating),
+            "completed" => Ok(TaskState::Completed),
+            "failed" => Ok(TaskState::Failed),
+            "withdrawn" => Ok(TaskState::Withdrawn),
+            "terminal" => Ok(TaskState::Terminal),
+            other => Err(FactoryError::user(format!("unknown task state '{other}'"))),
+        }
+    }
+
+    /// Allowed next states per the R19 transition table.
+    pub fn allowed_next(self) -> &'static [TaskState] {
+        match self {
+            TaskState::Queued => &[TaskState::Running, TaskState::Withdrawn],
+            TaskState::Running => &[TaskState::Validating, TaskState::Failed],
+            TaskState::Validating => &[TaskState::Completed, TaskState::Failed],
+            TaskState::Completed | TaskState::Failed | TaskState::Withdrawn => {
+                &[TaskState::Terminal]
+            }
+            TaskState::Terminal => &[],
+        }
+    }
+
+    pub fn can_transition(self, to: TaskState) -> bool {
+        self.allowed_next().contains(&to)
+    }
+
+    /// States where a worker may claim the task.
+    pub fn is_claimable(self) -> bool {
+        matches!(self, TaskState::Queued)
+    }
+
+    /// Result states that transition to Terminal once final evidence is stored.
+    pub fn is_result(self) -> bool {
+        matches!(
+            self,
+            TaskState::Completed | TaskState::Failed | TaskState::Withdrawn
+        )
+    }
+}
+
+/// Execution stages whose failure marks the task failed (R34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    WorkspaceCreation,
+    ExecutorStartup,
+    Execution,
+    PermissionEnforcement,
+    ExecutionTimeout,
+    Validation,
+    ChangeVerification,
+    CommitCreation,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::WorkspaceCreation => "workspace_creation",
+            Stage::ExecutorStartup => "executor_startup",
+            Stage::Execution => "execution",
+            Stage::PermissionEnforcement => "permission_enforcement",
+            Stage::ExecutionTimeout => "execution_timeout",
+            Stage::Validation => "validation",
+            Stage::ChangeVerification => "change_verification",
+            Stage::CommitCreation => "commit_creation",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "workspace_creation" => Some(Stage::WorkspaceCreation),
+            "executor_startup" => Some(Stage::ExecutorStartup),
+            "execution" => Some(Stage::Execution),
+            "permission_enforcement" => Some(Stage::PermissionEnforcement),
+            "execution_timeout" => Some(Stage::ExecutionTimeout),
+            "validation" => Some(Stage::Validation),
+            "change_verification" => Some(Stage::ChangeVerification),
+            "commit_creation" => Some(Stage::CommitCreation),
+            _ => None,
+        }
+    }
+}
+
+/// Validate a state transition, failing on anything outside the R19 table.
+pub fn check_transition(from: TaskState, to: TaskState) -> Result<()> {
+    if from.can_transition(to) {
+        Ok(())
+    } else {
+        Err(FactoryError::user(format!(
+            "invalid task state transition {} -> {}",
+            from.as_str(),
+            to.as_str()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_table() {
+        assert!(TaskState::Queued.can_transition(TaskState::Running));
+        assert!(TaskState::Queued.can_transition(TaskState::Withdrawn));
+        assert!(!TaskState::Queued.can_transition(TaskState::Completed));
+        assert!(TaskState::Running.can_transition(TaskState::Validating));
+        assert!(TaskState::Running.can_transition(TaskState::Failed));
+        assert!(!TaskState::Running.can_transition(TaskState::Withdrawn));
+        assert!(TaskState::Validating.can_transition(TaskState::Completed));
+        assert!(TaskState::Validating.can_transition(TaskState::Failed));
+        assert!(TaskState::Completed.can_transition(TaskState::Terminal));
+        assert!(TaskState::Failed.can_transition(TaskState::Terminal));
+        assert!(TaskState::Withdrawn.can_transition(TaskState::Terminal));
+        assert!(TaskState::Terminal.allowed_next().is_empty());
+    }
+
+    #[test]
+    fn state_roundtrip() {
+        for s in [
+            TaskState::Queued,
+            TaskState::Running,
+            TaskState::Validating,
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Withdrawn,
+            TaskState::Terminal,
+        ] {
+            assert_eq!(TaskState::parse(s.as_str()).unwrap(), s);
+        }
+    }
+}
