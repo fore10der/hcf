@@ -1,0 +1,26 @@
+# Code Factory project configuration
+# Documentation: docs/project-setup.md
+
+[project]
+name = "hcf"
+base_branch = "main"
+
+[executor]
+# Command run unattended inside the task worktree. It receives the full
+# implementation specification on stdin and via $FACTORY_SPEC_PATH.
+command = "claude -p --dangerously-skip-permissions"
+timeout_seconds = 3600
+# Credentials are read from the environment, never stored here in plaintext.
+# [executor.env]
+# PATH_EXTRA = "/opt/homebrew/bin"
+
+[validation]
+commands = [
+    "npm run typecheck",
+    "npm test",
+]
+
+[permissions]
+# Recognised operations: file_write, git_read, git_commit, network, subprocess.
+# Operations outside this list fail execution without interactive prompting.
+allow = ["file_write", "git_read", "git_commit"]
