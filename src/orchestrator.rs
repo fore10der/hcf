@@ -309,12 +309,6 @@ impl Orchestrator {
         detail: &str,
         evidence: Option<TaskEvidence>,
     ) -> Result<()> {
-        let current = self.store.get_task(id).await?;
-        let from = current.map(|t| t.state).unwrap_or(TaskState::Running);
-        if matches!(from, TaskState::Running | TaskState::Validating) {
-            // transition may race with withdraw; ignore if already terminal
-            let _ = self.store.transition(id, from, TaskState::Failed, Some(detail)).await;
-        }
         self.store
             .finish(id, TaskState::Failed, Some("failed"), Some((stage, detail)), evidence.as_ref())
             .await

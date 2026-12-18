@@ -96,6 +96,17 @@ pub enum Commands {
         #[command(subcommand)]
         action: SecretsAction,
     },
+    /// Manage outbound notifications
+    Notifications {
+        #[command(subcommand)]
+        action: NotificationsAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum NotificationsAction {
+    /// Send a test Telegram message using the configured chat and credentials
+    Test,
 }
 
 #[derive(Subcommand)]
@@ -147,6 +158,7 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::Mcp => cmd_mcp().await,
         Commands::Service { action } => cmd_service(action),
         Commands::Secrets { action } => cmd_secrets(action),
+        Commands::Notifications { action } => cmd_notifications(action).await,
     }
 }
 
@@ -578,6 +590,19 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             } else {
                 println!("secret '{name}' was not present in native credential storage");
             }
+        }
+    }
+    Ok(exit_ok())
+}
+
+async fn cmd_notifications(action: NotificationsAction) -> Result<std::process::ExitCode> {
+    match action {
+        NotificationsAction::Test => {
+            let credentials = NativeCredentialStore;
+            let sender = crate::notifications::HttpTelegramSender::new();
+            let chat_id =
+                crate::notifications::run_test_notification(&credentials, &sender).await?;
+            println!("test notification sent to chat {chat_id}");
         }
     }
     Ok(exit_ok())

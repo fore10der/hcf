@@ -1,13 +1,23 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{FactoryError, Result};
 use crate::task::{Stage, TaskState};
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub fn now_iso_millis() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub fn now_iso_millis_plus(delay: std::time::Duration) -> String {
+    let chrono_delay =
+        chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(3600));
+    (Utc::now() + chrono_delay).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -62,9 +72,25 @@ pub struct TaskEvent {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub task_id: String,
+    pub project_id: Option<String>,
+    pub event: String,
+    pub message: String,
+    pub status: String,
+    pub attempts: i64,
+    pub next_attempt_at: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    machine_config_path: Option<PathBuf>,
 }
 
 const MIGRATION_V1: &str = r#"
@@ -107,7 +133,26 @@ CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
 "#;
 
-const SCHEMA_VERSION: i64 = 1;
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS notifications (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    project_id      TEXT,
+    event           TEXT NOT NULL,
+    message         TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_attempt_at TEXT,
+    last_error      TEXT,
+    created_at      TEXT NOT NULL,
+    delivered_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_due
+    ON notifications(status, next_attempt_at);
+"#;
+
+const SCHEMA_VERSION: i64 = 2;
 
 impl Store {
     pub fn pool(&self) -> &sqlx::SqlitePool {
@@ -126,9 +171,18 @@ impl Store {
             .max_connections(4)
             .connect_with(opts)
             .await?;
-        let store = Store { pool };
+        let store = Store {
+            pool,
+            machine_config_path: None,
+        };
         store.migrate().await?;
         Ok(store)
+    }
+
+    /// Test/alternate machine configuration path; defaults to FACTORY_HOME.
+    pub fn with_machine_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.machine_config_path = Some(path.into());
+        self
     }
 
     async fn migrate(&self) -> Result<()> {
@@ -146,40 +200,45 @@ impl Store {
             sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM schema_version")
                 .fetch_one(&self.pool)
                 .await?;
-        match current {
-            0 => {
-                let mut tx = self.pool.begin().await?;
-                // sqlx prepares one statement at a time; run each DDL
-                // statement of the migration separately.
-                for stmt in MIGRATION_V1.split(';') {
-                    if !stmt.trim().is_empty() {
-                        sqlx::query(stmt).execute(&mut *tx).await?;
-                    }
-                }
-                sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
-                    .bind(SCHEMA_VERSION)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                tracing::info!("initialized schema version {SCHEMA_VERSION}");
-            }
-            v if v > SCHEMA_VERSION => {
-                return Err(FactoryError::user(format!(
-                    "database schema version {v} is newer than this application supports ({SCHEMA_VERSION}); update the factory executable"
-                )));
-            }
-            v if v < SCHEMA_VERSION => {
-                // Future incremental migrations land here (R5).
-                let mut tx = self.pool.begin().await?;
-                sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
-                    .bind(SCHEMA_VERSION)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                tracing::info!("migrated schema {v} -> {SCHEMA_VERSION}");
-            }
-            _ => {}
+        if current > SCHEMA_VERSION {
+            return Err(FactoryError::user(format!(
+                "database schema version {current} is newer than this application supports ({SCHEMA_VERSION}); update the factory executable"
+            )));
         }
+        let mut version = current;
+        if version < 1 {
+            let mut tx = self.pool.begin().await?;
+            // sqlx prepares one statement at a time; run each DDL
+            // statement of the migration separately.
+            for stmt in MIGRATION_V1.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(1_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("initialized schema version 1");
+            version = 1;
+        }
+        if version < 2 {
+            let mut tx = self.pool.begin().await?;
+            for stmt in MIGRATION_V2.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(2_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 2");
+            version = 2;
+        }
+        let _ = version;
         Ok(())
     }
 
@@ -414,6 +473,8 @@ impl Store {
             .bind(&at)
             .execute(&mut *tx)
             .await?;
+        Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), &row.id, "running")
+            .await?;
         tx.commit().await?;
         let mut rec = row.into_record();
         rec.state = TaskState::Running;
@@ -459,6 +520,14 @@ impl Store {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
+        let outcome: Option<String> = sqlx::query_scalar("SELECT outcome FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(event) = notification_event_for(to, outcome.as_deref()) {
+            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -513,6 +582,10 @@ impl Store {
         .bind(failure.map(|(s, d)| format!("{}: {}", s.as_str(), d)))
         .execute(&mut *tx)
         .await?;
+        if let Some(event) = notification_event_for(result, outcome) {
+            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+                .await?;
+        }
         tx.commit().await?;
         // Result states transition to Terminal once evidence is recorded.
         self.transition(id, result, TaskState::Terminal, None).await?;
@@ -568,15 +641,6 @@ impl Store {
         let mut interrupted = Vec::new();
         for row in rows {
             let rec = row.into_record();
-            let from = rec.state;
-            // Running -> Failed directly; Validating -> Failed.
-            self.transition(
-                &rec.id,
-                from,
-                TaskState::Failed,
-                Some("worker interrupted during execution"),
-            )
-            .await?;
             self.finish(
                 &rec.id,
                 TaskState::Failed,
@@ -607,6 +671,225 @@ impl Store {
     pub async fn set_validating(&self, id: &str) -> Result<()> {
         self.transition(id, TaskState::Running, TaskState::Validating, None)
             .await
+    }
+
+    // ----- notification outbox -----
+
+    /// Insert one pending notification into the outbox within `tx`, when
+    /// machine-wide Telegram notifications are enabled for this event.
+    ///
+    /// The caller owns the transaction, so the task state update and the
+    /// outbox row commit or roll back together (transactional outbox).
+    async fn enqueue_notification(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        config_path: Option<&Path>,
+        task_id: &str,
+        event: &str,
+    ) -> Result<()> {
+        let loaded = match config_path {
+            Some(path) => crate::secrets::MachineConfig::load_from(path),
+            None => crate::secrets::MachineConfig::load(),
+        };
+        let config = match loaded {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!("cannot load notification configuration: {e}");
+                return Ok(());
+            }
+        };
+        let telegram = config.notifications.telegram;
+        if !telegram.enabled || !telegram.event_enabled(event) {
+            return Ok(());
+        }
+        let Some(row) = sqlx::query_as::<_, NotificationTaskRow>(
+            "SELECT t.id, t.project_id, t.title, COALESCE(p.name, t.project_id) AS project_name,
+                    t.started_at, t.finished_at, t.failure_stage, t.failure_detail,
+                    t.branch, t.commit_ref
+             FROM tasks t
+             LEFT JOIN projects p ON p.id = t.project_id
+             WHERE t.id = ?",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(());
+        };
+        let duration_secs = match (&row.started_at, &row.finished_at) {
+            (Some(start), Some(end)) => Some((parse_ts(end) - parse_ts(start)).num_seconds()),
+            (Some(start), None) if event != "running" => {
+                Some((Utc::now() - parse_ts(start)).num_seconds())
+            }
+            _ => None,
+        };
+        let message = crate::notifications::format_message(&crate::notifications::NotificationDetails {
+            event,
+            project: &row.project_name,
+            task_id: &row.id,
+            title: &row.title,
+            branch: row.branch.as_deref(),
+            duration_secs,
+            commit: row.commit_ref.as_deref(),
+            failure_stage: row.failure_stage.as_deref(),
+            failure_reason: row.failure_detail.as_deref(),
+        });
+        let now = now_iso_millis();
+        sqlx::query(
+            "INSERT INTO notifications
+                (task_id, project_id, event, message, status, attempts, next_attempt_at, created_at)
+             VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+        )
+        .bind(task_id)
+        .bind(&row.project_id)
+        .bind(event)
+        .bind(&message)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Pending notifications whose retry time has arrived.
+    pub async fn due_notifications(&self, now: &str, limit: i64) -> Result<Vec<NotificationRecord>> {
+        let rows = sqlx::query_as::<_, NotificationRow>(
+            "SELECT id, task_id, project_id, event, message, status, attempts,
+                    next_attempt_at, last_error, created_at, delivered_at
+             FROM notifications
+             WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             ORDER BY id LIMIT ?",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(NotificationRow::into_record).collect())
+    }
+
+    /// List every outbox entry ordered by creation.
+    pub async fn list_notifications(&self) -> Result<Vec<NotificationRecord>> {
+        let rows = sqlx::query_as::<_, NotificationRow>(
+            "SELECT id, task_id, project_id, event, message, status, attempts,
+                    next_attempt_at, last_error, created_at, delivered_at
+             FROM notifications ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(NotificationRow::into_record).collect())
+    }
+
+    /// Mark a notification delivered after a successful Telegram request.
+    pub async fn complete_notification(&self, id: i64, attempts: i64) -> Result<()> {
+        let at = now_iso_millis();
+        sqlx::query(
+            "UPDATE notifications
+             SET status = 'delivered', attempts = ?, last_attempt_at = ?,
+                 delivered_at = ?, next_attempt_at = NULL, last_error = NULL
+             WHERE id = ?",
+        )
+        .bind(attempts)
+        .bind(&at)
+        .bind(&at)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record a failed delivery attempt. `next_attempt_at = None` marks the
+    /// notification permanently failed after the attempt limit.
+    pub async fn fail_notification(
+        &self,
+        id: i64,
+        attempts: i64,
+        next_attempt_at: Option<&str>,
+        error: &str,
+    ) -> Result<()> {
+        let at = now_iso_millis();
+        let status = if next_attempt_at.is_some() {
+            "pending"
+        } else {
+            "failed"
+        };
+        sqlx::query(
+            "UPDATE notifications
+             SET status = ?, attempts = ?, last_attempt_at = ?,
+                 next_attempt_at = ?, last_error = ?
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(attempts)
+        .bind(&at)
+        .bind(next_attempt_at)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+fn notification_event_for(to: TaskState, outcome: Option<&str>) -> Option<&'static str> {
+    match to {
+        TaskState::Queued | TaskState::Terminal => None,
+        TaskState::Running => Some("running"),
+        TaskState::Validating => Some("validating"),
+        TaskState::Completed => Some("completed"),
+        TaskState::Failed => {
+            if outcome == Some("interrupted") {
+                Some("interrupted")
+            } else {
+                Some("failed")
+            }
+        }
+        TaskState::Withdrawn => Some("withdrawn"),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct NotificationTaskRow {
+    id: String,
+    project_id: String,
+    title: String,
+    project_name: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    failure_stage: Option<String>,
+    failure_detail: Option<String>,
+    branch: Option<String>,
+    commit_ref: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct NotificationRow {
+    id: i64,
+    task_id: String,
+    project_id: Option<String>,
+    event: String,
+    message: String,
+    status: String,
+    attempts: i64,
+    next_attempt_at: Option<String>,
+    last_error: Option<String>,
+    created_at: String,
+    delivered_at: Option<String>,
+}
+
+impl NotificationRow {
+    fn into_record(self) -> NotificationRecord {
+        NotificationRecord {
+            id: self.id,
+            task_id: self.task_id,
+            project_id: self.project_id,
+            event: self.event,
+            message: self.message,
+            status: self.status,
+            attempts: self.attempts,
+            next_attempt_at: self.next_attempt_at,
+            last_error: self.last_error,
+            created_at: self.created_at,
+            delivered_at: self.delivered_at,
+        }
     }
 }
 

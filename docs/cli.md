@@ -96,6 +96,31 @@ configuration status and availability (`available`, `missing`,
 Delete the named entry from the OS native credential store. The machine
 allowlist is left unchanged.
 
+### `factory notifications test`
+
+Send a test Telegram message through the machine-wide configuration in
+`$FACTORY_HOME/config.toml` without executing a task. Exits 0 and prints the
+target chat ID on success; exits nonzero with a token-free diagnostic when
+notifications are disabled, credentials are missing, or Telegram rejects
+the request.
+
+Telegram settings are machine-wide, opt-in, and disabled by default:
+
+```toml
+[notifications.telegram]
+enabled = true
+chat_id = "123456789"
+events = ["running", "completed", "failed", "interrupted"]
+```
+
+Store the bot token with `factory secrets set telegram-bot-token`. The token
+is kept in native credential storage, never in TOML, SQLite, or logs, and is
+not part of the executor secret injection allowlist. Task transitions insert
+pending notifications into a transactional SQLite outbox; the worker's
+dispatcher delivers them with bounded retries (5 attempts, exponential
+backoff, Telegram rate-limit intervals respected) and resumes pending
+deliveries after a restart.
+
 ## Exit codes
 
 | Code | Meaning |

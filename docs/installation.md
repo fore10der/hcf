@@ -75,6 +75,31 @@ check them with `factory secrets list`. Any environment variable name is
 supported; none are injected unless listed in this machine-local file.
 Projects cannot grant themselves access to machine credentials.
 
+## Telegram notifications
+
+Optional outbound Telegram notifications are configured machine-wide in
+`$FACTORY_HOME/config.toml` and apply to every registered project:
+
+```toml
+[notifications.telegram]
+enabled = true
+chat_id = "123456789"
+events = ["running", "completed", "failed", "interrupted"]
+```
+
+Disabled by default; missing files or sections leave notifications off with
+no outbox rows, dispatcher, credential access, or HTTP traffic. Store the
+bot token in native credential storage:
+
+```sh
+factory secrets set telegram-bot-token
+factory notifications test
+```
+
+The token is never written to TOML, SQLite, or logs and is not injected into
+executors. Notification delivery runs asynchronously inside the background
+worker from the transactional SQLite outbox.
+
 Secrets are read from native storage immediately before each executor
 spawn, so rotating one with `factory secrets set` affects the next task
 without reinstalling or restarting the service. The worker's own

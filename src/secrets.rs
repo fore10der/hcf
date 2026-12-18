@@ -22,6 +22,8 @@ pub const KEYRING_SERVICE: &str = "com.codefactory.secrets";
 pub struct MachineConfig {
     #[serde(default)]
     pub secrets: SecretsSection,
+    #[serde(default)]
+    pub notifications: NotificationsSection,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -30,6 +32,73 @@ pub struct SecretsSection {
     /// Environment variable names injected into every Factory executor.
     #[serde(default)]
     pub inject: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsSection {
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+}
+
+pub const DEFAULT_TELEGRAM_EVENTS: [&str; 4] =
+    ["running", "completed", "failed", "interrupted"];
+
+fn default_telegram_events() -> Vec<String> {
+    DEFAULT_TELEGRAM_EVENTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn deserialize_chat_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ChatId {
+        Text(String),
+        Number(i64),
+    }
+    let value = Option::<ChatId>::deserialize(deserializer)?;
+    Ok(value.map(|id| match id {
+        ChatId::Text(text) => text,
+        ChatId::Number(number) => number.to_string(),
+    }))
+}
+
+/// Machine-wide Telegram notification settings.
+///
+/// Disabled by default; missing sections or files leave notifications off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_chat_id")]
+    pub chat_id: Option<String>,
+    #[serde(default = "default_telegram_events")]
+    pub events: Vec<String>,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chat_id: None,
+            events: default_telegram_events(),
+        }
+    }
+}
+
+impl TelegramConfig {
+    /// Whether a task lifecycle event matches the configured event list.
+    pub fn event_enabled(&self, event: &str) -> bool {
+        self.events
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(event))
+    }
 }
 
 impl MachineConfig {
@@ -420,5 +489,49 @@ mod tests {
         let (avail, detail) = availability(&store, "PRESENT");
         assert_eq!(avail, Availability::Unavailable);
         assert!(detail.unwrap().contains("PRESENT"));
+    }
+
+    #[test]
+    fn telegram_notifications_default_disabled_with_default_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = MachineConfig::load_from(&tmp.path().join("config.toml")).unwrap();
+        let telegram = cfg.notifications.telegram;
+        assert!(!telegram.enabled);
+        assert!(telegram.chat_id.is_none());
+        assert_eq!(
+            telegram.events,
+            vec!["running", "completed", "failed", "interrupted"]
+        );
+        for event in DEFAULT_TELEGRAM_EVENTS {
+            assert!(telegram.event_enabled(event));
+        }
+    }
+
+    #[test]
+    fn telegram_section_parses_and_event_filter_defaults_when_omitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[notifications.telegram]\nenabled = true\nchat_id = \"123456789\"\n",
+        )
+        .unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        let telegram = cfg.notifications.telegram;
+        assert!(telegram.enabled);
+        assert_eq!(telegram.chat_id.as_deref(), Some("123456789"));
+        assert!(telegram.event_enabled("running"));
+        assert!(telegram.event_enabled("interrupted"));
+
+        std::fs::write(
+            &path,
+            "[notifications.telegram]\nenabled = true\nchat_id = -100123\nevents = [\"failed\"]\n",
+        )
+        .unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        let telegram = cfg.notifications.telegram;
+        assert_eq!(telegram.chat_id.as_deref(), Some("-100123"));
+        assert!(telegram.event_enabled("failed"));
+        assert!(!telegram.event_enabled("completed"));
     }
 }

@@ -33,6 +33,22 @@ impl Worker {
                 t.id
             );
         }
+        let notification_config = match crate::secrets::MachineConfig::load() {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!("cannot load notification configuration: {e}");
+                crate::secrets::MachineConfig::default()
+            }
+        };
+        if notification_config.notifications.telegram.enabled {
+            let dispatch_shutdown = shutdown.resubscribe();
+            let dispatcher = crate::notifications::Dispatcher::new(store.clone());
+            tokio::spawn(async move {
+                if let Err(e) = dispatcher.run(dispatch_shutdown).await {
+                    tracing::error!("notification dispatcher stopped: {e}");
+                }
+            });
+        }
         tracing::info!(
             "worker started (poll interval {}s)",
             self.poll_interval.as_secs()
