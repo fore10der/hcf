@@ -335,6 +335,18 @@ impl Executor for CommandExecutor {
             command: config.executor.command.clone(),
             message: e.to_string(),
         })?;
+        // Publish the child pid (process-group leader, R30) so lifecycle
+        // commands can gracefully stop active execution; removed on exit.
+        let _pid_file = child.id().and_then(|pid| {
+            let pid_path = log_path.with_extension("pid");
+            match std::fs::write(&pid_path, pid.to_string()) {
+                Ok(()) => Some(PidFileGuard(pid_path)),
+                Err(e) => {
+                    tracing::debug!("cannot write pid file {}: {e}", pid_path.display());
+                    None
+                }
+            }
+        });
 
         // Feed the full prompt (ownership rules always prepended) on stdin,
         // then close it.
@@ -420,6 +432,15 @@ impl Executor for CommandExecutor {
                 })
             }
         }
+    }
+}
+
+/// Removes the executor pid file when the run ends.
+struct PidFileGuard(std::path::PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 

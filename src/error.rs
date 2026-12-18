@@ -39,6 +39,21 @@ pub enum FactoryError {
 
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+
+    #[error("cannot {action} task {task} in state {state}: {reason}")]
+    TaskActionRejected {
+        action: String,
+        task: String,
+        state: String,
+        reason: String,
+    },
+
+    #[error("task {task} changed concurrently (expected {expected}); {action} did not apply")]
+    TaskConflict {
+        action: String,
+        task: String,
+        expected: String,
+    },
 }
 
 impl FactoryError {

@@ -232,6 +232,9 @@ pub fn format_message(details: &NotificationDetails<'_>) -> String {
         "interrupted" => "⚠️ Task interrupted",
         "validating" => "🔎 Task validating",
         "withdrawn" => "↩️ Task withdrawn",
+        "paused" => "⏸️ Task paused",
+        "resumed" => "▶️ Task resumed",
+        "retried" => "🔁 Task retried",
         other => return format!("Task update: {other}"),
     };
     let mut lines = vec![

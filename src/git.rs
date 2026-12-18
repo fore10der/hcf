@@ -112,6 +112,29 @@ impl Git {
         Ok(())
     }
 
+    /// True when `path` is a registered worktree of the repository.
+    pub async fn worktree_registered(&self, repo: &Path, worktree: &Path) -> Result<bool> {
+        let out = self.list_worktrees(repo).await?;
+        let target = worktree.to_string_lossy().to_string();
+        Ok(out.lines().any(|line| {
+            line.strip_prefix("worktree ")
+                .map(|p| p.trim() == target.trim_end_matches('/'))
+                .unwrap_or(false)
+        }))
+    }
+
+    /// Drop stale worktree registrations whose directories are gone.
+    pub async fn prune_worktrees(&self, repo: &Path) -> Result<()> {
+        self.run(Some(repo), &["worktree", "prune"]).await?;
+        Ok(())
+    }
+
+    /// Force-delete a local branch (discard).
+    pub async fn delete_branch(&self, repo: &Path, branch: &str) -> Result<()> {
+        self.run(Some(repo), &["branch", "-D", branch]).await?;
+        Ok(())
+    }
+
     /// List porcelain worktree entries (for diagnostics).
     pub async fn list_worktrees(&self, repo: &Path) -> Result<String> {
         self.run(Some(repo), &["worktree", "list", "--porcelain"]).await

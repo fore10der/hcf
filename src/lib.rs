@@ -10,6 +10,7 @@ pub mod error;
 pub mod executor;
 pub mod git;
 pub mod mcp;
+pub mod lifecycle;
 pub mod notifications;
 pub mod orchestrator;
 pub mod paths;

@@ -43,6 +43,42 @@ and commit refs, validation results, executor output tail, workspace path.
 Withdraw a **queued** task. Running tasks are never interrupted; withdrawing
 a running or finished task exits 2.
 
+### `factory task pause <task>`
+
+Pause a **queued** or **running** task. A running task's executor process
+group is terminated gracefully (SIGTERM, then SIGKILL); its workspace,
+branch, commits and uncommitted changes stay in place. The paused state is
+durable: the scheduler skips paused tasks across factory or machine
+restarts. Any other state exits 2.
+
+### `factory task resume <task>`
+
+Resume a **paused** task: back to `queued` on the same workspace (the
+dirty worktree is reused as-is, never reset). Any other state exits 2.
+
+### `factory task retry <task>`
+
+Retry a **failed** task: back to `queued` on the same branch with the
+stale attempt results cleared (outcome, failure stage/detail, timestamps,
+validation, output tail). Workspace recovery is shared with resume: the
+dirty worktree is reused when present, recreated from the branch when
+only the branch remains, or initialized normally when the failure
+preceded workspace creation. Any other state exits 2.
+
+### `factory task discard <task>`
+
+Discard a task after an interactive `Confirm discard? [y/N]: ` prompt
+(only `y`/`yes` confirms; Enter, `n`, Ctrl-C and EOF cancel with exit 0
+and no state change). Confirmed discards stop active execution, remove
+the task worktree (dirty changes included) and branch, then delete the
+task with its events and notifications in one transaction. Discard never
+sends Telegram notifications.
+
+All four transitions are appended to the durable local log
+`$FACTORY_HOME/logs/lifecycle.log`. Pause, resume and retry enqueue
+Telegram success notifications (subject to the configured event list) and
+best-effort `*_failed` alerts; discard logs locally only.
+
 ### `factory history <task>`
 
 Chronological event log (submitted, claimed, workspace_created,
@@ -110,7 +146,7 @@ Telegram settings are machine-wide, opt-in, and disabled by default:
 [notifications.telegram]
 enabled = true
 chat_id = "123456789"
-events = ["running", "completed", "failed", "interrupted"]
+events = ["running", "completed", "failed", "interrupted", "paused", "resumed", "retried"]
 ```
 
 Store the bot token with `factory secrets set telegram-bot-token`. The token
@@ -127,7 +163,7 @@ deliveries after a restart.
 | --- | --- |
 | 0 | success |
 | 1 | unexpected/internal error |
-| 2 | actionable user error (unknown project/task, bad config, withdrawal rejected, …) |
+| 2 | actionable user error (unknown project/task, bad config, withdrawal or lifecycle action rejected, …) |
 
 ## Task states
 
@@ -136,9 +172,14 @@ as alternate results. The stored row rests at `terminal` after a result is
 recorded; `list`/`show` display the effective result (`completed`,
 `failed`, `withdrawn`) instead.
 
+Owner lifecycle commands add `paused` (skipped by the scheduler until
+`factory task resume`) and the transient `discarding` marker used while a
+confirmed discard cleans up Git resources and deletes the row.
+
 ## Failure stages
 
 `workspace_creation`, `executor_startup`, `execution`,
 `permission_enforcement`, `execution_timeout`, `validation`,
 `change_verification`, `commit_creation`. A failure records stage + detail
-and never retries; the worker continues with the next queued task.
+and never retries automatically (`factory task retry` is manual); the
+worker continues with the next queued task.

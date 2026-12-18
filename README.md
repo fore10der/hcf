@@ -21,8 +21,9 @@ the branch when it is done.
 
 - Not a queue for parallel execution — one task runs at a time.
 - No remote MCP transport, no auto-push, no auto-PR, no auto-merge.
-- No retry: a failed task stays failed with a recorded failure stage; the
-  next queued task still runs.
+- No automatic retry: a failed task stays failed with a recorded failure
+  stage, and the next queued task still runs. The owner drives the lifecycle
+  manually with `factory task pause|resume|retry|discard <task>`.
 - No interactive clarification during execution — the specification must be
   standalone.
 

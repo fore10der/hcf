@@ -15,6 +15,30 @@ use crate::service;
 use crate::storage::{display_state, Store};
 use crate::worker::Worker;
 
+#[derive(Subcommand)]
+pub enum TaskAction {
+    /// Pause a queued or running task (stops active execution)
+    Pause {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+    /// Resume a paused task on its existing workspace
+    Resume {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+    /// Retry a failed task on the same branch
+    Retry {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+    /// Discard a task: remove worktree and branch, delete the task
+    Discard {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+}
+
 #[derive(Parser)]
 #[command(
     name = "factory",
@@ -86,6 +110,11 @@ pub enum Commands {
     },
     /// Run the MCP server over stdio
     Mcp,
+    /// Manage the task lifecycle: pause, resume, retry, discard
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     /// Manage the launchd background service
     Service {
         #[command(subcommand)]
@@ -156,6 +185,12 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::Logs { task, follow } => cmd_logs(&task, follow).await,
         Commands::Worker { poll_seconds } => cmd_worker(poll_seconds).await,
         Commands::Mcp => cmd_mcp().await,
+        Commands::Task { action } => match action {
+            TaskAction::Pause { task } => cmd_task_pause(&task).await,
+            TaskAction::Resume { task } => cmd_task_resume(&task).await,
+            TaskAction::Retry { task } => cmd_task_retry(&task).await,
+            TaskAction::Discard { task } => cmd_task_discard(&task).await,
+        },
         Commands::Service { action } => cmd_service(action),
         Commands::Secrets { action } => cmd_secrets(action),
         Commands::Notifications { action } => cmd_notifications(action).await,
@@ -442,6 +477,62 @@ async fn cmd_remove(task: &str) -> Result<std::process::ExitCode> {
     Ok(exit_ok())
 }
 
+async fn cmd_task_pause(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = crate::lifecycle::pause(&store, task).await?;
+    println!("task {} paused (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+async fn cmd_task_resume(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = crate::lifecycle::resume(&store, task).await?;
+    println!("task {} resumed (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+async fn cmd_task_retry(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = crate::lifecycle::retry(&store, task).await?;
+    println!("task {} retried (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+async fn cmd_task_discard(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = store
+        .get_task(task)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
+    if !confirm_discard(&t)? {
+        println!("discard cancelled; task {} unchanged", t.id);
+        return Ok(exit_ok());
+    }
+    let t = crate::lifecycle::discard(&store, task).await?;
+    println!("task {} discarded (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+/// Ask `Confirm discard? [y/N]: `. Only `y`/`yes` confirms; Enter, `n`,
+/// Ctrl+C and EOF cancel.
+fn confirm_discard(t: &crate::storage::TaskRecord) -> Result<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    print!("{}", crate::lifecycle::discard_prompt(t));
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line)?;
+    // Piped answers are not echoed by the OS; mirror them for scripts.
+    if !std::io::stdin().is_terminal() {
+        println!("{}", line.trim());
+    }
+    if read == 0 {
+        // EOF: treat as cancellation.
+        println!();
+        return Ok(false);
+    }
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
 async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
     let store = open_store().await?;
     if store.get_task(task).await?.is_none() {
@@ -620,6 +711,8 @@ pub fn exit_for(e: &FactoryError) -> std::process::ExitCode {
         | FactoryError::UnknownTask(_)
         | FactoryError::UnsupportedOperation { .. }
         | FactoryError::WithdrawRejected { .. }
+        | FactoryError::TaskActionRejected { .. }
+        | FactoryError::TaskConflict { .. }
         | FactoryError::Secret(_)
         | FactoryError::InvalidConfig { .. } => std::process::ExitCode::from(2),
         _ => std::process::ExitCode::FAILURE,

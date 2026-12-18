@@ -1,0 +1,294 @@
+//! Integration coverage for owner-driven task lifecycle operations
+//! (pause / resume / retry / discard): state transitions, scheduler
+//! skipping, stale-attempt cleanup, durable local logging and the
+//! transactional deletion performed by discard.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use factory::error::FactoryError;
+use factory::lifecycle;
+use factory::storage::{NewTask, Store, TaskEvidence};
+use factory::task::{Stage, TaskState};
+
+/// One shared FACTORY_HOME for the whole test binary: lifecycle logging
+/// and pid files resolve through `paths::factory_home()`.
+static FACTORY_HOME: LazyLock<PathBuf> = LazyLock::new(|| {
+    let dir = std::env::temp_dir().join(format!("factory-lifecycle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("FACTORY_HOME", &dir);
+    dir
+});
+
+fn lifecycle_log_lines(task_id: &str) -> Vec<String> {
+    let path = factory::paths::lifecycle_log_path().unwrap();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text
+            .lines()
+            .filter(|line| line.split_whitespace().nth(1) == Some(task_id))
+            .map(str::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn open_store(dir: &Path, telegram_enabled: bool) -> Store {
+    let _ = &*FACTORY_HOME;
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[notifications.telegram]\nenabled = {telegram_enabled}\nchat_id = \"123\"\n"
+        ),
+    )
+    .unwrap();
+    let store = Store::open(&dir.join("factory.db")).await.unwrap();
+    store.with_machine_config_path(config)
+}
+
+async fn seed_task(store: &Store, project_id: &str, task_id: &str) {
+    store
+        .register_project(project_id, &format!("/tmp/repo-{project_id}"), "alpha", "main")
+        .await
+        .unwrap();
+    store
+        .insert_task(&NewTask {
+            id: task_id.to_string(),
+            project_id: project_id.to_string(),
+            title: format!("Task {task_id}"),
+            specification: "# spec\n".to_string(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn drive_to_failed(store: &Store, task_id: &str) {
+    store
+        .transition(task_id, TaskState::Queued, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .finish(
+            task_id,
+            TaskState::Failed,
+            Some("failed"),
+            Some((Stage::Execution, "boom")),
+            Some(&TaskEvidence {
+                branch: Some(format!("factory/{task_id}-fix")),
+                commit: Some("deadbeef".to_string()),
+                workspace_path: Some(format!("/tmp/ws/{task_id}")),
+                validation_json: Some("{\"gates\":[]}".to_string()),
+                executor_output_tail: Some("tail".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pause_stops_scheduling_and_resume_requeues() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p1", "TASK-L1").await;
+
+    let record = lifecycle::pause(&store, "TASK-L1").await.unwrap();
+    assert_eq!(record.state, TaskState::Paused);
+
+    // The scheduler must skip the paused task (also across a fresh store
+    // handle, proving the state is durable, not in-memory).
+    let reopened = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    assert!(reopened.claim_next_task().await.unwrap().is_none());
+
+    let record = lifecycle::resume(&store, "TASK-L1").await.unwrap();
+    assert_eq!(record.state, TaskState::Queued);
+    let claimed = reopened.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(claimed.id, "TASK-L1");
+
+    let lines = lifecycle_log_lines("TASK-L1");
+    assert!(lines.iter().any(|l| l.contains("paused queued -> paused")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("resumed paused -> queued")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn pause_accepts_running_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p2", "TASK-L2").await;
+    store
+        .transition("TASK-L2", TaskState::Queued, TaskState::Running, None)
+        .await
+        .unwrap();
+    let record = lifecycle::pause(&store, "TASK-L2").await.unwrap();
+    assert_eq!(record.state, TaskState::Paused);
+}
+
+#[tokio::test]
+async fn lifecycle_actions_reject_wrong_states() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p3", "TASK-L3").await;
+
+    // resume on a queued task, retry on a queued task.
+    let e = lifecycle::resume(&store, "TASK-L3").await.unwrap_err();
+    assert!(matches!(e, FactoryError::TaskActionRejected { .. }), "{e:?}");
+    let e = lifecycle::retry(&store, "TASK-L3").await.unwrap_err();
+    assert!(matches!(e, FactoryError::TaskActionRejected { .. }), "{e:?}");
+
+    drive_to_failed(&store, "TASK-L3").await;
+    let e = lifecycle::pause(&store, "TASK-L3").await.unwrap_err();
+    assert!(matches!(e, FactoryError::TaskActionRejected { .. }), "{e:?}");
+}
+
+#[tokio::test]
+async fn retry_clears_stale_attempt_and_keeps_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p4", "TASK-L4").await;
+    drive_to_failed(&store, "TASK-L4").await;
+
+    let record = lifecycle::retry(&store, "TASK-L4").await.unwrap();
+    assert_eq!(record.state, TaskState::Queued);
+    // Stale attempt results cleared...
+    assert!(record.outcome.is_none());
+    assert!(record.failure_stage.is_none());
+    assert!(record.failure_detail.is_none());
+    assert!(record.started_at.is_none());
+    assert!(record.finished_at.is_none());
+    assert!(record.validation_json.is_none());
+    assert!(record.executor_output_tail.is_none());
+    // ...identity and workspace shared with resume kept.
+    assert_eq!(record.branch.as_deref(), Some("factory/TASK-L4-fix"));
+    assert_eq!(record.commit.as_deref(), Some("deadbeef"));
+    assert_eq!(record.workspace_path.as_deref(), Some("/tmp/ws/TASK-L4"));
+
+    // A worker finalization for the previous attempt must not clobber the
+    // requeued task (finish on queued succeeds; on paused it is skipped).
+    store
+        .finish("TASK-L4", TaskState::Failed, None, Some((Stage::Execution, "late")), None)
+        .await
+        .unwrap();
+
+    let lines = lifecycle_log_lines("TASK-L4");
+    assert!(lines.iter().any(|l| l.contains("retried failed -> queued")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn finish_is_skipped_for_paused_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p5", "TASK-L5").await;
+    store
+        .transition("TASK-L5", TaskState::Queued, TaskState::Running, None)
+        .await
+        .unwrap();
+    lifecycle::pause(&store, "TASK-L5").await.unwrap();
+    // The killed worker reports failure after the pause landed.
+    store
+        .finish("TASK-L5", TaskState::Failed, None, Some((Stage::Execution, "killed")), None)
+        .await
+        .unwrap();
+    let t = store.get_task("TASK-L5").await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Paused);
+    assert!(t.failure_detail.is_none());
+}
+
+#[tokio::test]
+async fn discard_deletes_task_events_and_notifications() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "p6", "TASK-L6").await;
+
+    // Pause first so the outbox holds a pending 'paused' notification.
+    lifecycle::pause(&store, "TASK-L6").await.unwrap();
+    assert!(store
+        .list_notifications()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.task_id == "TASK-L6" && n.event == "paused"));
+
+    let record = lifecycle::discard(&store, "TASK-L6").await.unwrap();
+    assert_eq!(record.state, TaskState::Paused);
+    assert!(store.get_task("TASK-L6").await.unwrap().is_none());
+    assert!(store.task_events("TASK-L6").await.unwrap().is_empty());
+    assert!(store
+        .list_notifications()
+        .await
+        .unwrap()
+        .iter()
+        .all(|n| n.task_id != "TASK-L6"));
+
+    // Discard never notifies: the deletion left no new notification rows.
+    let lines = lifecycle_log_lines("TASK-L6");
+    assert!(lines.iter().any(|l| l.contains("discarded paused -> deleted")), "{lines:?}");
+
+    let e = lifecycle::discard(&store, "TASK-L6").await.unwrap_err();
+    assert!(matches!(e, FactoryError::UnknownTask(_)), "{e:?}");
+}
+
+#[tokio::test]
+async fn discard_conflict_restores_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), false).await;
+    seed_task(&store, "p7", "TASK-L7").await;
+
+    // A concurrent worker completion between the read and the claim.
+    let stale = store.get_task("TASK-L7").await.unwrap().unwrap();
+    assert_eq!(stale.state, TaskState::Queued);
+    store
+        .transition("TASK-L7", TaskState::Queued, TaskState::Running, None)
+        .await
+        .unwrap();
+    let e = store.begin_discard("TASK-L7", stale.state).await.unwrap_err();
+    assert!(matches!(e, FactoryError::TaskConflict { .. }), "{e:?}");
+    store.restore_state("TASK-L7", TaskState::Running).await.unwrap();
+    let t = store.get_task("TASK-L7").await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn enqueue_alert_honors_enabled_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let off = open_store(tmp.path(), false).await;
+    seed_task(&off, "p8", "TASK-L8").await;
+    off.enqueue_alert("TASK-L8", "pause_failed", "boom").await.unwrap();
+    assert!(off.list_notifications().await.unwrap().is_empty());
+
+    let on = open_store(tmp.path(), true).await;
+    on.enqueue_alert("TASK-L8", "pause_failed", "boom").await.unwrap();
+    let notes = on.list_notifications().await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event, "pause_failed");
+    assert_eq!(notes[0].project_id.as_deref(), Some("p8"));
+
+    // Alerts for unknown tasks are dropped, not errors.
+    on.enqueue_alert("TASK-NOPE", "retry_failed", "gone").await.unwrap();
+    assert_eq!(on.list_notifications().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn discard_prompt_asks_confirmation() {
+    let task = factory::storage::TaskRecord {
+        id: "TASK-L9".to_string(),
+        project_id: "p9".to_string(),
+        title: "Wire discard".to_string(),
+        specification: String::new(),
+        state: TaskState::Queued,
+        submitted_at: String::new(),
+        started_at: None,
+        finished_at: None,
+        outcome: None,
+        failure_stage: None,
+        failure_detail: None,
+        branch: Some("factory/TASK-L9-wire".to_string()),
+        commit: None,
+        workspace_path: Some("/tmp/ws/TASK-L9".to_string()),
+        validation_json: None,
+        executor_output_tail: None,
+    };
+    let prompt = lifecycle::discard_prompt(&task);
+    assert!(prompt.contains("TASK-L9"), "{prompt}");
+    assert!(prompt.contains("Wire discard"), "{prompt}");
+    assert!(prompt.contains("factory/TASK-L9-wire"), "{prompt}");
+    assert!(prompt.ends_with("Confirm discard? [y/N]: "), "{prompt}");
+}

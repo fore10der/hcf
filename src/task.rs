@@ -6,6 +6,10 @@ use crate::error::{FactoryError, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
+    /// Owner-paused: skipped by the scheduler until resumed.
+    Paused,
+    /// Transient marker while a discard stops execution and cleans Git.
+    Discarding,
     Queued,
     Running,
     Validating,
@@ -20,7 +24,9 @@ impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {
             TaskState::Queued => "queued",
+            TaskState::Paused => "paused",
             TaskState::Running => "running",
+            TaskState::Discarding => "discarding",
             TaskState::Validating => "validating",
             TaskState::Completed => "completed",
             TaskState::Failed => "failed",
@@ -32,6 +38,8 @@ impl TaskState {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "queued" => Ok(TaskState::Queued),
+            "paused" => Ok(TaskState::Paused),
+            "discarding" => Ok(TaskState::Discarding),
             "running" => Ok(TaskState::Running),
             "validating" => Ok(TaskState::Validating),
             "completed" => Ok(TaskState::Completed),
@@ -45,13 +53,14 @@ impl TaskState {
     /// Allowed next states per the R19 transition table.
     pub fn allowed_next(self) -> &'static [TaskState] {
         match self {
-            TaskState::Queued => &[TaskState::Running, TaskState::Withdrawn],
-            TaskState::Running => &[TaskState::Validating, TaskState::Failed],
+            TaskState::Queued => &[TaskState::Running, TaskState::Withdrawn, TaskState::Paused],
+            TaskState::Running => &[TaskState::Validating, TaskState::Failed, TaskState::Paused],
             TaskState::Validating => &[TaskState::Completed, TaskState::Failed],
-            TaskState::Completed | TaskState::Failed | TaskState::Withdrawn => {
-                &[TaskState::Terminal]
-            }
+            TaskState::Paused => &[TaskState::Queued],
+            TaskState::Completed | TaskState::Withdrawn => &[TaskState::Terminal],
+            TaskState::Failed => &[TaskState::Terminal, TaskState::Queued],
             TaskState::Terminal => &[],
+            TaskState::Discarding => &[],
         }
     }
 
@@ -140,6 +149,14 @@ mod tests {
         assert!(!TaskState::Queued.can_transition(TaskState::Completed));
         assert!(TaskState::Running.can_transition(TaskState::Validating));
         assert!(TaskState::Running.can_transition(TaskState::Failed));
+        assert!(TaskState::Queued.can_transition(TaskState::Paused));
+        assert!(TaskState::Running.can_transition(TaskState::Paused));
+        assert!(TaskState::Paused.can_transition(TaskState::Queued));
+        assert!(!TaskState::Paused.can_transition(TaskState::Running));
+        assert!(!TaskState::Completed.can_transition(TaskState::Paused));
+        assert!(TaskState::Failed.can_transition(TaskState::Queued));
+        assert!(!TaskState::Completed.can_transition(TaskState::Queued));
+        assert!(TaskState::Discarding.allowed_next().is_empty());
         assert!(!TaskState::Running.can_transition(TaskState::Withdrawn));
         assert!(TaskState::Validating.can_transition(TaskState::Completed));
         assert!(TaskState::Validating.can_transition(TaskState::Failed));
@@ -156,6 +173,8 @@ mod tests {
             TaskState::Running,
             TaskState::Validating,
             TaskState::Completed,
+            TaskState::Paused,
+            TaskState::Discarding,
             TaskState::Failed,
             TaskState::Withdrawn,
             TaskState::Terminal,

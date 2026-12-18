@@ -532,6 +532,213 @@ impl Store {
         Ok(())
     }
 
+    /// Owner lifecycle transition (pause/resume/retry): validate against the
+    /// R19 table, flip the state atomically from `from`, record the event and
+    /// enqueue the `event` notification (when configured) in one transaction.
+    async fn lifecycle_transition(
+        &self,
+        id: &str,
+        from: TaskState,
+        to: TaskState,
+        detail: Option<&str>,
+        event: Option<&str>,
+    ) -> Result<TaskRecord> {
+        crate::task::check_transition(from, to)?;
+        let at = now_iso();
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query("UPDATE tasks SET state = ? WHERE id = ? AND state = ?")
+            .bind(to.as_str())
+            .bind(id)
+            .bind(from.as_str())
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() == 0 {
+            let current = self.get_task(id).await?;
+            tx.commit().await?;
+            return match current {
+                Some(t) => Err(FactoryError::user(format!(
+                    "task {id} is no longer in state {} (now {})",
+                    from.as_str(),
+                    t.state.as_str()
+                ))),
+                None => Err(FactoryError::UnknownTask(id.to_string())),
+            };
+        }
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&at)
+        .bind(format!("state_{}", to.as_str()))
+        .bind(detail)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(event) = event {
+            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+                .await?;
+        }
+        tx.commit().await?;
+        self.get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))
+    }
+
+    /// Pause a queued or running task: `state` -> paused. The scheduler
+    /// skips paused tasks; the workspace, branch and changes stay in place.
+    pub async fn pause_task(&self, id: &str, detail: Option<&str>) -> Result<TaskRecord> {
+        let task = self
+            .get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+        if !matches!(task.state, TaskState::Queued | TaskState::Running) {
+            return Err(FactoryError::TaskActionRejected {
+                action: "pause".to_string(),
+                task: id.to_string(),
+                state: task.state.as_str().to_string(),
+                reason: "only queued or running tasks can be paused".to_string(),
+            });
+        }
+        self.lifecycle_transition(id, task.state, TaskState::Paused, detail, Some("paused"))
+            .await
+    }
+
+    /// Resume a paused task: paused -> queued, reusing its workspace.
+    pub async fn resume_task(&self, id: &str, detail: Option<&str>) -> Result<TaskRecord> {
+        let task = self
+            .get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+        if task.state != TaskState::Paused {
+            return Err(FactoryError::TaskActionRejected {
+                action: "resume".to_string(),
+                task: id.to_string(),
+                state: task.state.as_str().to_string(),
+                reason: "only paused tasks can be resumed".to_string(),
+            });
+        }
+        self.lifecycle_transition(id, TaskState::Paused, TaskState::Queued, detail, Some("resumed"))
+            .await
+    }
+
+    /// Retry a failed task: failed -> queued on the same branch. Clears the
+    /// previous attempt's result columns (failure metadata, timestamps,
+    /// validation and output tail) while preserving identity, specification,
+    /// branch, commit and workspace refs.
+    pub async fn retry_task(&self, id: &str, detail: Option<&str>) -> Result<TaskRecord> {
+        let task = self
+            .get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+        // Failed tasks rest at `terminal` with a recorded outcome (R17);
+        // the raw `failed` state only exists transiently inside finish.
+        let failed = task.state == TaskState::Failed
+            || (task.state == TaskState::Terminal
+                && matches!(task.outcome.as_deref(), Some("failed") | Some("interrupted")));
+        if !failed {
+            return Err(FactoryError::TaskActionRejected {
+                action: "retry".to_string(),
+                task: id.to_string(),
+                state: display_state(&task),
+                reason: "only failed tasks can be retried".to_string(),
+            });
+        }
+        let from = task.state;
+        let at = now_iso();
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET state = 'queued', outcome = NULL, failure_stage = NULL,
+                    failure_detail = NULL, started_at = NULL, finished_at = NULL,
+                    validation_json = NULL, executor_output_tail = NULL
+             WHERE id = ? AND state = ?",
+        )
+        .bind(id)
+        .bind(from.as_str())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            let current = self.get_task(id).await?;
+            tx.commit().await?;
+            return match current {
+                Some(t) => Err(FactoryError::TaskConflict {
+                    action: "retry".to_string(),
+                    task: id.to_string(),
+                    expected: t.state.as_str().to_string(),
+                }),
+                None => Err(FactoryError::UnknownTask(id.to_string())),
+            };
+        }
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'state_queued', ?)",
+        )
+        .bind(id)
+        .bind(&at)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await?;
+        Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, "retried")
+            .await?;
+        tx.commit().await?;
+        self.get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))
+    }
+
+    /// Atomically move a task into the transient `discarding` marker from
+    /// `from`; a mismatch means the task changed concurrently.
+    pub async fn begin_discard(&self, id: &str, from: TaskState) -> Result<()> {
+        let updated = sqlx::query("UPDATE tasks SET state = 'discarding' WHERE id = ? AND state = ?")
+            .bind(id)
+            .bind(from.as_str())
+            .execute(&self.pool)
+            .await?;
+        if updated.rows_affected() == 0 {
+            let current = self.get_task(id).await?;
+            return match current {
+                Some(t) => Err(FactoryError::TaskConflict {
+                    action: "discard".to_string(),
+                    task: id.to_string(),
+                    expected: t.state.as_str().to_string(),
+                }),
+                None => Err(FactoryError::UnknownTask(id.to_string())),
+            };
+        }
+        Ok(())
+    }
+
+    /// Undo `begin_discard` when Git cleanup failed before the DB deletion.
+    pub async fn restore_state(&self, id: &str, to: TaskState) -> Result<()> {
+        sqlx::query("UPDATE tasks SET state = ? WHERE id = ? AND state = 'discarding'")
+            .bind(to.as_str())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete a task with its notifications and events in one transaction
+    /// (no retained discarded state).
+    pub async fn delete_task(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM notifications WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM task_events WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM tasks WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if deleted.rows_affected() == 0 {
+            tx.commit().await?;
+            return Err(FactoryError::UnknownTask(id.to_string()));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Record final evidence for a result state, then move it to Terminal.
     #[allow(clippy::too_many_arguments)]
     pub async fn finish(
@@ -547,6 +754,28 @@ impl Store {
                 "{:?} is not a result state",
                 result
             )));
+        }
+        // A concurrent owner lifecycle action (pause/discard) supersedes
+        // worker finalization: the task no longer belongs to this attempt.
+        match self.get_task(id).await? {
+            // Deleted (discarded) or parked by the owner: this attempt's
+            // finalization no longer belongs to the task.
+            None => {
+                tracing::info!("task {} {} skipped: task deleted", id, result.as_str());
+                return Ok(());
+            }
+            Some(current)
+                if matches!(current.state, TaskState::Paused | TaskState::Discarding) =>
+            {
+                tracing::info!(
+                    "task {} {} skipped: state is {}",
+                    id,
+                    result.as_str(),
+                    current.state.as_str()
+                );
+                return Ok(());
+            }
+            Some(_) => {}
         }
         let at = now_iso();
         let mut tx = self.pool.begin().await?;
@@ -778,6 +1007,35 @@ impl Store {
         Ok(rows.into_iter().map(NotificationRow::into_record).collect())
     }
 
+    /// Enqueue one lifecycle alert notification directly (used for
+    /// pause/resume/retry failure alerts). Honors the Telegram enabled
+    /// flag; delivery failures never propagate to the caller.
+    pub async fn enqueue_alert(&self, task_id: &str, event: &str, message: &str) -> Result<()> {
+        let loaded = match self.machine_config_path.as_deref() {
+            Some(path) => crate::secrets::MachineConfig::load_from(path),
+            None => crate::secrets::MachineConfig::load(),
+        };
+        let config = loaded.unwrap_or_default();
+        if !config.notifications.telegram.enabled {
+            return Ok(());
+        }
+        let now = now_iso_millis();
+        sqlx::query(
+            "INSERT INTO notifications
+                (task_id, project_id, event, message, status, attempts, next_attempt_at, created_at)
+             SELECT ?, t.project_id, ?, ?, 'pending', 0, ?, ? FROM tasks t WHERE t.id = ?",
+        )
+        .bind(task_id)
+        .bind(event)
+        .bind(message)
+        .bind(&now)
+        .bind(&now)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Mark a notification delivered after a successful Telegram request.
     pub async fn complete_notification(&self, id: i64, attempts: i64) -> Result<()> {
         let at = now_iso_millis();
@@ -831,7 +1089,7 @@ impl Store {
 
 fn notification_event_for(to: TaskState, outcome: Option<&str>) -> Option<&'static str> {
     match to {
-        TaskState::Queued | TaskState::Terminal => None,
+        TaskState::Queued | TaskState::Terminal | TaskState::Discarding => None,
         TaskState::Running => Some("running"),
         TaskState::Validating => Some("validating"),
         TaskState::Completed => Some("completed"),
@@ -843,6 +1101,7 @@ fn notification_event_for(to: TaskState, outcome: Option<&str>) -> Option<&'stat
             }
         }
         TaskState::Withdrawn => Some("withdrawn"),
+        TaskState::Paused => Some("paused"),
     }
 }
 

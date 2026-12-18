@@ -41,8 +41,15 @@ pub struct NotificationsSection {
     pub telegram: TelegramConfig,
 }
 
-pub const DEFAULT_TELEGRAM_EVENTS: [&str; 4] =
-    ["running", "completed", "failed", "interrupted"];
+pub const DEFAULT_TELEGRAM_EVENTS: [&str; 7] = [
+    "running",
+    "completed",
+    "failed",
+    "interrupted",
+    "paused",
+    "resumed",
+    "retried",
+];
 
 fn default_telegram_events() -> Vec<String> {
     DEFAULT_TELEGRAM_EVENTS
@@ -500,7 +507,15 @@ mod tests {
         assert!(telegram.chat_id.is_none());
         assert_eq!(
             telegram.events,
-            vec!["running", "completed", "failed", "interrupted"]
+            vec![
+                "running",
+                "completed",
+                "failed",
+                "interrupted",
+                "paused",
+                "resumed",
+                "retried"
+            ]
         );
         for event in DEFAULT_TELEGRAM_EVENTS {
             assert!(telegram.event_enabled(event));

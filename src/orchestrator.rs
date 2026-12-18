@@ -91,28 +91,76 @@ impl Orchestrator {
             .map_err(|e| setup(Stage::WorkspaceCreation, e.to_string()))?;
         let repo = Path::new(&project.repo_path);
 
-        let base_rev = self
-            .git
-            .create_branch(repo, &ws.branch, &config.project.base_branch)
-            .await
-            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-        ws.base_rev = base_rev;
-        self.git
-            .add_worktree(repo, &ws.worktree, &ws.branch)
-            .await
-            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-
-        self.store
-            .set_workspace(&task.id, &ws.dir.display().to_string(), &ws.branch)
-            .await
-            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-        self.store
-            .record_event(
-                &task.id,
-                "workspace_created",
-                &format!("branch {} from {} ({})", ws.branch, config.project.base_branch, ws.base_rev),
-            )
-            .await?;
+        // Workspace recovery shared by resume and retry (A: continue the
+        // same task, never a fresh checkout): reuse the existing dirty
+        // worktree, recreate it from the existing branch, or initialize
+        // normally when the failure preceded workspace creation.
+        let recovery = if let Some(branch) = task.branch.as_deref() {
+            ws.branch = branch.to_string();
+            if !self
+                .git
+                .branch_exists(repo, &ws.branch)
+                .await
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
+            {
+                // Branch was removed (e.g. manually); start over from base.
+                None
+            } else if self
+                .git
+                .worktree_registered(repo, &ws.worktree)
+                .await
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
+            {
+                Some("reusing existing worktree on branch")
+            } else {
+                self.git
+                    .add_worktree(repo, &ws.worktree, &ws.branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                Some("recreated worktree from branch")
+            }
+        } else {
+            None
+        };
+        match recovery {
+            Some(note) => {
+                ws.base_rev = self
+                    .git
+                    .rev_parse(repo, &ws.branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                self.store
+                    .set_workspace(&task.id, &ws.dir.display().to_string(), &ws.branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                self.store
+                    .record_event(&task.id, "workspace_reused", &format!("{note} {}", ws.branch))
+                    .await?;
+            }
+            None => {
+                let base_rev = self
+                    .git
+                    .create_branch(repo, &ws.branch, &config.project.base_branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                ws.base_rev = base_rev;
+                self.git
+                    .add_worktree(repo, &ws.worktree, &ws.branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                self.store
+                    .set_workspace(&task.id, &ws.dir.display().to_string(), &ws.branch)
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                self.store
+                    .record_event(
+                        &task.id,
+                        "workspace_created",
+                        &format!("branch {} from {} ({})", ws.branch, config.project.base_branch, ws.base_rev),
+                    )
+                    .await?;
+            }
+        }
 
         // --- Stage: executor startup + execution (R28-R30) ---
         // Full specification lives beside the worktree so it never appears
