@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::config::{ProjectConfig, KNOWN_OPERATIONS};
 use crate::error::{FactoryError, Result};
 use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
+use crate::task_log::{CapturedOutput, LogCapture};
 
 /// Mandatory Git ownership instructions included in every executor prompt.
 ///
@@ -88,6 +90,8 @@ pub struct CommandExecutor {
     credentials: Arc<dyn CredentialStore>,
     /// Test/alternate location for `$FACTORY_HOME/config.toml`.
     machine_config_path: Option<PathBuf>,
+    /// Test/alternate location for per-task execution logs.
+    task_logs_dir: Option<PathBuf>,
 }
 
 impl CommandExecutor {
@@ -95,6 +99,7 @@ impl CommandExecutor {
         Self {
             credentials: Arc::new(NativeCredentialStore),
             machine_config_path: None,
+            task_logs_dir: None,
         }
     }
 
@@ -102,6 +107,7 @@ impl CommandExecutor {
         Self {
             credentials,
             machine_config_path: None,
+            task_logs_dir: None,
         }
     }
 
@@ -109,6 +115,20 @@ impl CommandExecutor {
         Self {
             credentials,
             machine_config_path: Some(path),
+            task_logs_dir: None,
+        }
+    }
+
+    /// Override the Factory-owned directory holding task execution logs.
+    pub fn with_task_logs_dir(mut self, dir: PathBuf) -> Self {
+        self.task_logs_dir = Some(dir);
+        self
+    }
+
+    fn task_log_path(&self, task_id: &str) -> Result<PathBuf> {
+        match &self.task_logs_dir {
+            Some(dir) => Ok(dir.join(format!("{task_id}.log"))),
+            None => crate::paths::task_log_path(task_id),
         }
     }
 
@@ -298,10 +318,18 @@ impl Executor for CommandExecutor {
         }
         // Machine-wide allowlisted secrets: resolved from native OS storage
         // immediately before each spawn so rotation applies to the next task.
-        // Values go only into this child's environment, never the worker's.
-        for (name, value) in self.resolve_secrets()? {
-            cmd.env(&name, &value);
+        // Values go only into this child's environment and the streaming
+        // redactor, never the worker's.
+        let resolved_secrets = self.resolve_secrets()?;
+        for (name, value) in &resolved_secrets {
+            cmd.env(name, value);
         }
+
+        let log_path = self.task_log_path(&task_id)?;
+        let capture = LogCapture::create(
+            &log_path,
+            resolved_secrets.iter().map(|(_, value)| value.as_str()),
+        )?;
 
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
             command: config.executor.command.clone(),
@@ -319,9 +347,42 @@ impl Executor for CommandExecutor {
             });
         }
 
+        // Incremental capture: stdout and stderr readers feed one bounded
+        // channel in observed arrival order; a single writer task redacts and
+        // persists each chunk, keeping memory independent of total output.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let mut stdout_reader = spawn_stream_reader(child.stdout.take(), tx.clone());
+        let mut stderr_reader = spawn_stream_reader(child.stderr.take(), tx);
+        let mut writer = tokio::spawn(async move {
+            let mut capture = capture;
+            while let Some(chunk) = rx.recv().await {
+                capture.ingest(&chunk);
+            }
+            capture.finish()
+        });
+
         let timeout = Duration::from_secs(config.executor.timeout_seconds.max(1));
         let pid = child.id();
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        let run = async {
+            let status = child.wait().await.map_err(|e| {
+                FactoryError::user(format!("executor execution failed: {e}"))
+            })?;
+            let _ = (&mut stdout_reader).await;
+            let _ = (&mut stderr_reader).await;
+            let captured = (&mut writer).await.map_err(|e| {
+                FactoryError::user(format!("executor log capture failed: {e}"))
+            })?;
+            Ok::<_, FactoryError>((status, captured))
+        };
+        match tokio::time::timeout(timeout, run).await {
+            Ok(Ok((status, captured))) => Ok(ExecutionOutcome {
+                success: status.success(),
+                timed_out: false,
+                permission_denied: captured.permission_denied,
+                exit_code: status.code(),
+                output: captured.preview,
+            }),
+            Ok(Err(e)) => Err(e),
             Err(_elapsed) => {
                 // Terminate stalled executor and its children (R30).
                 if let Some(pid) = pid {
@@ -329,6 +390,24 @@ impl Executor for CommandExecutor {
                         ::libc::kill(-(pid as i32), ::libc::SIGKILL);
                     }
                 }
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                let drain = async {
+                    let _ = (&mut stdout_reader).await;
+                    let _ = (&mut stderr_reader).await;
+                    (&mut writer).await
+                };
+                let _captured: CapturedOutput =
+                    match tokio::time::timeout(Duration::from_secs(5), drain).await {
+                        Ok(Ok(captured)) => captured,
+                        Ok(Err(e)) => {
+                            tracing::warn!("executor log capture failed on timeout: {e}");
+                            CapturedOutput::default()
+                        }
+                        Err(_) => {
+                            tracing::warn!("timed out draining executor output after termination");
+                            CapturedOutput::default()
+                        }
+                    };
                 Ok(ExecutionOutcome {
                     success: false,
                     timed_out: true,
@@ -340,33 +419,43 @@ impl Executor for CommandExecutor {
                     ),
                 })
             }
-            Ok(Err(e)) => Err(FactoryError::user(format!(
-                "executor execution failed: {e}"
-            ))),
-            Ok(Ok(out)) => {
-                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-                let err = String::from_utf8_lossy(&out.stderr).to_string();
-                if !err.is_empty() {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&err);
-                }
-                Ok(ExecutionOutcome {
-                    success: out.status.success(),
-                    timed_out: false,
-                    permission_denied: is_permission_denied(&text),
-                    exit_code: out.status.code(),
-                    output: tail(&text, 8000),
-                })
-            }
         }
     }
 }
 
+/// Incrementally forward one child output stream into the capture channel.
+fn spawn_stream_reader<R>(
+    reader: Option<R>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Some(mut reader) = reader else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("executor stream read failed: {e}");
+                    break;
+                }
+            }
+        }
+    })
+}
+
 /// Detect sandbox/permission denials so the task fails without waiting for
 /// interactive authorization (R29).
-fn is_permission_denied(text: &str) -> bool {
+pub(crate) fn is_permission_denied(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("operation not permitted")
         || lower.contains("sandbox-exec:")
@@ -377,18 +466,6 @@ fn is_permission_denied(text: &str) -> bool {
 /// Single-quote a string for POSIX shells.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-fn tail(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        text.to_string()
-    } else {
-        let mut start = text.len() - max;
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("…{}", &text[start..])
-    }
 }
 
 #[cfg(test)]
@@ -689,15 +766,32 @@ mod tests {
         worktree: &Path,
         config: ProjectConfig,
     ) -> Result<ExecutionOutcome> {
+        execute_with_task(executor, worktree, "TASK-001", config).await
+    }
+
+    async fn execute_with_task(
+        executor: &CommandExecutor,
+        worktree: &Path,
+        task_id: &str,
+        config: ProjectConfig,
+    ) -> Result<ExecutionOutcome> {
         executor
             .execute(ExecutionRequest {
-                task_id: "TASK-001".into(),
+                task_id: task_id.into(),
                 worktree: worktree.to_path_buf(),
                 specification: "spec".into(),
                 spec_path: worktree.join("spec.md"),
                 config,
             })
             .await
+    }
+
+    fn isolated_executor(tmp: &Path) -> CommandExecutor {
+        CommandExecutor::with_machine_config(
+            TestStore::new(&[]),
+            tmp.join("absent-machine-config.toml"),
+        )
+        .with_task_logs_dir(tmp.join("task-logs"))
     }
 
     #[tokio::test]
@@ -720,7 +814,8 @@ mod tests {
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
 
-        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config);
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
         let mut config =
             test_executor_config(&format!("printf '%s|%s' \"${name_a}\" \"${name_b}\""));
         // Repository config cannot override a machine-managed secret.
@@ -729,7 +824,8 @@ mod tests {
         let before = std::env::var(&name_a).ok();
         let outcome = execute_with(&executor, &worktree, config).await.unwrap();
         assert!(outcome.success, "output: {}", outcome.output);
-        assert_eq!(outcome.output.trim(), "value-a|value-b");
+        assert_eq!(outcome.output.trim(), "[REDACTED]|[REDACTED]");
+        assert!(!outcome.output.contains("value-a"));
         assert_eq!(std::env::var(&name_a).ok(), before);
         assert_eq!(
             store.requested(),
@@ -751,8 +847,9 @@ mod tests {
         .unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config);
-        let command = format!("printf '%s' \"${name}\"");
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
+        let command = format!("printf '%s' \"${name}\" > rotated.txt");
 
         let first = execute_with(
             &executor,
@@ -762,7 +859,10 @@ mod tests {
         .await
         .unwrap();
         assert!(first.success);
-        assert_eq!(first.output.trim(), "old-value");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
+            "old-value"
+        );
 
         store.replace(&name, "new-value");
         let second = execute_with(
@@ -773,7 +873,10 @@ mod tests {
         .await
         .unwrap();
         assert!(second.success);
-        assert_eq!(second.output.trim(), "new-value");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
+            "new-value"
+        );
     }
 
     #[tokio::test]
@@ -789,7 +892,8 @@ mod tests {
         .unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let executor = CommandExecutor::with_machine_config(store, machine_config);
+        let executor = CommandExecutor::with_machine_config(store, machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "touch executor-ran";
         let err = execute_with(
             &executor,
@@ -820,7 +924,8 @@ mod tests {
         .unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let executor = CommandExecutor::with_machine_config(store, machine_config);
+        let executor = CommandExecutor::with_machine_config(store, machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "touch executor-ran";
         let result = execute_with(
             &executor,
@@ -845,7 +950,8 @@ mod tests {
         let missing_config = tmp.path().join("absent-config.toml");
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let executor = CommandExecutor::with_machine_config(store.clone(), missing_config);
+        let executor = CommandExecutor::with_machine_config(store.clone(), missing_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "printf ok";
         let outcome = execute_with(
             &executor,
@@ -857,6 +963,178 @@ mod tests {
         assert!(outcome.success);
         assert_eq!(outcome.output.trim(), "ok");
         assert!(store.requested().is_empty());
+    }
+
+    #[tokio::test]
+    async fn streams_stdout_and_stderr_in_observed_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = test_executor_config(
+            "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'",
+        );
+        config.permissions.allow.push("subprocess".into());
+        let outcome = execute_with(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert_eq!(log, "out1\nerr1\nout2\n");
+    }
+
+    #[tokio::test]
+    async fn persists_complete_log_beyond_preview_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = test_executor_config(
+            "printf 'HEAD-'; i=0; while [ $i -lt 1000 ]; do printf '0123456789'; i=$((i+1)); done; printf '%s' '-TAIL'",
+        );
+        config.permissions.allow.push("subprocess".into());
+        let outcome = execute_with(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.success, "outcome: {outcome:?}");
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert_eq!(log.len(), 10010);
+        assert!(log.starts_with("HEAD-"));
+        assert!(log.ends_with("-TAIL"));
+        assert!(outcome.output.starts_with('…'));
+        assert!(outcome.output.ends_with("-TAIL"));
+        assert!(!outcome.output.contains("HEAD-"));
+    }
+
+    #[tokio::test]
+    async fn failed_execution_preserves_log_and_exit_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let outcome = execute_with(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            test_executor_config("printf 'partial-fail'; exit 7"),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.success);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.exit_code, Some(7));
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert_eq!(log, "partial-fail");
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_partial_log_and_existing_outcome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config =
+            test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
+        config.executor.timeout_seconds = 1;
+        config.permissions.allow.push("subprocess".into());
+        let started = std::time::Instant::now();
+        let outcome = execute_with(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.timed_out, "output: {}", outcome.output);
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, None);
+        assert_eq!(
+            outcome.output,
+            "executor timed out after 1s; process group terminated"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert_eq!(log, "partial-before-timeout\n");
+    }
+
+    #[tokio::test]
+    async fn redacts_secret_split_across_stream_chunks() {
+        let name = unique_secret_name("CHUNKED");
+        let value = "chunked-secret-value";
+        let store = TestStore::new(&[(&name, value)]);
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!("[secrets]\ninject = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store, machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"));
+        let mut config = test_executor_config(
+            "printf 'before chunked-'; sleep 0.1; printf 'secret-value after'",
+        );
+        config.permissions.allow.push("subprocess".into());
+        let outcome = execute_with(&executor, &worktree, config).await.unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.output, "before [REDACTED] after");
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert_eq!(log, "before [REDACTED] after");
+        assert!(!log.contains(value));
+    }
+
+    #[tokio::test]
+    async fn permission_denial_detection_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let outcome = execute_with(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            test_executor_config("printf 'sandbox-exec: Operation not permitted\\n'"),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.permission_denied);
+        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        assert!(log.contains("Operation not permitted"));
+    }
+
+    #[tokio::test]
+    async fn distinct_tasks_have_distinct_log_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = isolated_executor(tmp.path());
+        execute_with_task(
+            &executor,
+            &worktree,
+            "TASK-001",
+            test_executor_config("printf one"),
+        )
+        .await
+        .unwrap();
+        execute_with_task(
+            &executor,
+            &worktree,
+            "TASK-002",
+            test_executor_config("printf two"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("task-logs/TASK-002.log")).unwrap(),
+            "two"
+        );
     }
 
     #[test]

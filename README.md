@@ -48,6 +48,7 @@ factory worker
 # 6. Watch results
 factory list
 factory show TASK-001
+factory logs TASK-001 --follow
 ```
 
 ## Documentation

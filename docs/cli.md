@@ -48,6 +48,20 @@ a running or finished task exits 2.
 Chronological event log (submitted, claimed, workspace_created,
 executor_finished, result_*, delivered, …).
 
+### `factory logs <task> [--follow]`
+
+Display the complete collected executor output for a task, with stdout and
+stderr preserved in observed chronological order. `--follow` prints existing
+output and streams new output while the task is queued or running, exiting
+once the task reaches a result state.
+
+Logs are persisted incrementally in a task-specific file under Factory
+control (`logs/tasks/<task>.log`) as execution proceeds, so partial output
+survives failures, timeouts and interruptions. Resolved machine-wide secret
+values are redacted before anything is written to the log file, the live
+stream, or the SQLite `executor_output_tail` preview. `factory show` retains
+its 8,000-byte tail preview.
+
 ### `factory worker [--poll-seconds <n>]`
 
 Run the background worker in the foreground (default poll 5s). Claims the

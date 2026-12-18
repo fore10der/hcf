@@ -65,6 +65,12 @@ headless inside the task worktree:
   commit, push, or manage branches — the factory owns the Git lifecycle,
   independently validates changes, and creates the implementation commit.
 
+Executor `stdout` and `stderr` are captured incrementally as raw text in
+observed order and persisted to a task-specific log file outside the
+worktree, independent of executor completion. Resolved machine secret values
+are redacted across chunk boundaries before persistence, preview storage or
+display; inspect logs with `factory logs <task> [--follow]`.
+
 Because executor integration sits behind a trait, the concrete invocation
 is replaceable without touching task lifecycle code.
 

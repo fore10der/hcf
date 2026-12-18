@@ -70,6 +70,14 @@ pub enum Commands {
         /// Task identifier
         task: String,
     },
+    /// Display collected execution logs for a task
+    Logs {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+        /// Stream new output while the task is running
+        #[arg(long)]
+        follow: bool,
+    },
     /// Run the background worker in the foreground
     Worker {
         /// Polling interval in seconds
@@ -134,6 +142,7 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::Show { task, json } => cmd_show(&task, json).await,
         Commands::Remove { task } => cmd_remove(&task).await,
         Commands::History { task } => cmd_history(&task).await,
+        Commands::Logs { task, follow } => cmd_logs(&task, follow).await,
         Commands::Worker { poll_seconds } => cmd_worker(poll_seconds).await,
         Commands::Mcp => cmd_mcp().await,
         Commands::Service { action } => cmd_service(action),
@@ -340,6 +349,78 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
         println!("  {line}");
     }
     Ok(exit_ok())
+}
+
+async fn cmd_logs(task: &str, follow: bool) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = store
+        .get_task(task)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
+    let path = paths::task_log_path(&t.id)?;
+
+    if !follow {
+        match std::fs::read(&path) {
+            Ok(bytes) => write_stdout(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("no execution logs for {}", t.id);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(exit_ok());
+    }
+
+    let mut offset = 0u64;
+    loop {
+        offset = stream_new_log_bytes(&path, offset)?;
+        let active = match store.get_task(&t.id).await? {
+            Some(current) => matches!(
+                current.state,
+                crate::task::TaskState::Queued
+                    | crate::task::TaskState::Running
+                    | crate::task::TaskState::Validating
+            ),
+            None => false,
+        };
+        if !active {
+            // Drain anything written between the last read and the state check.
+            stream_new_log_bytes(&path, offset)?;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(exit_ok())
+}
+
+fn write_stdout(bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Copy log bytes from `offset` onward to stdout, returning the new offset.
+fn stream_new_log_bytes(path: &std::path::Path, mut offset: u64) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(offset),
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.metadata()?.len();
+    if len < offset {
+        // File was recreated/truncated; start over.
+        offset = 0;
+    }
+    if len == offset {
+        return Ok(offset);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    write_stdout(&buf)?;
+    Ok(offset + buf.len() as u64)
 }
 
 async fn cmd_remove(task: &str) -> Result<std::process::ExitCode> {

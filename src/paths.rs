@@ -38,11 +38,22 @@ pub fn logs_dir() -> Result<PathBuf> {
     Ok(factory_home()?.join("logs"))
 }
 
+/// Directory holding per-task execution logs owned by the Factory.
+pub fn task_logs_dir() -> Result<PathBuf> {
+    Ok(logs_dir()?.join("tasks"))
+}
+
+/// Path of the complete execution log for one task.
+pub fn task_log_path(task_id: &str) -> Result<PathBuf> {
+    Ok(task_logs_dir()?.join(format!("{task_id}.log")))
+}
+
 /// Ensure the persistent storage layout exists (idempotent).
 pub fn ensure_storage() -> Result<()> {
     std::fs::create_dir_all(factory_home()?)?;
     std::fs::create_dir_all(worktrees_root()?)?;
     std::fs::create_dir_all(logs_dir()?)?;
+    std::fs::create_dir_all(task_logs_dir()?)?;
     Ok(())
 }
 

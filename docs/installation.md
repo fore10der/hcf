@@ -52,6 +52,7 @@ All persistent state lives under `~/Library/Application Support/factory/`:
 | `factory.db` | SQLite inbox: projects, tasks, events |
 | `worktrees/<project>/<task>/` | per-task execution workspace |
 | `logs/worker.log`, `logs/worker.err.log` | launchd worker logs |
+| `logs/tasks/<task>.log` | complete redacted executor output per task |
 
 Set `FACTORY_HOME=/some/dir` to relocate everything (tests, non-standard
 installs).

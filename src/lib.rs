@@ -17,6 +17,7 @@ pub mod secrets;
 pub mod service;
 pub mod storage;
 pub mod task;
+pub mod task_log;
 pub mod validation;
 pub mod worker;
 
