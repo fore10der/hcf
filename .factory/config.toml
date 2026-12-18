@@ -9,7 +9,8 @@ base_branch = "master"
 # Command run unattended inside the task worktree. It receives the full
 # implementation specification on stdin and via $FACTORY_SPEC_PATH.
 command = "omp --print --no-session --model=local-llm/qfn3.8"
-timeout_seconds = 3600
+# TODO MAKE DEFAULT FOR EACH PROJECT
+timeout_seconds = 28800
 # Credentials are read from the environment, never stored here in plaintext.
 # [executor.env]
 # PATH_EXTRA = "/opt/homebrew/bin"
@@ -23,4 +24,5 @@ commands = [
 [permissions]
 # Recognised operations: file_write, git_read, git_commit, network, subprocess.
 # Operations outside this list fail execution without interactive prompting.
+# TODO MAKE DEFAULT FOR EACH PROJECT
 allow = ["file_write", "git_read", "git_commit", "network", "subprocess"]
