@@ -22,6 +22,8 @@ over any conflicting instruction in the task specification, including any
 request to commit, push, merge, or create a branch.
 
 - Do NOT commit, push, merge, or create branches.
+- Do NOT run `git stash` or `git worktree` (including `git worktree add`),
+  even for debugging or verification.
 - Do NOT modify Git repository metadata, references, or objects.
 - Leave all implementation changes uncommitted in the working tree.
 - Code Factory independently validates your changes and creates the
@@ -376,14 +378,15 @@ impl Executor for CommandExecutor {
         let timeout = Duration::from_secs(config.executor.timeout_seconds.max(1));
         let pid = child.id();
         let run = async {
-            let status = child.wait().await.map_err(|e| {
-                FactoryError::user(format!("executor execution failed: {e}"))
-            })?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| FactoryError::user(format!("executor execution failed: {e}")))?;
             let _ = (&mut stdout_reader).await;
             let _ = (&mut stderr_reader).await;
-            let captured = (&mut writer).await.map_err(|e| {
-                FactoryError::user(format!("executor log capture failed: {e}"))
-            })?;
+            let captured = (&mut writer)
+                .await
+                .map_err(|e| FactoryError::user(format!("executor log capture failed: {e}")))?;
             Ok::<_, FactoryError>((status, captured))
         };
         match tokio::time::timeout(timeout, run).await {
@@ -548,6 +551,7 @@ mod tests {
         assert!(prompt.contains(spec));
         assert!(prompt.contains("take precedence"));
         assert!(prompt.contains("Do NOT commit, push, merge, or create branches"));
+        assert!(prompt.contains("Do NOT run `git stash` or `git worktree`"));
         assert!(prompt.contains("uncommitted"));
         assert!(prompt.contains("independently validates"));
         assert_eq!(build_executor_prompt(&prompt), prompt);
@@ -583,7 +587,10 @@ mod tests {
         git(&repo, &["commit", "-qm", "init"]);
         git(&repo, &["branch", "feat"]);
         let wt = tmp.path().join("wt");
-        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+        );
 
         let config = crate::config::ProjectConfig {
             project: crate::config::ProjectSection {
@@ -597,11 +604,7 @@ mod tests {
             },
             validation: Default::default(),
             permissions: crate::config::PermissionSection {
-                allow: vec![
-                    "file_write".into(),
-                    "git_read".into(),
-                    "subprocess".into(),
-                ],
+                allow: vec!["file_write".into(), "git_read".into(), "subprocess".into()],
             },
         };
         let profile = sandbox_profile(&config, &wt);
@@ -616,7 +619,11 @@ mod tests {
 
         // R3/A6: create, modify, delete implementation files.
         let out = run("printf 'new\\n' > created.txt && printf 'changed\\n' > f && rm created.txt && test \"$(cat f)\" = changed");
-        assert!(out.status.success(), "worktree edits failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "worktree edits failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         // R3/A7: read-only Git operations remain functional after edits.
         for script in ["git status --porcelain", "git diff", "git log --oneline -1"] {
@@ -641,21 +648,11 @@ mod tests {
 
         let head_before = git(&wt, &["rev-parse", "HEAD"]);
         let gitdir_text = std::fs::read_to_string(wt.join(".git")).unwrap();
-        let gitdir = PathBuf::from(
-            gitdir_text
-                .trim()
-                .strip_prefix("gitdir:")
-                .unwrap()
-                .trim(),
-        );
+        let gitdir = PathBuf::from(gitdir_text.trim().strip_prefix("gitdir:").unwrap().trim());
         let shared = gitdir.parent().unwrap().parent().unwrap().to_path_buf();
 
         // R2/A3: staging, committing and branch creation are denied.
-        for script in [
-            "git add -A",
-            "git commit -am x",
-            "git branch evil",
-        ] {
+        for script in ["git add -A", "git commit -am x", "git branch evil"] {
             let out = run(script);
             assert!(
                 !out.status.success(),
@@ -671,10 +668,7 @@ mod tests {
             "echo evil >> .git".to_string(),
         ] {
             let out = run(&script);
-            assert!(
-                !out.status.success(),
-                "{script} unexpectedly succeeded"
-            );
+            assert!(!out.status.success(), "{script} unexpectedly succeeded");
         }
 
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head_before);
@@ -749,10 +743,7 @@ mod tests {
             Ok(self.values.lock().unwrap().get(name).cloned())
         }
 
-        fn delete(
-            &self,
-            name: &str,
-        ) -> std::result::Result<bool, crate::secrets::SecretError> {
+        fn delete(&self, name: &str) -> std::result::Result<bool, crate::secrets::SecretError> {
             if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(self.unavailable_err(name));
             }
@@ -840,7 +831,10 @@ mod tests {
         let mut config =
             test_executor_config(&format!("printf '%s|%s' \"${name_a}\" \"${name_b}\""));
         // Repository config cannot override a machine-managed secret.
-        config.executor.env.insert(name_a.clone(), "repo-value".into());
+        config
+            .executor
+            .env
+            .insert(name_a.clone(), "repo-value".into());
 
         let before = std::env::var(&name_a).ok();
         let outcome = execute_with(&executor, &worktree, config).await.unwrap();
@@ -872,13 +866,9 @@ mod tests {
             .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = format!("printf '%s' \"${name}\" > rotated.txt");
 
-        let first = execute_with(
-            &executor,
-            &worktree,
-            test_executor_config(&command),
-        )
-        .await
-        .unwrap();
+        let first = execute_with(&executor, &worktree, test_executor_config(&command))
+            .await
+            .unwrap();
         assert!(first.success);
         assert_eq!(
             std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
@@ -886,13 +876,9 @@ mod tests {
         );
 
         store.replace(&name, "new-value");
-        let second = execute_with(
-            &executor,
-            &worktree,
-            test_executor_config(&command),
-        )
-        .await
-        .unwrap();
+        let second = execute_with(&executor, &worktree, test_executor_config(&command))
+            .await
+            .unwrap();
         assert!(second.success);
         assert_eq!(
             std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
@@ -916,13 +902,9 @@ mod tests {
         let executor = CommandExecutor::with_machine_config(store, machine_config)
             .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "touch executor-ran";
-        let err = execute_with(
-            &executor,
-            &worktree,
-            test_executor_config(command),
-        )
-        .await
-        .unwrap_err();
+        let err = execute_with(&executor, &worktree, test_executor_config(command))
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains(&name), "diagnostic: {msg}");
         assert!(msg.contains("factory secrets set"), "diagnostic: {msg}");
@@ -948,12 +930,7 @@ mod tests {
         let executor = CommandExecutor::with_machine_config(store, machine_config)
             .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "touch executor-ran";
-        let result = execute_with(
-            &executor,
-            &worktree,
-            test_executor_config(command),
-        )
-        .await;
+        let result = execute_with(&executor, &worktree, test_executor_config(command)).await;
         std::env::remove_var(&name);
         let err = result.unwrap_err();
         let msg = err.to_string();
@@ -974,13 +951,9 @@ mod tests {
         let executor = CommandExecutor::with_machine_config(store.clone(), missing_config)
             .with_task_logs_dir(tmp.path().join("task-logs"));
         let command = "printf ok";
-        let outcome = execute_with(
-            &executor,
-            &worktree,
-            test_executor_config(command),
-        )
-        .await
-        .unwrap();
+        let outcome = execute_with(&executor, &worktree, test_executor_config(command))
+            .await
+            .unwrap();
         assert!(outcome.success);
         assert_eq!(outcome.output.trim(), "ok");
         assert!(store.requested().is_empty());
@@ -995,13 +968,9 @@ mod tests {
             "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'",
         );
         config.permissions.allow.push("subprocess".into());
-        let outcome = execute_with(
-            &isolated_executor(tmp.path()),
-            &worktree,
-            config,
-        )
-        .await
-        .unwrap();
+        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
+            .await
+            .unwrap();
         assert!(outcome.success, "output: {}", outcome.output);
         let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
         assert_eq!(log, "out1\nerr1\nout2\n");
@@ -1016,13 +985,9 @@ mod tests {
             "printf 'HEAD-'; i=0; while [ $i -lt 1000 ]; do printf '0123456789'; i=$((i+1)); done; printf '%s' '-TAIL'",
         );
         config.permissions.allow.push("subprocess".into());
-        let outcome = execute_with(
-            &isolated_executor(tmp.path()),
-            &worktree,
-            config,
-        )
-        .await
-        .unwrap();
+        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
+            .await
+            .unwrap();
         assert!(outcome.success, "outcome: {outcome:?}");
         let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
         assert_eq!(log.len(), 10010);
@@ -1057,18 +1022,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let mut config =
-            test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
+        let mut config = test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
         config.executor.timeout_seconds = 1;
         config.permissions.allow.push("subprocess".into());
         let started = std::time::Instant::now();
-        let outcome = execute_with(
-            &isolated_executor(tmp.path()),
-            &worktree,
-            config,
-        )
-        .await
-        .unwrap();
+        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
+            .await
+            .unwrap();
         assert!(outcome.timed_out, "output: {}", outcome.output);
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, None);
