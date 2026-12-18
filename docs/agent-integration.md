@@ -52,8 +52,18 @@ headless inside the task worktree:
 - Permissions enforced by the seatbelt sandbox; a non-permitted operation
   fails the task at `permission_enforcement` rather than hanging on a
   prompt.
-- The executor does **not** commit, push, or manage branches — the factory
-  owns the Git lifecycle.
+- Every executor prompt starts with mandatory Git ownership rules that take
+  precedence over conflicting task instructions: the executor must not
+  commit, push, merge, or create branches, and all implementation changes
+  must remain uncommitted.
+- The sandbox denies filesystem writes to Git metadata (the worktree
+  `.git` entry, the worktree-specific Git directory, and the shared
+  repository Git directory including refs and objects) while preserving
+  file edits and read-only Git commands.
+- The factory records the worktree HEAD before execution and fails with
+  `Executor modified Git history` if it changes. The executor does **not**
+  commit, push, or manage branches — the factory owns the Git lifecycle,
+  independently validates changes, and creates the implementation commit.
 
 Because executor integration sits behind a trait, the concrete invocation
 is replaceable without touching task lifecycle code.

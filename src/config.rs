@@ -157,7 +157,9 @@ commands = [
 [permissions]
 # Recognised operations: file_write, git_read, git_commit, network, subprocess.
 # Operations outside this list fail execution without interactive prompting.
-allow = ["file_write", "git_read", "git_commit"]
+# Executors never modify Git metadata or history; Code Factory owns every
+# commit regardless of this list, so git_commit grants no commit ability.
+allow = ["file_write", "git_read"]
 "###
         )
     }

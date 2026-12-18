@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::config::ProjectConfig;
 use crate::error::{FactoryError, Result};
-use crate::executor::{ExecutionRequest, Executor};
+use crate::executor::{build_executor_prompt, ExecutionRequest, Executor};
 use crate::git::Git;
 use crate::storage::{Store, TaskEvidence, TaskRecord};
 use crate::task::{Stage, TaskState};
@@ -116,14 +116,27 @@ impl Orchestrator {
 
         // --- Stage: executor startup + execution (R28-R30) ---
         // Full specification lives beside the worktree so it never appears
-        // in the implementation diff.
+        // in the implementation diff. The prompt always prepends mandatory
+        // Factory Git ownership rules (R1), independent of the submission.
         let spec_path = ws.dir.join("specification.md");
-        std::fs::write(&spec_path, &task.specification)
+        let executor_prompt = build_executor_prompt(&task.specification);
+        std::fs::write(&spec_path, &executor_prompt)
             .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;
+        let head_before = self
+            .git
+            .rev_parse(&ws.worktree, "HEAD")
+            .await
+            .map_err(|e| {
+                stage_fail(
+                    Stage::ChangeVerification,
+                    format!("failed to record worktree HEAD before execution: {e}"),
+                    &ws,
+                )
+            })?;
         let req = ExecutionRequest {
             task_id: task.id.clone(),
             worktree: ws.worktree.clone(),
-            specification: task.specification.clone(),
+            specification: executor_prompt,
             spec_path,
             config: config.clone(),
         };
@@ -149,6 +162,32 @@ impl Orchestrator {
                 ),
             )
             .await?;
+
+        // Defensive verification (R4): executors must not change HEAD.
+        // Check before change verification so a committed implementation is
+        // reported as a Git ownership violation, never as "no changes".
+        let head_after = self
+            .git
+            .rev_parse(&ws.worktree, "HEAD")
+            .await
+            .map_err(|e| {
+                stage_fail_evidence(
+                    Stage::ChangeVerification,
+                    format!("failed to record worktree HEAD after execution: {e}"),
+                    &ws,
+                    evidence_tail.clone(),
+                )
+            })?;
+        if head_after != head_before {
+            return Err(stage_fail_evidence(
+                Stage::ChangeVerification,
+                format!(
+                    "Executor modified Git history: HEAD changed from {head_before} to {head_after}"
+                ),
+                &ws,
+                evidence_tail,
+            ));
+        }
 
         if outcome.timed_out {
             return Err(stage_fail_evidence(

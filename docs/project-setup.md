@@ -63,8 +63,11 @@ success is never trusted. An empty list means "no validation step"
 unrecognised name is a configuration error. On macOS the executor runs
 under `/usr/bin/sandbox-exec` with a profile denying what is not allowed
 (e.g. no `network` → socket operations fail with "Operation not permitted"
-instead of prompting). Set `FACTORY_SANDBOX=0` to disable the sandbox for
-debugging.
+instead of prompting). Git metadata writes are always denied regardless of
+`allow`: the executor may edit working-tree files and run read-only Git
+commands, but the factory owns all refs, objects, and commits. Set
+`FACTORY_SANDBOX=0` to disable the sandbox for debugging; HEAD is still
+verified before and after execution.
 
 ## Re-registering
 
