@@ -82,6 +82,6 @@ pub fn default_orchestrator(store: crate::storage::Store) -> Orchestrator {
     Orchestrator::new(
         store,
         crate::git::Git::new(),
-        Arc::new(crate::executor::CommandExecutor),
+        Arc::new(crate::executor::CommandExecutor::new()),
     )
 }

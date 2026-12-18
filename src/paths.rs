@@ -23,6 +23,11 @@ pub fn database_path() -> Result<PathBuf> {
     Ok(factory_home()?.join("factory.db"))
 }
 
+/// Machine-local configuration, including the secret injection allowlist.
+pub fn machine_config_path() -> Result<PathBuf> {
+    Ok(factory_home()?.join("config.toml"))
+}
+
 /// Directory holding per-task execution worktrees.
 pub fn worktrees_root() -> Result<PathBuf> {
     Ok(factory_home()?.join("worktrees"))

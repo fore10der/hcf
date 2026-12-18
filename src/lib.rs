@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod orchestrator;
 pub mod paths;
 pub mod projects;
+pub mod secrets;
 pub mod service;
 pub mod storage;
 pub mod task;

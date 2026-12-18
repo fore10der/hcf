@@ -33,6 +33,12 @@ factory service install    # rewrites the plist and reloads the agent
   never silently re-run. Inspect it with `factory show <TASK>` and
   `factory history <TASK>`, then resubmit if desired.
 
+## Rotating credentials
+
+`factory secrets set <NAME>` updates the native credential entry. Executors
+resolve allowlisted secrets immediately before each spawn, so the next task
+picks up the new value without reinstalling or restarting the service.
+
 ## Schema
 
 The SQLite schema is versioned (`schema_version` table, currently v1). MVP

@@ -1,0 +1,424 @@
+//! Machine-wide secrets: allowlist in `$FACTORY_HOME/config.toml`, values in
+//! the operating system's native credential store.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FactoryError, Result};
+use crate::paths;
+
+/// Native credential service name shared by every managed entry.
+pub const KEYRING_SERVICE: &str = "com.codefactory.secrets";
+
+/// Machine-local configuration stored at `$FACTORY_HOME/config.toml`.
+///
+/// Only secret names live here; values are always held by the OS credential
+/// store. Missing file means no secrets are configured.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineConfig {
+    #[serde(default)]
+    pub secrets: SecretsSection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsSection {
+    /// Environment variable names injected into every Factory executor.
+    #[serde(default)]
+    pub inject: Vec<String>,
+}
+
+impl MachineConfig {
+    pub fn load() -> Result<Self> {
+        Self::load_from(&paths::machine_config_path()?)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(e) => {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        let cfg: MachineConfig =
+            toml::from_str(&text).map_err(|e| FactoryError::InvalidConfig {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        cfg.validate(path)?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self, path: &Path) -> Result<()> {
+        for name in &self.secrets.inject {
+            if let Some(reason) = invalid_name_reason(name) {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: format!("invalid secret name '{name}': {reason}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Configured names in declaration order, without duplicates.
+    pub fn unique_names(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        self.secrets
+            .inject
+            .iter()
+            .filter(|name| seen.insert(name.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+fn invalid_name_reason(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("name must not be empty")
+    } else if name.contains('=') || name.contains('\0') {
+        Some("name must not contain '=' or NUL")
+    } else {
+        None
+    }
+}
+
+pub fn validate_secret_name(name: &str) -> Result<()> {
+    match invalid_name_reason(name) {
+        Some(reason) => Err(FactoryError::user(format!(
+            "invalid secret name '{name}': {reason}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Failures from the native credential store, always naming the secret and
+/// never carrying its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretError {
+    NotFound { name: String },
+    Unavailable { name: String, message: String },
+    Failure { name: String, message: String },
+}
+
+impl fmt::Display for SecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecretError::NotFound { name } => write!(
+                f,
+                "secret '{name}' is not available in native credential storage; run `factory secrets set {name}`"
+            ),
+            SecretError::Unavailable { name, message } => write!(
+                f,
+                "native credential storage is unavailable while accessing secret '{name}': {message}; unlock or start the OS credential store and retry"
+            ),
+            SecretError::Failure { name, message } => {
+                write!(f, "native credential store failed for secret '{name}': {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+/// Platform-independent native credential storage interface.
+pub trait CredentialStore: Send + Sync {
+    /// Create or replace the named entry.
+    fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError>;
+    /// Return the named entry, or `Ok(None)` when it does not exist.
+    fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError>;
+    /// Delete the named entry. Returns `Ok(false)` when it did not exist.
+    fn delete(&self, name: &str) -> std::result::Result<bool, SecretError>;
+}
+
+/// Native OS credential store (macOS Keychain, Windows Credential Manager,
+/// Linux keyutils/Secret Service). No fallback stores exist.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NativeCredentialStore;
+
+impl NativeCredentialStore {
+    fn entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
+        keyring::Entry::new(KEYRING_SERVICE, name).map_err(|e| map_error(name, e))
+    }
+}
+
+fn map_error(name: &str, err: keyring::Error) -> SecretError {
+    match err {
+        keyring::Error::NoEntry => SecretError::NotFound {
+            name: name.to_string(),
+        },
+        keyring::Error::NoStorageAccess(inner) => SecretError::Unavailable {
+            name: name.to_string(),
+            message: inner.to_string(),
+        },
+        keyring::Error::PlatformFailure(inner) => SecretError::Unavailable {
+            name: name.to_string(),
+            message: inner.to_string(),
+        },
+        keyring::Error::BadEncoding(_) => SecretError::Failure {
+            name: name.to_string(),
+            message: "stored credential is not valid UTF-8".to_string(),
+        },
+        keyring::Error::TooLong(attr, limit) => SecretError::Failure {
+            name: name.to_string(),
+            message: format!("attribute '{attr}' exceeds the platform limit of {limit}"),
+        },
+        keyring::Error::Invalid(attr, reason) => SecretError::Failure {
+            name: name.to_string(),
+            message: format!("attribute '{attr}' is invalid: {reason}"),
+        },
+        keyring::Error::Ambiguous(_) => SecretError::Failure {
+            name: name.to_string(),
+            message: "multiple native credential entries match".to_string(),
+        },
+        other => SecretError::Failure {
+            name: name.to_string(),
+            message: other.to_string(),
+        },
+    }
+}
+
+impl CredentialStore for NativeCredentialStore {
+    fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError> {
+        let entry = Self::entry(name)?;
+        entry.set_password(value).map_err(|e| map_error(name, e))
+    }
+
+    fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
+        let entry = Self::entry(name)?;
+        match entry.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(map_error(name, e)),
+        }
+    }
+
+    fn delete(&self, name: &str) -> std::result::Result<bool, SecretError> {
+        let entry = Self::entry(name)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(map_error(name, e)),
+        }
+    }
+}
+
+/// Retrieve every configured secret from native storage. Only the given
+/// allowlisted names are requested; environment variables are never consulted.
+pub fn resolve_secrets(
+    names: &[String],
+    store: &dyn CredentialStore,
+) -> std::result::Result<Vec<(String, String)>, SecretError> {
+    let mut resolved = Vec::with_capacity(names.len());
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        match store.get(name)? {
+            Some(value) => resolved.push((name.clone(), value)),
+            None => return Err(SecretError::NotFound { name: name.clone() }),
+        }
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    Missing,
+    Unavailable,
+}
+
+impl Availability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Availability::Available => "available",
+            Availability::Missing => "missing",
+            Availability::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Check whether a configured secret is present without exposing its value.
+pub fn availability(store: &dyn CredentialStore, name: &str) -> (Availability, Option<String>) {
+    match store.get(name) {
+        Ok(Some(_)) => (Availability::Available, None),
+        Ok(None) => (Availability::Missing, None),
+        Err(SecretError::NotFound { .. }) => (Availability::Missing, None),
+        Err(e) => (Availability::Unavailable, Some(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeStore {
+        values: Mutex<BTreeMap<String, String>>,
+        inaccessible: bool,
+        requested: Mutex<Vec<String>>,
+    }
+
+    impl FakeStore {
+        fn new(entries: &[(&str, &str)]) -> Self {
+            let store = Self::default();
+            {
+                let mut values = store.values.lock().unwrap();
+                for (k, v) in entries {
+                    values.insert((*k).to_string(), (*v).to_string());
+                }
+            }
+            store
+        }
+
+        fn requested(&self) -> Vec<String> {
+            self.requested.lock().unwrap().clone()
+        }
+    }
+
+    impl CredentialStore for FakeStore {
+        fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError> {
+            if self.inaccessible {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    message: "keychain locked".to_string(),
+                });
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
+            self.requested.lock().unwrap().push(name.to_string());
+            if self.inaccessible {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    message: "no session bus".to_string(),
+                });
+            }
+            Ok(self.values.lock().unwrap().get(name).cloned())
+        }
+
+        fn delete(&self, name: &str) -> std::result::Result<bool, SecretError> {
+            if self.inaccessible {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    message: "no session bus".to_string(),
+                });
+            }
+            Ok(self.values.lock().unwrap().remove(name).is_some())
+        }
+    }
+
+    #[test]
+    fn missing_machine_config_means_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = MachineConfig::load_from(&tmp.path().join("config.toml")).unwrap();
+        assert!(cfg.secrets.inject.is_empty());
+        assert!(cfg.unique_names().is_empty());
+    }
+
+    #[test]
+    fn machine_config_parses_and_dedupes_inject_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[secrets]\ninject = [\"TYPESAFE_API_KEY\", \"CUSTOM_TOKEN\", \"TYPESAFE_API_KEY\"]\n",
+        )
+        .unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.unique_names(), vec!["TYPESAFE_API_KEY", "CUSTOM_TOKEN"]);
+    }
+
+    #[test]
+    fn machine_config_rejects_invalid_names_and_unknown_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[secrets]\ninject = [\"A=B\"]\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+        std::fs::write(&path, "[secrets]\ninject = [\"A\"]\nkeychain = \"login\"\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn resolves_only_allowlisted_names() {
+        let store = FakeStore::new(&[
+            ("TYPESAFE_API_KEY", "secret-one"),
+            ("ARBITRARY_NAME", "secret-two"),
+            ("OTHER", "not-requested"),
+        ]);
+        let names = vec!["TYPESAFE_API_KEY".to_string(), "ARBITRARY_NAME".to_string()];
+        let resolved = resolve_secrets(&names, &store).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ("TYPESAFE_API_KEY".to_string(), "secret-one".to_string()),
+                ("ARBITRARY_NAME".to_string(), "secret-two".to_string()),
+            ]
+        );
+        assert_eq!(
+            store.requested(),
+            vec!["TYPESAFE_API_KEY", "ARBITRARY_NAME"]
+        );
+    }
+
+    #[test]
+    fn missing_secret_names_the_secret_without_value() {
+        let store = FakeStore::new(&[("PRESENT", "super-secret-value")]);
+        let err = resolve_secrets(&["PRESENT".to_string(), "MISSING_KEY".to_string()], &store)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("MISSING_KEY"));
+        assert!(msg.contains("factory secrets set MISSING_KEY"));
+        assert!(!msg.contains("super-secret-value"));
+    }
+
+    #[test]
+    fn unavailable_store_reports_error_without_fallback() {
+        let store = FakeStore::new(&[("TYPESAFE_API_KEY", "native-value")]);
+        let store = FakeStore {
+            inaccessible: true,
+            ..store
+        };
+        let err = resolve_secrets(&["TYPESAFE_API_KEY".to_string()], &store).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("TYPESAFE_API_KEY"));
+        assert!(msg.contains("unavailable"));
+        assert!(!msg.contains("native-value"));
+    }
+
+    #[test]
+    fn availability_reports_without_exposing_values() {
+        let mut store = FakeStore::new(&[("PRESENT", "secret-value")]);
+        assert_eq!(availability(&store, "PRESENT").0, Availability::Available);
+        assert_eq!(availability(&store, "ABSENT").0, Availability::Missing);
+        store.inaccessible = true;
+        let (avail, detail) = availability(&store, "PRESENT");
+        assert_eq!(avail, Availability::Unavailable);
+        assert!(detail.unwrap().contains("PRESENT"));
+    }
+}

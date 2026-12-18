@@ -16,6 +16,9 @@ pub enum FactoryError {
     #[error("executor startup failed for command '{command}': {message}")]
     ExecutorStartup { command: String, message: String },
 
+    #[error("secret injection failed: {0}")]
+    Secret(String),
+
     #[error("unsupported operation '{name}'; supported operations: {}", supported.join(", "))]
     UnsupportedOperation { name: String, supported: Vec<String> },
 

@@ -96,6 +96,16 @@ Safe by design: the claim is a single atomic SQLite update, so a task is
 claimed by exactly one worker. Still, run one worker (`factory service` or
 one foreground `factory worker`) to keep ordering predictable.
 
+### 17. Task fails at `executor_startup` with a secret diagnostic
+
+A name in `$FACTORY_HOME/config.toml` `[secrets].inject` is missing from
+the OS native credential store, or the store is unavailable/locked. Run
+`factory secrets list` to see which names are `missing` or `unavailable`,
+then `factory secrets set <NAME>` to register or rotate the value. Factory
+never falls back to environment variables or files; if the native store is
+unavailable, unlock or start the OS credential service and retry. The
+diagnostic names the secret but never prints its value.
+
 ## Useful one-liners
 
 ```sh

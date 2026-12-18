@@ -56,6 +56,32 @@ All persistent state lives under `~/Library/Application Support/factory/`:
 Set `FACTORY_HOME=/some/dir` to relocate everything (tests, non-standard
 installs).
 
+## Machine-wide secrets
+
+Executor credentials live in the OS native credential store, not in the
+repository and not in Factory's generated service configuration. The
+machine-local allowlist is `$FACTORY_HOME/config.toml`:
+
+```toml
+[secrets]
+inject = [
+    "TYPESAFE_API_KEY",
+]
+```
+
+Store values with `factory secrets set <NAME>` (secure, no-echo prompt) and
+check them with `factory secrets list`. Any environment variable name is
+supported; none are injected unless listed in this machine-local file.
+Projects cannot grant themselves access to machine credentials.
+
+Secrets are read from native storage immediately before each executor
+spawn, so rotating one with `factory secrets set` affects the next task
+without reinstalling or restarting the service. The worker's own
+environment is not modified. If a configured secret is missing or the
+native store is unavailable, the task fails at `executor_startup` with a
+diagnostic naming the secret; there is no environment or plaintext
+fallback.
+
 ## Install the background service
 
 ```sh

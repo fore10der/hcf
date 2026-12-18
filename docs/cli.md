@@ -63,6 +63,25 @@ Serve the MCP interface over stdio (see agent-integration.md).
 
 Manage the launchd LaunchAgent `com.codefactory.worker`.
 
+### `factory secrets set <NAME>`
+
+Prompt for a secret value without echo and create or update it in the OS
+native credential store (macOS Keychain, Linux kernel keyring/Secret
+Service, Windows Credential Manager). The value is never printed and never
+written to configuration files. No environment-variable or file fallback is
+used.
+
+### `factory secrets list`
+
+List names allowlisted in `$FACTORY_HOME/config.toml` with their
+configuration status and availability (`available`, `missing`,
+`unavailable`). Values are never displayed.
+
+### `factory secrets remove <NAME>`
+
+Delete the named entry from the OS native credential store. The machine
+allowlist is left unchanged.
+
 ## Exit codes
 
 | Code | Meaning |

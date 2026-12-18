@@ -45,9 +45,11 @@ Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
 - `timeout_seconds` — wall-clock limit (default 3600). On expiry the whole
   executor process group is terminated and the task fails at stage
   `execution_timeout`.
-- `[executor.env]` — additional environment variables. Put credentials
-  here only as environment references/values you accept in config; the
-  default stores none in plaintext.
+- `[executor.env]` — additional environment variables. Do not put
+  credentials here: committed project configuration cannot grant access to
+  machine secrets. Machine credentials are allowlisted in
+  `$FACTORY_HOME/config.toml` and stored in the OS native credential store
+  (see `docs/installation.md` and `factory secrets`).
 
 ### `[validation]`
 

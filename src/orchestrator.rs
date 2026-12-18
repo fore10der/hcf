@@ -149,6 +149,9 @@ impl Orchestrator {
                     &ws,
                 ));
             }
+            Err(FactoryError::Secret(message)) => {
+                return Err(stage_fail(Stage::ExecutorStartup, message, &ws));
+            }
             Err(e) => return Err(stage_fail(Stage::Execution, e.to_string(), &ws)),
         };
         let evidence_tail = (!outcome.output.is_empty()).then(|| outcome.output.clone());

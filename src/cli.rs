@@ -10,6 +10,7 @@ use crate::mcp;
 use crate::orchestrator::Orchestrator;
 use crate::paths;
 use crate::projects::Projects;
+use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
 use crate::service;
 use crate::storage::{display_state, Store};
 use crate::worker::Worker;
@@ -82,6 +83,27 @@ pub enum Commands {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Manage machine-wide secrets in the OS native credential store
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SecretsAction {
+    /// Store or update a secret in the OS native credential store
+    Set {
+        /// Environment variable name, e.g. TYPESAFE_API_KEY
+        name: String,
+    },
+    /// List configured secret names and availability without revealing values
+    List,
+    /// Remove a secret from the OS native credential store
+    Remove {
+        /// Environment variable name, e.g. TYPESAFE_API_KEY
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -115,6 +137,7 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::Worker { poll_seconds } => cmd_worker(poll_seconds).await,
         Commands::Mcp => cmd_mcp().await,
         Commands::Service { action } => cmd_service(action),
+        Commands::Secrets { action } => cmd_secrets(action),
     }
 }
 
@@ -348,7 +371,7 @@ async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {
     init_tracing();
     let store = open_store().await?;
     let orchestrator =
-        Orchestrator::new(store, Git::new(), Arc::new(CommandExecutor));
+        Orchestrator::new(store, Git::new(), Arc::new(CommandExecutor::new()));
     let worker = Worker::new(orchestrator);
     let mut worker = worker;
     worker.poll_interval = std::time::Duration::from_secs(poll_seconds.max(1));
@@ -428,6 +451,57 @@ fn cmd_service(action: ServiceAction) -> Result<std::process::ExitCode> {
     Ok(exit_ok())
 }
 
+fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
+    let store = NativeCredentialStore;
+    let secret_err = |e: secrets::SecretError| FactoryError::Secret(e.to_string());
+    match action {
+        SecretsAction::Set { name } => {
+            secrets::validate_secret_name(&name)?;
+            let value = rpassword::prompt_password(format!("Enter value for {name}: "))
+                .map_err(|e| {
+                    FactoryError::user(format!("cannot securely prompt for secret '{name}': {e}"))
+                })?;
+            if value.is_empty() {
+                return Err(FactoryError::user("secret value must not be empty"));
+            }
+            store.set(&name, &value).map_err(secret_err)?;
+            println!("secret '{name}' stored in native credential storage");
+        }
+        SecretsAction::List => {
+            let config = MachineConfig::load()?;
+            let names = config.unique_names();
+            if names.is_empty() {
+                println!(
+                    "no secrets configured in {}",
+                    paths::machine_config_path()?.display()
+                );
+                return Ok(exit_ok());
+            }
+            println!("{:<32} {:<12} {}", "NAME", "CONFIGURED", "AVAILABILITY");
+            let mut details = Vec::new();
+            for name in names {
+                let (available, detail) = secrets::availability(&store, &name);
+                println!("{:<32} {:<12} {}", name, "configured", available.label());
+                if let Some(detail) = detail {
+                    details.push(detail);
+                }
+            }
+            for detail in details {
+                eprintln!("warning: {detail}");
+            }
+        }
+        SecretsAction::Remove { name } => {
+            secrets::validate_secret_name(&name)?;
+            if store.delete(&name).map_err(secret_err)? {
+                println!("secret '{name}' removed from native credential storage");
+            } else {
+                println!("secret '{name}' was not present in native credential storage");
+            }
+        }
+    }
+    Ok(exit_ok())
+}
+
 fn exit_ok() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
@@ -440,6 +514,7 @@ pub fn exit_for(e: &FactoryError) -> std::process::ExitCode {
         | FactoryError::UnknownTask(_)
         | FactoryError::UnsupportedOperation { .. }
         | FactoryError::WithdrawRejected { .. }
+        | FactoryError::Secret(_)
         | FactoryError::InvalidConfig { .. } => std::process::ExitCode::from(2),
         _ => std::process::ExitCode::FAILURE,
     }

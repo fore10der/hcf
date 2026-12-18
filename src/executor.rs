@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::config::{ProjectConfig, KNOWN_OPERATIONS};
 use crate::error::{FactoryError, Result};
+use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
 
 /// Mandatory Git ownership instructions included in every executor prompt.
 ///
@@ -82,7 +84,54 @@ pub trait Executor: Send + Sync {
 
 /// Default executor: run the project-configured command as an unattended
 /// subprocess inside the dedicated worktree (R28).
-pub struct CommandExecutor;
+pub struct CommandExecutor {
+    credentials: Arc<dyn CredentialStore>,
+    /// Test/alternate location for `$FACTORY_HOME/config.toml`.
+    machine_config_path: Option<PathBuf>,
+}
+
+impl CommandExecutor {
+    pub fn new() -> Self {
+        Self {
+            credentials: Arc::new(NativeCredentialStore),
+            machine_config_path: None,
+        }
+    }
+
+    pub fn with_credentials(credentials: Arc<dyn CredentialStore>) -> Self {
+        Self {
+            credentials,
+            machine_config_path: None,
+        }
+    }
+
+    pub fn with_machine_config(credentials: Arc<dyn CredentialStore>, path: PathBuf) -> Self {
+        Self {
+            credentials,
+            machine_config_path: Some(path),
+        }
+    }
+
+    /// Resolve machine-wide allowlisted secrets from native storage immediately
+    /// before spawn. Never consults the inherited environment or project config.
+    fn resolve_secrets(&self) -> Result<Vec<(String, String)>> {
+        let config = match &self.machine_config_path {
+            Some(path) => MachineConfig::load_from(path)?,
+            None => MachineConfig::load()?,
+        };
+        if config.secrets.inject.is_empty() {
+            return Ok(Vec::new());
+        }
+        secrets::resolve_secrets(&config.secrets.inject, self.credentials.as_ref())
+            .map_err(|e| FactoryError::Secret(e.to_string()))
+    }
+}
+
+impl Default for CommandExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Build the seatbelt sandbox profile enforcing permitted operations (R29).
 ///
@@ -246,6 +295,12 @@ impl Executor for CommandExecutor {
         // configured additions; credentials stay ambient, never in config.
         for (k, v) in &config.executor.env {
             cmd.env(k, v);
+        }
+        // Machine-wide allowlisted secrets: resolved from native OS storage
+        // immediately before each spawn so rotation applies to the next task.
+        // Values go only into this child's environment, never the worker's.
+        for (name, value) in self.resolve_secrets()? {
+            cmd.env(&name, &value);
         }
 
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
@@ -527,5 +582,293 @@ mod tests {
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head_before);
         assert_eq!(git(&wt, &["branch", "--list", "evil"]), "");
         assert_eq!(git(&wt, &["diff", "--name-only"]), "f");
+    }
+
+    struct TestStore {
+        values: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+        requested: std::sync::Mutex<Vec<String>>,
+        unavailable: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestStore {
+        fn new(entries: &[(&str, &str)]) -> Arc<Self> {
+            let mut values = std::collections::BTreeMap::new();
+            for (k, v) in entries {
+                values.insert((*k).to_string(), (*v).to_string());
+            }
+            Arc::new(Self {
+                values: std::sync::Mutex::new(values),
+                requested: std::sync::Mutex::new(Vec::new()),
+                unavailable: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn replace(&self, name: &str, value: &str) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), value.to_string());
+        }
+
+        fn set_unavailable(&self, value: bool) {
+            self.unavailable
+                .store(value, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn requested(&self) -> Vec<String> {
+            self.requested.lock().unwrap().clone()
+        }
+
+        fn unavailable_err(&self, name: &str) -> crate::secrets::SecretError {
+            crate::secrets::SecretError::Unavailable {
+                name: name.to_string(),
+                message: "credential store locked".to_string(),
+            }
+        }
+    }
+
+    impl crate::secrets::CredentialStore for TestStore {
+        fn set(
+            &self,
+            name: &str,
+            value: &str,
+        ) -> std::result::Result<(), crate::secrets::SecretError> {
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(self.unavailable_err(name));
+            }
+            self.replace(name, value);
+            Ok(())
+        }
+
+        fn get(
+            &self,
+            name: &str,
+        ) -> std::result::Result<Option<String>, crate::secrets::SecretError> {
+            self.requested.lock().unwrap().push(name.to_string());
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(self.unavailable_err(name));
+            }
+            Ok(self.values.lock().unwrap().get(name).cloned())
+        }
+
+        fn delete(
+            &self,
+            name: &str,
+        ) -> std::result::Result<bool, crate::secrets::SecretError> {
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(self.unavailable_err(name));
+            }
+            Ok(self.values.lock().unwrap().remove(name).is_some())
+        }
+    }
+
+    fn test_executor_config(command: &str) -> ProjectConfig {
+        ProjectConfig {
+            project: crate::config::ProjectSection {
+                name: "p".into(),
+                base_branch: "main".into(),
+            },
+            executor: crate::config::ExecutorSection {
+                command: command.into(),
+                timeout_seconds: 10,
+                env: Default::default(),
+            },
+            validation: Default::default(),
+            permissions: crate::config::PermissionSection {
+                allow: vec!["file_write".into(), "git_read".into()],
+            },
+        }
+    }
+
+    fn unique_secret_name(tag: &str) -> String {
+        format!("FACTORY_TEST_SECRET_{}_{}", tag, std::process::id())
+    }
+
+    async fn execute_with(
+        executor: &CommandExecutor,
+        worktree: &Path,
+        config: ProjectConfig,
+    ) -> Result<ExecutionOutcome> {
+        executor
+            .execute(ExecutionRequest {
+                task_id: "TASK-001".into(),
+                worktree: worktree.to_path_buf(),
+                specification: "spec".into(),
+                spec_path: worktree.join("spec.md"),
+                config,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn injects_only_allowlisted_machine_secrets_into_executor_child() {
+        let name_a = unique_secret_name("A");
+        let name_b = unique_secret_name("B");
+        let skipped = unique_secret_name("SKIPPED");
+        let store = TestStore::new(&[
+            (&name_a, "value-a"),
+            (&name_b, "value-b"),
+            (&skipped, "value-skipped"),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!("[secrets]\ninject = [\"{name_a}\", \"{name_b}\"]\n"),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config);
+        let mut config =
+            test_executor_config(&format!("printf '%s|%s' \"${name_a}\" \"${name_b}\""));
+        // Repository config cannot override a machine-managed secret.
+        config.executor.env.insert(name_a.clone(), "repo-value".into());
+
+        let before = std::env::var(&name_a).ok();
+        let outcome = execute_with(&executor, &worktree, config).await.unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        assert_eq!(outcome.output.trim(), "value-a|value-b");
+        assert_eq!(std::env::var(&name_a).ok(), before);
+        assert_eq!(
+            store.requested(),
+            vec![name_a.clone(), name_b.clone()],
+            "only allowlisted names are retrieved"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_secret_is_picked_up_by_next_executor() {
+        let name = unique_secret_name("ROTATE");
+        let store = TestStore::new(&[(&name, "old-value")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!("[secrets]\ninject = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config);
+        let command = format!("printf '%s' \"${name}\"");
+
+        let first = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config(&command),
+        )
+        .await
+        .unwrap();
+        assert!(first.success);
+        assert_eq!(first.output.trim(), "old-value");
+
+        store.replace(&name, "new-value");
+        let second = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config(&command),
+        )
+        .await
+        .unwrap();
+        assert!(second.success);
+        assert_eq!(second.output.trim(), "new-value");
+    }
+
+    #[tokio::test]
+    async fn missing_secret_fails_before_spawn_with_actionable_diagnostic() {
+        let name = unique_secret_name("MISSING");
+        let store = TestStore::new(&[("OTHER", "unrelated-secret-value")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!("[secrets]\ninject = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store, machine_config);
+        let command = "touch executor-ran";
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config(command),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&name), "diagnostic: {msg}");
+        assert!(msg.contains("factory secrets set"), "diagnostic: {msg}");
+        assert!(!msg.contains("unrelated-secret-value"));
+        assert!(!worktree.join("executor-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn unavailable_store_fails_without_environment_fallback() {
+        let name = unique_secret_name("UNAVAILABLE");
+        std::env::set_var(&name, "ambient-value");
+        let store = TestStore::new(&[(&name, "native-value")]);
+        store.set_unavailable(true);
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!("[secrets]\ninject = [\"{name}\"]\n"),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store, machine_config);
+        let command = "touch executor-ran";
+        let result = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config(command),
+        )
+        .await;
+        std::env::remove_var(&name);
+        let err = result.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&name), "diagnostic: {msg}");
+        assert!(msg.contains("unavailable"), "diagnostic: {msg}");
+        assert!(!msg.contains("ambient-value"));
+        assert!(!msg.contains("native-value"));
+        assert!(!worktree.join("executor-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn no_machine_secrets_leaves_executor_behavior_unchanged() {
+        let store = TestStore::new(&[]);
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_config = tmp.path().join("absent-config.toml");
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store.clone(), missing_config);
+        let command = "printf ok";
+        let outcome = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config(command),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.output.trim(), "ok");
+        assert!(store.requested().is_empty());
+    }
+
+    #[test]
+    fn committed_project_config_cannot_grant_secret_access() {
+        let text = r#"
+[project]
+name = "p"
+[executor]
+command = "true"
+[secrets]
+inject = ["TYPESAFE_API_KEY"]
+"#;
+        assert!(toml::from_str::<ProjectConfig>(text).is_err());
     }
 }
