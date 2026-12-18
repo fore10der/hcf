@@ -3,12 +3,12 @@
 
 [project]
 name = "hcf"
-base_branch = "main"
+base_branch = "master"
 
 [executor]
 # Command run unattended inside the task worktree. It receives the full
 # implementation specification on stdin and via $FACTORY_SPEC_PATH.
-command = "omp --model=local-llm/qfn3.8"
+command = "omp --print --no-session --model=local-llm/qfn3.8"
 timeout_seconds = 3600
 # Credentials are read from the environment, never stored here in plaintext.
 # [executor.env]
@@ -16,11 +16,11 @@ timeout_seconds = 3600
 
 [validation]
 commands = [
-    "npm run typecheck",
-    "npm test",
+    "cargo check --locked",
+    "cargo test --locked",
 ]
 
 [permissions]
 # Recognised operations: file_write, git_read, git_commit, network, subprocess.
 # Operations outside this list fail execution without interactive prompting.
-allow = ["file_write", "git_read", "git_commit"]
+allow = ["file_write", "git_read", "git_commit", "network", "subprocess"]

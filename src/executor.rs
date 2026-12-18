@@ -53,15 +53,14 @@ pub struct CommandExecutor;
 /// configuration does not permit, so unsupported operations fail immediately
 /// with "Operation not permitted" instead of prompting.
 pub fn sandbox_profile(config: &ProjectConfig, worktree: &std::path::Path) -> String {
-    let mut lines = vec![
-        "(version 1)".to_string(),
-        "(allow default)".to_string(),
-    ];
+    let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
     if !config.permissions.is_allowed("network") {
         lines.push("(deny network*)".to_string());
     }
     if !config.permissions.is_allowed("subprocess") {
-        lines.push("(deny process-exec*)".to_string());
+        // sandbox-exec and the shell must exec in place to start the agent.
+        // Block new processes instead; exec retains the sandbox.
+        lines.push("(deny process-fork)".to_string());
     }
     if let Ok(home) = std::env::var("HOME") {
         for cred in [".ssh", ".aws", ".gnupg", ".netrc"] {
@@ -105,12 +104,11 @@ impl Executor for CommandExecutor {
             }
         }
 
-
         let profile = sandbox_profile(&config, &worktree);
         let mut cmd = tokio::process::Command::new("/bin/sh");
         if sandbox_available() {
             cmd.arg("-c").arg(format!(
-                "exec /usr/bin/sandbox-exec -p {} sh -c {}",
+                "exec /usr/bin/sandbox-exec -p {} /bin/sh -c {}",
                 shell_quote(&profile),
                 shell_quote(&config.executor.command)
             ));
@@ -246,11 +244,27 @@ mod tests {
         };
         let p = sandbox_profile(&config, std::path::Path::new("/wt"));
         assert!(p.contains("(deny network*)"));
-        assert!(p.contains("(deny process-exec*)"));
+        assert!(p.contains("(deny process-fork)"));
+        #[cfg(target_os = "macos")]
+        {
+            let run = |script: &str| {
+                std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &p, "/bin/sh", "-c", script])
+                    .output()
+                    .unwrap()
+            };
+            assert!(run("/usr/bin/true").status.success());
+            // A second command prevents the shell from replacing itself.
+            let child = run("/usr/bin/true && exit 0");
+            assert!(!child.status.success());
+            assert!(String::from_utf8_lossy(&child.stderr).contains("Operation not permitted"));
+        }
         assert!(!p.contains("(deny file-write* (subpath \"/wt\"))"));
         config.permissions.allow.push("network".into());
+        config.permissions.allow.push("subprocess".into());
         let p = sandbox_profile(&config, std::path::Path::new("/wt"));
         assert!(!p.contains("(deny network*)"));
+        assert!(!p.contains("(deny process-fork)"));
     }
 
     #[test]
