@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Sixteen common scenarios, each with the fix.
+Common failure scenarios, each with the fix.
 
 ### 1. `factory: ... is not inside a Git repository` (exit 2)
 
@@ -45,32 +45,54 @@ PATH expectations.
 
 The executor ran but exited non-zero. Inspect `factory show <TASK>`
 (executor output tail) and, if the worktree was retained, run the command
-manually inside it.
+manually inside it. Executor process failures end with outcome `ERROR` and
+do not trigger automatic repair.
 
 ### 9. Task fails at `permission_enforcement`
 
-The executor attempted an operation outside `[permissions] allow` — the
-sandbox denied it ("Operation not permitted"). Add the operation (e.g.
-`network`) or change the executor's approach. Debug with
-`FACTORY_SANDBOX=1`/`0` around a manual `factory worker`.
+Either the executor attempted an operation outside `[permissions] allow`
+(the sandbox denied it with "Operation not permitted"), or OS sandbox
+enforcement is unavailable (missing `/usr/bin/sandbox-exec` or
+`FACTORY_SANDBOX=0`). Add the operation (for example `network`) or change
+the executor's approach. Restricted execution always requires the sandbox;
+Factory refuses to run restricted executors unsandboxed. Harness-specific
+tools (such as OMP `--tools`) must also be allowed in `[executor] command`.
 
 ### 10. Task fails at `execution_timeout`
 
-Wall-clock limit (`[executor] timeout_seconds`) hit; the whole executor
-process group was terminated. Raise the timeout or shrink the task.
+Wall-clock limit (`[executor] timeout_seconds`, default 28800) hit; the
+whole executor process group was terminated. Raises an `ERROR` outcome with
+no repair. Raise the timeout or shrink the task.
 
 ### 11. Task fails at `change_verification`
 
-The executor exited 0 but produced no changes (empty implementation). No
-commit was created. Usually means the spec was too vague for the model or
-the agent exited early.
+Either the executor exited 0 without producing changes (empty
+implementation, so validation is not run), or the executor modified Git
+history (HEAD or branch changed). No Factory commit is created. Usually
+means the spec was too vague, the agent exited early, or an executor
+violated the Git ownership rules.
 
-### 12. Task fails at `validation`
+### 12. Task ends with `EXHAUSTED` at `validation`
 
-Executor succeeded; one of the configured `[validation] commands` exited
-non-zero. `factory show <TASK>` lists each command with PASS/FAIL (exit
-codes are in `factory show --json`). The worktree is retained at the path
-shown as `workspace:`.
+Executor succeeded; one or more configured `[validation] commands` failed
+(or exited non-zero) on every allowed attempt. Intermediate failures start
+automatic repairs in the same working copy; when `max_attempts` is
+exhausted the task ends with outcome `EXHAUSTED`, no commit is created, and
+the worktree is retained at the path shown as `workspace:`. Inspect
+`factory show <TASK>` / `factory history <TASK>` for per-attempt verdicts
+and failure reports, then fix the spec/config and resubmit, or use
+`factory task retry <TASK>` for a fresh attempt budget and session while
+preserving the working copy.
+
+### 12b. Task ends with `ERROR` at `validation`, `session`, or `commit_creation`
+
+`ERROR` at `validation` means no reliable verdict was available: command
+startup failure, validation timeout (`[validation] timeout_seconds`, default
+3600), unreadable/invalid runner output, or a required test suite that
+executed zero tests. `ERROR` at `session` means a configured persistent
+session could not be restored and Factory refused to resume an unrelated
+conversation. `ERROR` at `commit_creation` means changes passed validation
+but Git commit creation failed. These stop without further repair.
 
 ### 13. Task fails at `commit_creation`
 
@@ -109,9 +131,10 @@ diagnostic names the secret but never prints its value.
 ## Useful one-liners
 
 ```sh
-factory history TASK-001              # full event timeline
+factory history TASK-001              # full event timeline + attempt table
 factory service logs --lines 200      # worker log tail
 sqlite3 ~/Library/Application\ Support/factory/factory.db \
-  "SELECT id,state,outcome FROM tasks ORDER BY submitted_at DESC LIMIT 10"
-FACTORY_SANDBOX=0 factory worker --poll-seconds 1   # debug without sandbox
+  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"
+sqlite3 ~/Library/Application\ Support/factory/factory.db \
+  "SELECT task_id,attempt_number,validation_verdict,outcome FROM task_attempts ORDER BY id DESC LIMIT 10"
 ```

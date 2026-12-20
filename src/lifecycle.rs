@@ -49,7 +49,7 @@ pub async fn pause(store: &Store, id: &str) -> Result<TaskRecord> {
         .get_task(id)
         .await?
         .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
-    let was_running = task.state == TaskState::Running;
+    let was_running = matches!(task.state, TaskState::Running | TaskState::Validating);
     let from = task.state;
     let record = match store.pause_task(id, Some("paused by owner")).await {
         Ok(record) => record,
@@ -100,6 +100,15 @@ pub async fn retry(store: &Store, id: &str) -> Result<TaskRecord> {
             return Err(e);
         }
     };
+    // A manual retry starts a fresh executor session while preserving the
+    // working copy (the branch and worktree are untouched). Remove the old
+    // dedicated session storage if present.
+    if let Some(ws) = task.workspace_path.as_deref() {
+        let session_dir = Path::new(ws).join("session");
+        if session_dir.exists() {
+            let _ = std::fs::remove_dir_all(&session_dir);
+        }
+    }
     log_transition(id, "retried", "failed -> queued")?;
     Ok(record)
 }

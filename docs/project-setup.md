@@ -1,10 +1,13 @@
 # Project setup
 
 Each registered repository carries `.factory/config.toml`. `factory init`
-writes a template when the file is absent and never overwrites an existing
-one.
+writes the default template when the file is absent and never overwrites or
+rewrites an existing one. Existing configuration files that omit the newer
+fields remain valid and receive compatible defaults.
 
-## Reference
+## Generated defaults
+
+`factory init` writes OMP with Jevstice as the default executor:
 
 ```toml
 [project]
@@ -12,19 +15,33 @@ name = "career-ops"        # registry key (slugified becomes the project id)
 base_branch = "main"       # LOCAL branch task branches are created from
 
 [executor]
-command = "claude -p --dangerously-skip-permissions"
-timeout_seconds = 3600
-# [executor.env]            # extra environment for the executor only
-# PATH_EXTRA = "/opt/homebrew/bin"
+command = """
+omp --print \
+  --model=local-llm/qfn3.8 \
+  --no-extensions \
+  -e "$HOME/.omp/jevstice" \
+  --no-lsp \
+  --tools=read,write,edit,grep,glob,\
+jev_triage,jev_search_relevance,jev_fact_check,\
+jev_requirements,jev_plan_review,jev_consult,\
+jev_context,jev_course_check,jev_acceptance,\
+jev_review,jev_reaim,jev_text_review,\
+jev_anti_slop,jev_issue,jev_todo
+"""
+timeout_seconds = 28800
+max_attempts = 10
+
+[executor.session]
+mode = "persistent"
+start_args = '--session-dir="$FACTORY_SESSION_DIR"'
+resume_args = '--resume="$FACTORY_SESSION_PATH"'
 
 [validation]
-commands = [
-    "npm run typecheck",
-    "npm test",
-]
+commands = []
+timeout_seconds = 3600
 
 [permissions]
-allow = ["file_write", "git_read", "git_commit"]
+allow = ["file_write", "network"]
 ```
 
 Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
@@ -38,38 +55,136 @@ Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
 
 ### `[executor]`
 
-- `command` — run unattended as `/bin/sh -c "<command>"` inside the task
-  worktree. The full specification arrives on stdin and at the file named
-  by `$FACTORY_SPEC_PATH`. Other environment: `FACTORY_TASK_ID`,
-  `FACTORY_WORKTREE`, `FACTORY_PROJECT_NAME`, `FACTORY_BASE_BRANCH`, `CI=1`.
-- `timeout_seconds` — wall-clock limit (default 3600). On expiry the whole
-  executor process group is terminated and the task fails at stage
-  `execution_timeout`.
+- `command` — arbitrary compatible executor command run unattended as
+  `/bin/sh -c "<command>"` inside the task worktree. It receives the task
+  instructions (initial requirements or repair feedback) on **stdin** and
+  the immutable original specification at `$FACTORY_SPEC_PATH`. Other
+  environment: `FACTORY_TASK_ID`, `FACTORY_WORKTREE`,
+  `FACTORY_PROJECT_NAME`, `FACTORY_BASE_BRANCH`, `FACTORY_ATTEMPT`,
+  `FACTORY_MAX_ATTEMPTS`, `CI=1`. No harness-specific arguments are added
+  by Factory.
+- `timeout_seconds` — wall-clock limit for one executor invocation
+  (default 28800). On expiry the whole executor process group is terminated
+  and the task ends with outcome `ERROR` at stage `execution_timeout`; no
+  repair starts.
+- `max_attempts` — total attempts including the initial implementation
+  (default 10; must be positive). The first implementation is attempt 1,
+  so 10 allows one implementation and up to nine repairs. Passing
+  validation on the final allowed attempt still succeeds.
 - `[executor.env]` — additional environment variables. Do not put
   credentials here: committed project configuration cannot grant access to
   machine secrets. Machine credentials are allowlisted in
   `$FACTORY_HOME/config.toml` and stored in the OS native credential store
   (see `docs/installation.md` and `factory secrets`).
 
+### `[executor.session]`
+
+Optional; when absent (or `mode = "stateless"`) every attempt is a fresh
+executor invocation. Both modes preserve the worktree and all uncommitted
+changes between attempts.
+
+- `mode = "stateless"` — each attempt receives the original requirements
+  (for repairs) and the latest failure report on stdin. No session storage
+  is used.
+- `mode = "persistent"` — the initial implementation receives `start_args`;
+  Factory persists the conversation artifact in a dedicated per-task
+  directory exposed as `$FACTORY_SESSION_DIR` and records its path. Repairs
+  receive `resume_args` with `$FACTORY_SESSION_PATH` pointing at that exact
+  artifact and receive failure feedback on stdin. If the recorded session
+  cannot be restored, the task ends with `ERROR` at stage `session`; Factory
+  never silently starts an unrelated conversation.
+- `start_args` / `resume_args` are shell snippets appended to `command`.
+  Any harness-specific flags or resumption mechanism belong here, not in
+  the controller. `$FACTORY_SESSION_DIR` and `$FACTORY_SESSION_PATH` are
+  also available as environment variables for commands that do not use
+  flags.
+
+OMP (`--session-dir`, `--resume`) is one integration for this interface.
+Another harness can use different flags or read the environment variables;
+the execution controller is unchanged.
+
 ### `[validation]`
 
-`commands` run **after** the executor, inside the same worktree, in order,
-each via `/bin/sh -c`. The factory runs them itself — executor-reported
-success is never trusted. An empty list means "no validation step"
-(completed outcome notes this).
+`commands` run **after every successful implementation or repair attempt**,
+inside the same worktree, in order, each via `/bin/sh -c`. Factory runs them
+itself — executor-reported success is never trusted.
+
+- `commands = []` (default) — validation is skipped, recorded as
+  `SKIPPED`, and a successful implementation is committed. Factory never
+  discovers tests automatically.
+- `timeout_seconds` — maximum wall-clock time for each validation command
+  (default 3600). On expiry the command is terminated and the verdict is
+  `ERROR`; no repair starts.
+- `runner` — output adapter: `auto` (default), `generic`, `cargo`,
+  `pytest`, `jest`, `vitest`, or `gotest`. `auto` recognizes common test
+  invocations (`cargo test`, `pytest`, `python -m pytest`, `go test`,
+  `jest`, `vitest`); other commands use `generic` semantics (exit status
+  only). Known test runners require at least one executed test: a suite
+  that executes zero tests is `ERROR`, never inferred as success.
+
+Verdicts:
+
+| Verdict | Meaning | Controller behavior |
+| --- | --- | --- |
+| `PASS` | Required validation completed successfully | Commit and finish `SUCCEEDED` |
+| `FAIL` | Completed validation reported failures | Repair if attempts remain; otherwise `EXHAUSTED` |
+| `ERROR` | Reliable verdict unavailable (startup failure, timeout, invalid/unreadable result, zero tests when a suite is required) | Stop immediately with outcome `ERROR` |
+
+Repair prompts include the original requirements, the latest tested working
+copy, the latest failure report (failed commands, failed test names,
+expected/actual results when available, diagnostics), and the current
+attempt number and maximum. The executor is instructed to repair in place
+without weakening assertions, skipping tests, or changing acceptance
+criteria. Validation configuration is loaded once by Factory and `.factory`
+is read-only to the executor.
 
 ### `[permissions]`
 
 `allow` lists operations the executor may perform. Recognised operations:
-`file_write`, `git_read`, `git_commit`, `network`, `subprocess`. An
-unrecognised name is a configuration error. On macOS the executor runs
-under `/usr/bin/sandbox-exec` with a profile denying what is not allowed
-(e.g. no `network` → socket operations fail with "Operation not permitted"
-instead of prompting). Git metadata writes are always denied regardless of
-`allow`: the executor may edit working-tree files and run read-only Git
-commands, but the factory owns all refs, objects, and commits. Set
-`FACTORY_SANDBOX=0` to disable the sandbox for debugging; HEAD is still
-verified before and after execution.
+`file_write`, `git_read`, `git_commit`, `network`, `subprocess`. Defaults
+when absent: `["file_write", "network"]`. An unrecognised name is a
+configuration error.
+
+On macOS the executor runs under `/usr/bin/sandbox-exec` with a profile
+denying what is not allowed (for example no `network` denies `network*`;
+no `subprocess` denies `process-fork`; no `file_write` denies all file
+writes). Harness-specific tool allowlists (such as OMP `--tools`) belong in
+`[executor] command`. Git metadata writes and `.factory` writes are always
+denied regardless of `allow`: the executor may edit working-tree files and
+run read-only Git commands, but Factory owns all refs, objects, commits,
+and validation configuration.
+
+The OS sandbox is required. If it is unavailable (for example a non-macOS
+host without `/usr/bin/sandbox-exec`, or `FACTORY_SANDBOX=0`), restricted
+execution fails with a `permission_enforcement` diagnostic instead of
+running unsandboxed.
+
+## Alternative executor example
+
+```toml
+[project]
+name = "my-project"
+base_branch = "main"
+
+[executor]
+command = "my-coding-agent --non-interactive"
+timeout_seconds = 28800
+max_attempts = 10
+
+[executor.session]
+mode = "stateless"
+
+[validation]
+commands = ["make test"]
+timeout_seconds = 3600
+runner = "generic"
+
+[permissions]
+allow = ["file_write", "network"]
+```
+
+Factory appends no OMP-specific arguments, requires no Jevstice extension,
+and has no dependency on OMP session storage.
 
 ## Re-registering
 

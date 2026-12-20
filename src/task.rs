@@ -55,7 +55,12 @@ impl TaskState {
         match self {
             TaskState::Queued => &[TaskState::Running, TaskState::Withdrawn, TaskState::Paused],
             TaskState::Running => &[TaskState::Validating, TaskState::Failed, TaskState::Paused],
-            TaskState::Validating => &[TaskState::Completed, TaskState::Failed],
+            TaskState::Validating => &[
+                TaskState::Running,
+                TaskState::Completed,
+                TaskState::Failed,
+                TaskState::Paused,
+            ],
             TaskState::Paused => &[TaskState::Queued],
             TaskState::Completed | TaskState::Withdrawn => &[TaskState::Terminal],
             TaskState::Failed => &[TaskState::Terminal, TaskState::Queued],
@@ -91,6 +96,7 @@ pub enum Stage {
     Execution,
     PermissionEnforcement,
     ExecutionTimeout,
+    Session,
     Validation,
     ChangeVerification,
     CommitCreation,
@@ -104,6 +110,7 @@ impl Stage {
             Stage::Execution => "execution",
             Stage::PermissionEnforcement => "permission_enforcement",
             Stage::ExecutionTimeout => "execution_timeout",
+            Stage::Session => "session",
             Stage::Validation => "validation",
             Stage::ChangeVerification => "change_verification",
             Stage::CommitCreation => "commit_creation",
@@ -117,6 +124,7 @@ impl Stage {
             "execution" => Some(Stage::Execution),
             "permission_enforcement" => Some(Stage::PermissionEnforcement),
             "execution_timeout" => Some(Stage::ExecutionTimeout),
+            "session" => Some(Stage::Session),
             "validation" => Some(Stage::Validation),
             "change_verification" => Some(Stage::ChangeVerification),
             "commit_creation" => Some(Stage::CommitCreation),
@@ -160,6 +168,8 @@ mod tests {
         assert!(!TaskState::Running.can_transition(TaskState::Withdrawn));
         assert!(TaskState::Validating.can_transition(TaskState::Completed));
         assert!(TaskState::Validating.can_transition(TaskState::Failed));
+        assert!(TaskState::Validating.can_transition(TaskState::Running));
+        assert!(TaskState::Validating.can_transition(TaskState::Paused));
         assert!(TaskState::Completed.can_transition(TaskState::Terminal));
         assert!(TaskState::Failed.can_transition(TaskState::Terminal));
         assert!(TaskState::Withdrawn.can_transition(TaskState::Terminal));

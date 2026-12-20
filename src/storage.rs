@@ -1,5 +1,5 @@
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +62,54 @@ pub struct TaskRecord {
     pub workspace_path: Option<String>,
     pub validation_json: Option<String>,
     pub executor_output_tail: Option<String>,
+    /// Completed attempts in the current attempt budget.
+    pub attempts_used: u32,
+    /// Maximum attempts for the current attempt budget, when execution began.
+    pub max_attempts: Option<u32>,
+    /// Opaque persistent session handle/path, when applicable.
+    pub session_id: Option<String>,
+}
+
+/// One completed attempt (implementation or repair) and its validation outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TaskAttempt {
+    pub id: i64,
+    pub task_id: String,
+    pub attempt_number: u32,
+    pub started_at: String,
+    pub finished_at: String,
+    pub executor_success: Option<bool>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub permission_denied: bool,
+    pub output_tail: Option<String>,
+    /// `PASS`, `FAIL`, `ERROR`, `SKIPPED`, or `None` when validation did not run.
+    pub validation_verdict: Option<String>,
+    pub validation_json: Option<String>,
+    pub session_id: Option<String>,
+    /// Attempt-level result: `SUCCEEDED`, `FAILED`, `EXHAUSTED`, or `ERROR`.
+    pub outcome: String,
+    pub error_detail: Option<String>,
+}
+
+/// Input for recording one completed attempt.
+#[derive(Debug, Clone, Default)]
+pub struct NewAttempt {
+    pub task_id: String,
+    pub attempt_number: u32,
+    pub max_attempts: u32,
+    pub started_at: String,
+    pub finished_at: String,
+    pub executor_success: Option<bool>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub permission_denied: bool,
+    pub output_tail: Option<String>,
+    pub validation_verdict: Option<String>,
+    pub validation_json: Option<String>,
+    pub session_id: Option<String>,
+    pub outcome: String,
+    pub error_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -152,7 +200,31 @@ CREATE INDEX IF NOT EXISTS idx_notifications_due
     ON notifications(status, next_attempt_at);
 "#;
 
-const SCHEMA_VERSION: i64 = 2;
+const MIGRATION_V3: &str = r#"
+ALTER TABLE tasks ADD COLUMN attempts_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN max_attempts INTEGER;
+ALTER TABLE tasks ADD COLUMN session_id TEXT;
+CREATE TABLE IF NOT EXISTS task_attempts (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id               TEXT NOT NULL REFERENCES tasks(id),
+    attempt_number        INTEGER NOT NULL,
+    started_at            TEXT NOT NULL,
+    finished_at           TEXT NOT NULL,
+    executor_success      INTEGER,
+    exit_code             INTEGER,
+    timed_out             INTEGER NOT NULL DEFAULT 0,
+    permission_denied     INTEGER NOT NULL DEFAULT 0,
+    output_tail           TEXT,
+    validation_verdict    TEXT,
+    validation_json       TEXT,
+    session_id            TEXT,
+    outcome               TEXT NOT NULL,
+    error_detail          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_attempts_task ON task_attempts(task_id);
+"#;
+
+const SCHEMA_VERSION: i64 = 3;
 
 impl Store {
     pub fn pool(&self) -> &sqlx::SqlitePool {
@@ -237,6 +309,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 2");
             version = 2;
+        }
+        if version < 3 {
+            let mut tx = self.pool.begin().await?;
+            for stmt in MIGRATION_V3.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(3_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 3");
+            version = 3;
         }
         let _ = version;
         Ok(())
@@ -366,6 +453,9 @@ impl Store {
             workspace_path: None,
             validation_json: None,
             executor_output_tail: None,
+            attempts_used: 0,
+            max_attempts: None,
+            session_id: None,
         })
     }
 
@@ -384,7 +474,8 @@ impl Store {
         let row = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail
+                    workspace_path, validation_json, executor_output_tail,
+                    attempts_used, max_attempts, session_id
              FROM tasks WHERE id = ?",
         )
         .bind(id)
@@ -417,7 +508,8 @@ impl Store {
             sqlx::query_as::<_, TaskRow>(
                 "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                         finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                        workspace_path, validation_json, executor_output_tail
+                        workspace_path, validation_json, executor_output_tail,
+                    attempts_used, max_attempts, session_id
                  FROM tasks WHERE project_id = ? ORDER BY submitted_at, id",
             )
             .bind(pid)
@@ -427,7 +519,8 @@ impl Store {
             sqlx::query_as::<_, TaskRow>(
                 "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                         finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                        workspace_path, validation_json, executor_output_tail
+                        workspace_path, validation_json, executor_output_tail,
+                    attempts_used, max_attempts, session_id
                  FROM tasks ORDER BY submitted_at, id",
             )
             .fetch_all(&self.pool)
@@ -445,7 +538,8 @@ impl Store {
         let row = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail
+                    workspace_path, validation_json, executor_output_tail,
+                    attempts_used, max_attempts, session_id
              FROM tasks WHERE state = 'queued' ORDER BY submitted_at, id LIMIT 1",
         )
         .fetch_optional(&mut *tx)
@@ -590,12 +684,15 @@ impl Store {
             .get_task(id)
             .await?
             .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
-        if !matches!(task.state, TaskState::Queued | TaskState::Running) {
+        if !matches!(
+            task.state,
+            TaskState::Queued | TaskState::Running | TaskState::Validating
+        ) {
             return Err(FactoryError::TaskActionRejected {
                 action: "pause".to_string(),
                 task: id.to_string(),
                 state: task.state.as_str().to_string(),
-                reason: "only queued or running tasks can be paused".to_string(),
+                reason: "only queued, running or validating tasks can be paused".to_string(),
             });
         }
         self.lifecycle_transition(id, task.state, TaskState::Paused, detail, Some("paused"))
@@ -633,7 +730,15 @@ impl Store {
         // the raw `failed` state only exists transiently inside finish.
         let failed = task.state == TaskState::Failed
             || (task.state == TaskState::Terminal
-                && matches!(task.outcome.as_deref(), Some("failed") | Some("interrupted")));
+                && matches!(
+                    task.outcome.as_deref(),
+                    Some("failed")
+                        | Some("interrupted")
+                        | Some("EXHAUSTED")
+                        | Some("ERROR")
+                        | Some("exhausted")
+                        | Some("error")
+                ));
         if !failed {
             return Err(FactoryError::TaskActionRejected {
                 action: "retry".to_string(),
@@ -648,7 +753,8 @@ impl Store {
         let updated = sqlx::query(
             "UPDATE tasks SET state = 'queued', outcome = NULL, failure_stage = NULL,
                     failure_detail = NULL, started_at = NULL, finished_at = NULL,
-                    validation_json = NULL, executor_output_tail = NULL
+                    validation_json = NULL, executor_output_tail = NULL,
+                    attempts_used = 0, max_attempts = NULL, session_id = NULL
              WHERE id = ? AND state = ?",
         )
         .bind(id)
@@ -724,6 +830,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM task_events WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM task_attempts WHERE task_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -862,7 +972,8 @@ impl Store {
         let rows = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail
+                    workspace_path, validation_json, executor_output_tail,
+                    attempts_used, max_attempts, session_id
              FROM tasks WHERE state IN ('running', 'validating') ORDER BY submitted_at, id",
         )
         .fetch_all(&self.pool)
@@ -900,6 +1011,128 @@ impl Store {
     pub async fn set_validating(&self, id: &str) -> Result<()> {
         self.transition(id, TaskState::Running, TaskState::Validating, None)
             .await
+    }
+
+    /// Return from validation to running for another automatic repair attempt.
+    /// Returns false when the task is no longer validating (for example it was
+    /// paused or discarded concurrently).
+    pub async fn set_running_for_repair(&self, id: &str, detail: &str) -> Result<bool> {
+        let at = now_iso();
+        let mut tx = self.pool.begin().await?;
+        let updated =
+            sqlx::query("UPDATE tasks SET state = 'running' WHERE id = ? AND state = 'validating'")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        if updated.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'state_running', ?)",
+        )
+        .bind(id)
+        .bind(&at)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Persist one completed attempt and advance the current attempt budget.
+    /// Skipped when the task was paused or discarded concurrently.
+    pub async fn record_attempt(&self, attempt: &NewAttempt) -> Result<()> {
+        match self.get_task(&attempt.task_id).await? {
+            None => return Ok(()),
+            Some(current)
+                if matches!(current.state, TaskState::Paused | TaskState::Discarding) =>
+            {
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        let at = now_iso();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO task_attempts
+                (task_id, attempt_number, started_at, finished_at, executor_success,
+                 exit_code, timed_out, permission_denied, output_tail,
+                 validation_verdict, validation_json, session_id, outcome, error_detail)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&attempt.task_id)
+        .bind(attempt.attempt_number as i64)
+        .bind(&attempt.started_at)
+        .bind(&attempt.finished_at)
+        .bind(attempt.executor_success.map(|b| if b { 1i64 } else { 0i64 }))
+        .bind(attempt.exit_code.map(|c| c as i64))
+        .bind(if attempt.timed_out { 1i64 } else { 0i64 })
+        .bind(if attempt.permission_denied { 1i64 } else { 0i64 })
+        .bind(&attempt.output_tail)
+        .bind(&attempt.validation_verdict)
+        .bind(&attempt.validation_json)
+        .bind(&attempt.session_id)
+        .bind(&attempt.outcome)
+        .bind(&attempt.error_detail)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tasks SET attempts_used = ?, max_attempts = ?,
+                    session_id = COALESCE(?, session_id),
+                    validation_json = COALESCE(?, validation_json),
+                    executor_output_tail = COALESCE(?, executor_output_tail)
+             WHERE id = ?",
+        )
+        .bind(attempt.attempt_number as i64)
+        .bind(attempt.max_attempts as i64)
+        .bind(&attempt.session_id)
+        .bind(&attempt.validation_json)
+        .bind(&attempt.output_tail)
+        .bind(&attempt.task_id)
+        .execute(&mut *tx)
+        .await?;
+        let detail = format!(
+            "attempt {}/{}: {}{}{}",
+            attempt.attempt_number,
+            attempt.max_attempts,
+            attempt.outcome,
+            attempt
+                .validation_verdict
+                .as_deref()
+                .map(|v| format!(", validation {v}"))
+                .unwrap_or_default(),
+            attempt
+                .error_detail
+                .as_deref()
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default()
+        );
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'attempt_finished', ?)",
+        )
+        .bind(&attempt.task_id)
+        .bind(&at)
+        .bind(&detail)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Complete attempt history for a task in chronological order.
+    pub async fn task_attempts(&self, id: &str) -> Result<Vec<TaskAttempt>> {
+        let rows = sqlx::query_as::<_, AttemptRow>(
+            "SELECT id, task_id, attempt_number, started_at, finished_at,
+                    executor_success, exit_code, timed_out, permission_denied,
+                    output_tail, validation_verdict, validation_json, session_id,
+                    outcome, error_detail
+             FROM task_attempts WHERE task_id = ? ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(AttemptRow::into_record).collect())
     }
 
     // ----- notification outbox -----
@@ -1163,6 +1396,47 @@ pub struct TaskEvidence {
 }
 
 #[derive(sqlx::FromRow)]
+struct AttemptRow {
+    id: i64,
+    task_id: String,
+    attempt_number: i64,
+    started_at: String,
+    finished_at: String,
+    executor_success: Option<i64>,
+    exit_code: Option<i64>,
+    timed_out: i64,
+    permission_denied: i64,
+    output_tail: Option<String>,
+    validation_verdict: Option<String>,
+    validation_json: Option<String>,
+    session_id: Option<String>,
+    outcome: String,
+    error_detail: Option<String>,
+}
+
+impl AttemptRow {
+    fn into_record(self) -> TaskAttempt {
+        TaskAttempt {
+            id: self.id,
+            task_id: self.task_id,
+            attempt_number: self.attempt_number.max(0) as u32,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            executor_success: self.executor_success.map(|v| v != 0),
+            exit_code: self.exit_code.and_then(|c| i32::try_from(c).ok()),
+            timed_out: self.timed_out != 0,
+            permission_denied: self.permission_denied != 0,
+            output_tail: self.output_tail,
+            validation_verdict: self.validation_verdict,
+            validation_json: self.validation_json,
+            session_id: self.session_id,
+            outcome: self.outcome,
+            error_detail: self.error_detail,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
 struct TaskRow {
     id: String,
     project_id: String,
@@ -1180,6 +1454,9 @@ struct TaskRow {
     workspace_path: Option<String>,
     validation_json: Option<String>,
     executor_output_tail: Option<String>,
+    attempts_used: i64,
+    max_attempts: Option<i64>,
+    session_id: Option<String>,
 }
 
 impl TaskRow {
@@ -1201,6 +1478,9 @@ impl TaskRow {
             workspace_path: self.workspace_path,
             validation_json: self.validation_json,
             executor_output_tail: self.executor_output_tail,
+            attempts_used: self.attempts_used.max(0) as u32,
+            max_attempts: self.max_attempts.and_then(|n| u32::try_from(n).ok()),
+            session_id: self.session_id,
         }
     }
 }
@@ -1213,8 +1493,15 @@ pub fn ts_display(iso: &str) -> String {
 /// effective state so CLI and MCP agree (R17, A25).
 pub fn display_state(t: &TaskRecord) -> String {
     match t.outcome.as_deref() {
-        Some(o) if o.starts_with("completed") => "completed".to_string(),
-        Some("failed") | Some("interrupted") => "failed".to_string(),
+        Some(o) if o.starts_with("completed") || o == "SUCCEEDED" || o == "succeeded" => {
+            "completed".to_string()
+        }
+        Some("failed")
+        | Some("interrupted")
+        | Some("EXHAUSTED")
+        | Some("ERROR")
+        | Some("exhausted")
+        | Some("error") => "failed".to_string(),
         Some("withdrawn by owner") => "withdrawn".to_string(),
         _ => t.state.as_str().to_string(),
     }

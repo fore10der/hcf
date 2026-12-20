@@ -35,8 +35,11 @@ outcome, submitted_at.
 
 ### `factory show <task> [--json]`
 
-Full detail: specification, state, timestamps, failure stage/detail, branch
-and commit refs, validation results, executor output tail, workspace path.
+Full detail: specification, state, terminal outcome, attempt count/max,
+persistent session identifier, timestamps, failure stage/detail, branch and
+commit refs, validation verdict/results (or `SKIPPED`), per-attempt history
+with individual executor results and validation verdicts, executor output
+tail, and workspace path.
 
 ### `factory remove <task>`
 
@@ -45,25 +48,29 @@ a running or finished task exits 2.
 
 ### `factory task pause <task>`
 
-Pause a **queued** or **running** task. A running task's executor process
-group is terminated gracefully (SIGTERM, then SIGKILL); its workspace,
-branch, commits and uncommitted changes stay in place. The paused state is
-durable: the scheduler skips paused tasks across factory or machine
+Pause a **queued**, **running** or **validating** task. A running task's
+executor process group is terminated gracefully (SIGTERM, then SIGKILL);
+its workspace, branch, commits, uncommitted changes, completed attempt
+progress and persistent session identity stay in place. The paused state
+is durable: the scheduler skips paused tasks across factory or machine
 restarts. Any other state exits 2.
 
 ### `factory task resume <task>`
 
 Resume a **paused** task: back to `queued` on the same workspace (the
-dirty worktree is reused as-is, never reset). Any other state exits 2.
+dirty worktree, attempt progress and applicable persistent session are
+preserved; the working copy is never reset). Any other state exits 2.
 
 ### `factory task retry <task>`
 
-Retry a **failed** task: back to `queued` on the same branch with the
-stale attempt results cleared (outcome, failure stage/detail, timestamps,
-validation, output tail). Workspace recovery is shared with resume: the
-dirty worktree is reused when present, recreated from the branch when
-only the branch remains, or initialized normally when the failure
-preceded workspace creation. Any other state exits 2.
+Retry a **failed** (including `EXHAUSTED` and `ERROR`) task: back to
+`queued` on the same branch with a **fresh attempt budget** and **fresh
+executor session** (attempts used, session identity, outcome, failure
+stage/detail, timestamps, validation and output tail are cleared, and old
+session storage is removed). The available working copy is preserved:
+workspace recovery reuses the dirty worktree when present, recreates it
+from the branch when only the branch remains, or initializes normally when
+the failure preceded workspace creation. Any other state exits 2.
 
 ### `factory task discard <task>`
 
@@ -82,14 +89,18 @@ best-effort `*_failed` alerts; discard logs locally only.
 ### `factory history <task>`
 
 Chronological event log (submitted, claimed, workspace_created,
-executor_finished, result_*, delivered, …).
+attempt_started, executor_finished, attempt_finished, validation_skipped,
+result_*, delivered, …), followed by the per-attempt history table showing
+attempt number, attempt outcome, executor result, validation verdict and
+error detail.
 
 ### `factory logs <task> [--follow]`
 
 Display the complete collected executor output for a task, with stdout and
-stderr preserved in observed chronological order. `--follow` prints existing
-output and streams new output while the task is queued or running, exiting
-once the task reaches a result state.
+stderr preserved in observed chronological order; outputs of repair
+attempts are appended. `--follow` prints existing output and streams new
+output while the task is queued or running, exiting once the task reaches a
+result state.
 
 Logs are persisted incrementally in a task-specific file under Factory
 control (`logs/tasks/<task>.log`) as execution proceeds, so partial output
@@ -165,12 +176,20 @@ deliveries after a restart.
 | 1 | unexpected/internal error |
 | 2 | actionable user error (unknown project/task, bad config, withdrawal or lifecycle action rejected, …) |
 
-## Task states
+## Task states and terminal outcomes
 
 `queued → running → validating → terminal`, with `withdrawn` and `failed`
-as alternate results. The stored row rests at `terminal` after a result is
-recorded; `list`/`show` display the effective result (`completed`,
-`failed`, `withdrawn`) instead.
+as alternate results. During automatic repair the task returns from
+`validating` to `running` for the next attempt. The stored row rests at
+`terminal` after a result is recorded; `list`/`show` display the effective
+result state (`completed`, `failed`, `withdrawn`) while `outcome` records
+the explicit terminal outcome:
+
+| Outcome | Meaning |
+| --- | --- |
+| `SUCCEEDED` | Validation passed or was intentionally skipped |
+| `EXHAUSTED` | Final allowed attempt failed validation |
+| `ERROR` | Execution, session, Git safety or validation could not complete reliably |
 
 Owner lifecycle commands add `paused` (skipped by the scheduler until
 `factory task resume`) and the transient `discarding` marker used while a
@@ -179,7 +198,10 @@ confirmed discard cleans up Git resources and deletes the row.
 ## Failure stages
 
 `workspace_creation`, `executor_startup`, `execution`,
-`permission_enforcement`, `execution_timeout`, `validation`,
-`change_verification`, `commit_creation`. A failure records stage + detail
-and never retries automatically (`factory task retry` is manual); the
-worker continues with the next queued task.
+`permission_enforcement`, `execution_timeout`, `session`, `validation`,
+`change_verification`, `commit_creation`. A terminal failure records stage
++ detail. Intermediate validation failures during automatic repair are
+recorded per attempt and do not stop the task or emit terminal failure
+notifications. Manual `factory task retry` starts a fresh attempt budget
+and session; the worker continues with the next queued task after any
+terminal outcome.

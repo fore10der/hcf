@@ -306,6 +306,8 @@ async fn cmd_list(project: Option<String>, json: bool) -> Result<std::process::E
                     "id": t.id, "project": t.project_id, "title": t.title,
                     "state": display_state(t), "outcome": t.outcome,
                     "submitted_at": t.submitted_at,
+                    "attempts_used": t.attempts_used,
+                    "max_attempts": t.max_attempts,
                 })
             })
             .collect();
@@ -330,6 +332,11 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
         .await?
         .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
     let events = store.task_events(task).await?;
+    let attempts = store.task_attempts(task).await?;
+    let validation_report = t
+        .validation_json
+        .as_ref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
     if json {
         let v = serde_json::json!({
             "id": t.id, "project": t.project_id, "title": t.title,
@@ -340,8 +347,12 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "failure_detail": t.failure_detail,
             "branch": t.branch, "commit": t.commit,
             "workspace_path": t.workspace_path,
+            "attempts_used": t.attempts_used,
+            "max_attempts": t.max_attempts,
+            "session_id": t.session_id,
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
             "executor_output_tail": t.executor_output_tail,
+            "attempts": attempts,
             "events": events,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
@@ -353,6 +364,14 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
     println!("state:       {}", display_state(&t));
     if let Some(o) = &t.outcome {
         println!("outcome:     {o}");
+    }
+    if let Some(max) = t.max_attempts {
+        println!("attempts:    {}/{}", t.attempts_used, max);
+    } else if t.attempts_used > 0 {
+        println!("attempts:    {}", t.attempts_used);
+    }
+    if let Some(session) = &t.session_id {
+        println!("session:     {session}");
     }
     println!("submitted:   {}", t.submitted_at);
     if let Some(s) = &t.started_at {
@@ -373,16 +392,51 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
     if let Some(w) = &t.workspace_path {
         println!("workspace:   {w}");
     }
-    if let Some(v) = &t.validation_json {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(v) {
+    if let Some(parsed) = &validation_report {
+        let skipped = parsed
+            .get("skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if skipped {
+            println!("validation:  SKIPPED");
+        } else {
+            let verdict = parsed
+                .get("verdict")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            println!("validation:  {verdict}");
             if let Some(results) = parsed.get("results").and_then(|r| r.as_array()) {
-                println!("validation:");
                 for r in results {
                     let cmd = r.get("command").and_then(|c| c.as_str()).unwrap_or("?");
-                    let ok = r.get("passed").and_then(|p| p.as_bool()).unwrap_or(false);
-                    println!("  [{}] {cmd}", if ok { "PASS" } else { "FAIL" });
+                    let verdict = r
+                        .get("verdict")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if r.get("passed").and_then(|p| p.as_bool()).unwrap_or(false) {
+                                "PASS".to_string()
+                            } else {
+                                "FAIL".to_string()
+                            }
+                        });
+                    println!("  [{verdict}] {cmd}");
                 }
             }
+        }
+    }
+    if !attempts.is_empty() {
+        println!("execution attempts:");
+        for a in &attempts {
+            let verdict = a.validation_verdict.as_deref().unwrap_or("-");
+            let detail = a
+                .error_detail
+                .as_deref()
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            println!(
+                "  attempt {}: {} (validation {verdict}){detail}",
+                a.attempt_number, a.outcome
+            );
         }
     }
     if let Some(tail) = &t.executor_output_tail {
@@ -547,6 +601,26 @@ async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
             e.kind,
             e.detail.clone().unwrap_or_default()
         );
+    }
+    let attempts = store.task_attempts(task).await?;
+    if !attempts.is_empty() {
+        println!();
+        println!(
+            "{:<8} {:<12} {:<10} {:<12} DETAIL",
+            "ATTEMPT", "OUTCOME", "EXECUTOR", "VALIDATION"
+        );
+        for a in &attempts {
+            println!(
+                "{:<8} {:<12} {:<10} {:<12} {}",
+                a.attempt_number,
+                a.outcome,
+                a.executor_success
+                    .map(|s| if s { "ok" } else { "failed" })
+                    .unwrap_or("-"),
+                a.validation_verdict.as_deref().unwrap_or("-"),
+                a.error_detail.clone().unwrap_or_default()
+            );
+        }
     }
     Ok(exit_ok())
 }

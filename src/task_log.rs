@@ -171,10 +171,34 @@ impl LogCapture {
         path: &Path,
         secret_values: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self> {
+        Self::open(path, secret_values, false)
+    }
+
+    /// Open the task log in append mode for repair attempts, preserving the
+    /// output of earlier attempts.
+    pub fn create_append<'a>(
+        path: &Path,
+        secret_values: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        Self::open(path, secret_values, true)
+    }
+
+    fn open<'a>(
+        path: &Path,
+        secret_values: impl IntoIterator<Item = &'a str>,
+        append: bool,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(path)?;
+        let file = if append {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+        } else {
+            File::create(path)?
+        };
         Ok(Self {
             redactor: StreamRedactor::new(secret_values),
             tail: RollingTail::new(),

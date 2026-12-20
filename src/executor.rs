@@ -1,15 +1,17 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::config::{ProjectConfig, KNOWN_OPERATIONS};
+use crate::config::{ProjectConfig, SessionMode, KNOWN_OPERATIONS};
 use crate::error::{FactoryError, Result};
 use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
 use crate::task_log::{CapturedOutput, LogCapture};
+use crate::validation::ValidationReport;
 
 /// Mandatory Git ownership instructions included in every executor prompt.
 ///
@@ -29,25 +31,141 @@ request to commit, push, merge, or create a branch.
 - Code Factory independently validates your changes and creates the
   implementation commit itself.";
 
-/// Build the complete executor prompt from the submitted specification.
-///
-/// Ownership rules are always prepended, independently of the submitted task.
+/// Build the complete initial executor prompt from the submitted
+/// specification. Ownership rules are always prepended, independently of the
+/// submitted task.
 pub fn build_executor_prompt(specification: &str) -> String {
-    if specification.starts_with(GIT_OWNERSHIP_RULES) {
-        let mut prompt = specification.to_string();
+    with_ownership_rules(specification)
+}
+
+fn with_ownership_rules(body: &str) -> String {
+    if body.starts_with(GIT_OWNERSHIP_RULES) {
+        let mut prompt = body.to_string();
         if !prompt.ends_with('\n') {
             prompt.push('\n');
         }
         return prompt;
     }
-    let mut prompt = String::with_capacity(GIT_OWNERSHIP_RULES.len() + specification.len() + 64);
+    let mut prompt = String::with_capacity(GIT_OWNERSHIP_RULES.len() + body.len() + 64);
     prompt.push_str(GIT_OWNERSHIP_RULES);
     prompt.push_str("\n\n# Submitted task specification\n\n");
-    prompt.push_str(specification);
+    prompt.push_str(body);
     if !prompt.ends_with('\n') {
         prompt.push('\n');
     }
     prompt
+}
+
+/// Format human-readable validation feedback for repair prompts.
+pub fn format_validation_feedback(report: &ValidationReport) -> String {
+    if report.skipped {
+        return "Validation was skipped.\n".to_string();
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Validation verdict: {}\n",
+        report.verdict_str()
+    ));
+    if let Some(failure) = &report.failure {
+        if !failure.failed_commands.is_empty() {
+            out.push_str("\nFailed validation commands:\n");
+            for command in &failure.failed_commands {
+                out.push_str(&format!("- `{command}`\n"));
+            }
+        }
+        if !failure.failed_tests.is_empty() {
+            out.push_str("\nFailed tests:\n");
+            for test in &failure.failed_tests {
+                out.push_str(&format!("- {test}\n"));
+            }
+        }
+        if !failure.expected.is_empty() {
+            out.push_str("\nExpected results:\n");
+            for value in &failure.expected {
+                out.push_str(&format!("- {value}\n"));
+            }
+        }
+        if !failure.actual.is_empty() {
+            out.push_str("\nActual results:\n");
+            for value in &failure.actual {
+                out.push_str(&format!("- {value}\n"));
+            }
+        }
+        if !failure.diagnostics.is_empty() {
+            out.push_str("\nDiagnostics:\n");
+            out.push_str(&failure.diagnostics);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    } else {
+        for result in &report.results {
+            out.push_str(&format!(
+                "\n- `{}` -> {} (exit {})\n",
+                result.command,
+                result.verdict.as_str(),
+                result
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            ));
+            if let Some(diag) = &result.diagnostic {
+                out.push_str(&format!("  {diag}\n"));
+            }
+            if !result.output_tail.is_empty() {
+                out.push_str(&result.output_tail);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build the prompt for an automatic repair attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn build_repair_prompt(
+    specification: &str,
+    report: &ValidationReport,
+    attempt: u32,
+    max_attempts: u32,
+    persistent: bool,
+) -> String {
+    let context = if persistent {
+        "This is a follow-up message in the same persistent executor conversation. Continue from the existing implementation; the original task requirements below remain unchanged."
+    } else {
+        "This is a fresh stateless executor invocation. The original task requirements and the latest validation failure report are provided below."
+    };
+    let feedback = format_validation_feedback(report);
+    let body = format!(
+        "# Automatic repair — attempt {attempt} of {max_attempts}\n\n\
+{context}\n\n\
+The working directory contains the latest implemented working copy, including uncommitted modifications, additions, and deletions. Preserve and build on all of it; do not reset, re-clone, or start over.\n\n\
+## Original task requirements (unchanged)\n\n\
+{specification}\n\n\
+## Latest validation failure report (from attempt {} of {max_attempts})\n\n\
+{feedback}\n\
+## Repair instructions (mandatory)\n\n\
+- Repair the existing implementation in place so the configured validation suite passes.\n\
+- Do NOT weaken assertions, skip or delete tests, or change acceptance criteria.\n\
+- Do NOT modify `.factory/config.toml` or any validation configuration.\n\
+- Keep the original task requirements intact.\n\
+- Leave all implementation changes uncommitted; Code Factory independently validates the result and creates the commit.",
+        attempt.saturating_sub(1)
+    );
+    with_ownership_rules(&body)
+}
+
+/// Session context handed to an executor integration.
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    pub mode: SessionMode,
+    /// Dedicated per-task session storage directory.
+    pub session_dir: PathBuf,
+    /// Opaque session identifier/path persisted by the controller after the
+    /// initial implementation. `None` on a fresh conversation.
+    pub session_id: Option<String>,
 }
 
 /// Outcome of one executor run.
@@ -63,6 +181,9 @@ pub struct ExecutionOutcome {
     pub exit_code: Option<i32>,
     /// Captured combined output (tail).
     pub output: String,
+    /// Opaque identifier/path of the persistent session after this run, if
+    /// applicable.
+    pub session_id: Option<String>,
 }
 
 /// Request handed to an executor implementation.
@@ -70,11 +191,17 @@ pub struct ExecutionOutcome {
 pub struct ExecutionRequest {
     pub task_id: String,
     pub worktree: PathBuf,
+    /// Full instructions delivered on stdin (initial requirements or repair
+    /// feedback).
     pub specification: String,
-    /// File holding the full specification (beside the worktree, never
+    /// Immutable original specification file (beside the worktree, never
     /// inside it so it cannot pollute the implementation diff).
     pub spec_path: PathBuf,
     pub config: ProjectConfig,
+    /// 1-based attempt number within the current attempt budget.
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub session: SessionRequest,
 }
 
 /// Replaceable executor integration (R3, A3).
@@ -94,6 +221,8 @@ pub struct CommandExecutor {
     machine_config_path: Option<PathBuf>,
     /// Test/alternate location for per-task execution logs.
     task_logs_dir: Option<PathBuf>,
+    /// Test hook forcing sandbox availability detection.
+    sandbox_override: Option<bool>,
 }
 
 impl CommandExecutor {
@@ -102,6 +231,7 @@ impl CommandExecutor {
             credentials: Arc::new(NativeCredentialStore),
             machine_config_path: None,
             task_logs_dir: None,
+            sandbox_override: None,
         }
     }
 
@@ -110,6 +240,7 @@ impl CommandExecutor {
             credentials,
             machine_config_path: None,
             task_logs_dir: None,
+            sandbox_override: None,
         }
     }
 
@@ -118,12 +249,19 @@ impl CommandExecutor {
             credentials,
             machine_config_path: Some(path),
             task_logs_dir: None,
+            sandbox_override: None,
         }
     }
 
     /// Override the Factory-owned directory holding task execution logs.
     pub fn with_task_logs_dir(mut self, dir: PathBuf) -> Self {
         self.task_logs_dir = Some(dir);
+        self
+    }
+
+    /// Test hook to simulate an unavailable OS sandbox.
+    pub fn with_sandbox_override(mut self, available: bool) -> Self {
+        self.sandbox_override = Some(available);
         self
     }
 
@@ -176,10 +314,7 @@ pub fn sandbox_profile(config: &ProjectConfig, worktree: &std::path::Path) -> St
         }
     }
     if !config.permissions.is_allowed("file_write") {
-        lines.push(format!(
-            "(deny file-write* (subpath \"{}\"))",
-            worktree.display()
-        ));
+        lines.push("(deny file-write*)".to_string());
     }
     // Git metadata is always read-only for executors, regardless of the
     // configured permissions or command filtering. Protect the worktree
@@ -189,6 +324,23 @@ pub fn sandbox_profile(config: &ProjectConfig, worktree: &std::path::Path) -> St
         let escaped = sbpl_escape(&path.to_string_lossy());
         lines.push(format!("(deny file-write* (literal \"{escaped}\"))"));
         lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
+    }
+    // Factory configuration is never writable by executors. Protect both the
+    // worktree copy (if tracked) and the primary repository's `.factory`.
+    let mut factory_dirs = vec![worktree.join(".factory")];
+    if let Some(repo) = main_repo_root(worktree) {
+        factory_dirs.push(repo.join(".factory"));
+    }
+    for dir in factory_dirs {
+        let mut candidates = vec![dir.clone()];
+        if let Ok(canonical) = dir.canonicalize() {
+            candidates.push(canonical);
+        }
+        for candidate in candidates {
+            let escaped = sbpl_escape(&candidate.to_string_lossy());
+            lines.push(format!("(deny file-write* (literal \"{escaped}\"))"));
+            lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
+        }
     }
     lines.join("\n")
 }
@@ -254,6 +406,39 @@ fn git_metadata_paths(worktree: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Resolve the primary repository root for a linked Git worktree.
+fn main_repo_root(worktree: &Path) -> Option<PathBuf> {
+    let git_entry = worktree.join(".git");
+    if !git_entry.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&git_entry).ok()?;
+    let raw = text.trim().strip_prefix("gitdir:")?.trim();
+    let git_dir = PathBuf::from(raw);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        worktree.join(git_dir)
+    };
+    let common = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|raw| {
+            let p = PathBuf::from(raw.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                git_dir.join(p)
+            }
+        })
+        .unwrap_or(git_dir);
+    let common = common.canonicalize().unwrap_or(common);
+    if common.file_name() == Some(OsStr::new(".git")) {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 fn sbpl_escape(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -265,6 +450,58 @@ fn sandbox_available() -> bool {
         && std::path::Path::new("/usr/bin/sandbox-exec").exists()
 }
 
+fn discover_session_file(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    collect_files(dir, &mut files)?;
+    if files.is_empty() {
+        return Err(FactoryError::Session(format!(
+            "persistent executor did not create a session artifact in {}",
+            dir.display()
+        )));
+    }
+    files.sort_by(|a, b| {
+        let ma = std::fs::metadata(a)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mb = std::fs::metadata(b)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        mb.cmp(&ma).then_with(|| b.cmp(a))
+    });
+    Ok(files.remove(0).to_string_lossy().to_string())
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(FactoryError::Session(format!(
+                "cannot inspect session directory {}: {e}",
+                dir.display()
+            )))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            FactoryError::Session(format!(
+                "cannot inspect session directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| {
+            FactoryError::Session(format!("cannot inspect {}: {e}", path.display()))
+        })?;
+        if file_type.is_dir() {
+            collect_files(&path, out)?;
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Executor for CommandExecutor {
     async fn execute(&self, req: ExecutionRequest) -> Result<ExecutionOutcome> {
@@ -274,6 +511,9 @@ impl Executor for CommandExecutor {
             specification,
             spec_path,
             config,
+            attempt,
+            max_attempts,
+            session,
         } = req;
 
         // Unknown operation names never reach the sandbox: fail fast.
@@ -286,17 +526,56 @@ impl Executor for CommandExecutor {
             }
         }
 
+        let sandbox_ok = self.sandbox_override.unwrap_or_else(sandbox_available);
+        if !sandbox_ok {
+            return Err(FactoryError::SandboxUnavailable {
+                message: "restricted execution requires OS sandbox enforcement, but /usr/bin/sandbox-exec is unavailable or FACTORY_SANDBOX=0".to_string(),
+            });
+        }
+
+        let persistent = session.mode == SessionMode::Persistent;
+        let restoring = persistent && session.session_id.is_some();
+        if let Some(existing) = session.session_id.as_deref() {
+            if !Path::new(existing).exists() {
+                return Err(FactoryError::Session(format!(
+                    "cannot restore required persistent session '{existing}': the recorded session artifact no longer exists"
+                )));
+            }
+        }
+        if persistent && attempt > 1 && session.session_id.is_none() {
+            return Err(FactoryError::Session(
+                "persistent repair requires the recorded initial session, but no session identifier was persisted".to_string(),
+            ));
+        }
+        if persistent {
+            std::fs::create_dir_all(&session.session_dir).map_err(|e| {
+                FactoryError::Session(format!(
+                    "cannot create session directory {}: {e}",
+                    session.session_dir.display()
+                ))
+            })?;
+        }
+
+        let mut effective_command = config.executor.command.clone();
+        if persistent {
+            let args = if restoring {
+                config.executor.session.resume_args()
+            } else {
+                config.executor.session.start_args()
+            };
+            if !args.is_empty() {
+                effective_command.push(' ');
+                effective_command.push_str(args);
+            }
+        }
+
         let profile = sandbox_profile(&config, &worktree);
         let mut cmd = tokio::process::Command::new("/bin/sh");
-        if sandbox_available() {
-            cmd.arg("-c").arg(format!(
-                "exec /usr/bin/sandbox-exec -p {} /bin/sh -c {}",
-                shell_quote(&profile),
-                shell_quote(&config.executor.command)
-            ));
-        } else {
-            cmd.arg("-c").arg(&config.executor.command);
-        }
+        cmd.arg("-c").arg(format!(
+            "exec /usr/bin/sandbox-exec -p {} /bin/sh -c {}",
+            shell_quote(&profile),
+            shell_quote(&effective_command)
+        ));
         cmd.current_dir(&worktree)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,6 +587,8 @@ impl Executor for CommandExecutor {
             .env("FACTORY_WORKTREE", &worktree)
             .env("FACTORY_PROJECT_NAME", &config.project.name)
             .env("FACTORY_BASE_BRANCH", &config.project.base_branch)
+            .env("FACTORY_ATTEMPT", attempt.to_string())
+            .env("FACTORY_MAX_ATTEMPTS", max_attempts.to_string())
             // Keep read-only Git commands working when Git metadata is
             // read-only: `git status` must not refresh the index lock.
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -317,6 +598,18 @@ impl Executor for CommandExecutor {
         // configured additions; credentials stay ambient, never in config.
         for (k, v) in &config.executor.env {
             cmd.env(k, v);
+        }
+        // Factory-owned session context cannot be overridden by project env.
+        if persistent {
+            cmd.env("FACTORY_SESSION_DIR", &session.session_dir);
+            if let Some(existing) = &session.session_id {
+                cmd.env("FACTORY_SESSION_PATH", existing);
+            } else {
+                cmd.env_remove("FACTORY_SESSION_PATH");
+            }
+        } else {
+            cmd.env_remove("FACTORY_SESSION_DIR");
+            cmd.env_remove("FACTORY_SESSION_PATH");
         }
         // Machine-wide allowlisted secrets: resolved from native OS storage
         // immediately before each spawn so rotation applies to the next task.
@@ -328,10 +621,17 @@ impl Executor for CommandExecutor {
         }
 
         let log_path = self.task_log_path(&task_id)?;
-        let capture = LogCapture::create(
-            &log_path,
-            resolved_secrets.iter().map(|(_, value)| value.as_str()),
-        )?;
+        let capture = if attempt > 1 {
+            LogCapture::create_append(
+                &log_path,
+                resolved_secrets.iter().map(|(_, value)| value.as_str()),
+            )?
+        } else {
+            LogCapture::create(
+                &log_path,
+                resolved_secrets.iter().map(|(_, value)| value.as_str()),
+            )?
+        };
 
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
             command: config.executor.command.clone(),
@@ -354,9 +654,9 @@ impl Executor for CommandExecutor {
         // then close it.
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
-            let spec = build_executor_prompt(&specification);
+            let prompt = with_ownership_rules(&specification);
             tokio::spawn(async move {
-                let _ = stdin.write_all(spec.as_bytes()).await;
+                let _ = stdin.write_all(prompt.as_bytes()).await;
                 let _ = stdin.shutdown().await;
             });
         }
@@ -389,15 +689,16 @@ impl Executor for CommandExecutor {
                 .map_err(|e| FactoryError::user(format!("executor log capture failed: {e}")))?;
             Ok::<_, FactoryError>((status, captured))
         };
-        match tokio::time::timeout(timeout, run).await {
-            Ok(Ok((status, captured))) => Ok(ExecutionOutcome {
+        let mut outcome = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok((status, captured))) => ExecutionOutcome {
                 success: status.success(),
                 timed_out: false,
                 permission_denied: captured.permission_denied,
                 exit_code: status.code(),
                 output: captured.preview,
-            }),
-            Ok(Err(e)) => Err(e),
+                session_id: None,
+            },
+            Ok(Err(e)) => return Err(e),
             Err(_elapsed) => {
                 // Terminate stalled executor and its children (R30).
                 if let Some(pid) = pid {
@@ -423,7 +724,7 @@ impl Executor for CommandExecutor {
                             CapturedOutput::default()
                         }
                     };
-                Ok(ExecutionOutcome {
+                ExecutionOutcome {
                     success: false,
                     timed_out: true,
                     permission_denied: false,
@@ -432,9 +733,24 @@ impl Executor for CommandExecutor {
                         "executor timed out after {}s; process group terminated",
                         config.executor.timeout_seconds
                     ),
-                })
+                    session_id: None,
+                }
+            }
+        };
+
+        if persistent && outcome.success && !outcome.timed_out && !outcome.permission_denied {
+            if let Some(existing) = session.session_id.as_deref() {
+                if !Path::new(existing).exists() {
+                    return Err(FactoryError::Session(format!(
+                        "required persistent session '{existing}' disappeared during execution"
+                    )));
+                }
+                outcome.session_id = Some(existing.to_string());
+            } else {
+                outcome.session_id = Some(discover_session_file(&session.session_dir)?);
             }
         }
+        Ok(outcome)
     }
 }
 
@@ -495,24 +811,32 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ExecutorSection, PermissionSection, ProjectSection, SessionSection};
 
-    #[test]
-    fn profile_denies_unlisted() {
-        let mut config = crate::config::ProjectConfig {
-            project: crate::config::ProjectSection {
+    fn base_config(command: &str) -> ProjectConfig {
+        ProjectConfig {
+            project: ProjectSection {
                 name: "p".into(),
                 base_branch: "main".into(),
             },
-            executor: crate::config::ExecutorSection {
-                command: "true".into(),
-                timeout_seconds: 5,
+            executor: ExecutorSection {
+                command: command.into(),
+                timeout_seconds: 10,
+                max_attempts: 10,
                 env: Default::default(),
+                session: SessionSection::default(),
             },
             validation: Default::default(),
-            permissions: crate::config::PermissionSection {
-                allow: vec!["file_write".into()],
+            permissions: PermissionSection {
+                allow: vec!["file_write".into(), "git_read".into()],
             },
-        };
+        }
+    }
+
+    #[test]
+    fn profile_denies_unlisted() {
+        let mut config = base_config("true");
+        config.permissions.allow = vec!["file_write".into()];
         let p = sandbox_profile(&config, std::path::Path::new("/wt"));
         assert!(p.contains("(deny network*)"));
         assert!(p.contains("(deny process-fork)"));
@@ -530,7 +854,7 @@ mod tests {
             assert!(!child.status.success());
             assert!(String::from_utf8_lossy(&child.stderr).contains("Operation not permitted"));
         }
-        assert!(!p.contains("(deny file-write* (subpath \"/wt\"))"));
+        assert!(!p.contains("(deny file-write*)"));
         config.permissions.allow.push("network".into());
         config.permissions.allow.push("subprocess".into());
         let p = sandbox_profile(&config, std::path::Path::new("/wt"));
@@ -555,6 +879,48 @@ mod tests {
         assert!(prompt.contains("uncommitted"));
         assert!(prompt.contains("independently validates"));
         assert_eq!(build_executor_prompt(&prompt), prompt);
+    }
+
+    #[test]
+    fn repair_prompt_has_attempt_requirements_and_feedback() {
+        let report: ValidationReport = MetadataReport::make_failure_report();
+        let prompt = build_repair_prompt("Implement widget", &report, 2, 10, false);
+        assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
+        assert!(prompt.contains("attempt 2 of 10"));
+        assert!(prompt.contains("Implement widget"));
+        assert!(prompt.contains("Fresh stateless") || prompt.contains("fresh stateless"));
+        assert!(prompt.contains("do not weaken assertions") || prompt.contains("Do NOT weaken assertions"));
+        assert!(prompt.contains("failed_test_name"));
+
+        let persistent = build_repair_prompt("Implement widget", &report, 3, 10, true);
+        assert!(persistent.contains("persistent executor conversation"));
+    }
+
+    struct MetadataReport;
+    impl MetadataReport {
+        fn make_failure_report() -> ValidationReport {
+            ValidationReport {
+                skipped: false,
+                verdict: Some(crate::validation::ValidationVerdict::Fail),
+                passed: false,
+                results: vec![crate::validation::ValidationResult {
+                    command: "cargo test".into(),
+                    exit_code: Some(101),
+                    passed: false,
+                    verdict: crate::validation::ValidationVerdict::Fail,
+                    executed_tests: Some(1),
+                    diagnostic: None,
+                    output_tail: "expected 2 but got 3".into(),
+                }],
+                failure: Some(crate::validation::FailureReport {
+                    failed_commands: vec!["cargo test".into()],
+                    failed_tests: vec!["failed_test_name".into()],
+                    expected: vec!["2".into()],
+                    actual: vec!["3".into()],
+                    diagnostics: "expected 2 but got 3".into(),
+                }),
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -592,21 +958,12 @@ mod tests {
             &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
         );
 
-        let config = crate::config::ProjectConfig {
-            project: crate::config::ProjectSection {
-                name: "p".into(),
-                base_branch: "main".into(),
-            },
-            executor: crate::config::ExecutorSection {
-                command: "true".into(),
-                timeout_seconds: 5,
-                env: Default::default(),
-            },
-            validation: Default::default(),
-            permissions: crate::config::PermissionSection {
-                allow: vec!["file_write".into(), "git_read".into(), "subprocess".into()],
-            },
-        };
+        let mut config = base_config("true");
+        config.permissions.allow = vec![
+            "file_write".into(),
+            "git_read".into(),
+            "subprocess".into(),
+        ];
         let profile = sandbox_profile(&config, &wt);
         let run = |script: &str| {
             Command::new("/usr/bin/sandbox-exec")
@@ -752,21 +1109,7 @@ mod tests {
     }
 
     fn test_executor_config(command: &str) -> ProjectConfig {
-        ProjectConfig {
-            project: crate::config::ProjectSection {
-                name: "p".into(),
-                base_branch: "main".into(),
-            },
-            executor: crate::config::ExecutorSection {
-                command: command.into(),
-                timeout_seconds: 10,
-                env: Default::default(),
-            },
-            validation: Default::default(),
-            permissions: crate::config::PermissionSection {
-                allow: vec!["file_write".into(), "git_read".into()],
-            },
-        }
+        base_config(command)
     }
 
     fn unique_secret_name(tag: &str) -> String {
@@ -794,6 +1137,13 @@ mod tests {
                 specification: "spec".into(),
                 spec_path: worktree.join("spec.md"),
                 config,
+                attempt: 1,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Stateless,
+                    session_dir: worktree.join("session"),
+                    session_id: None,
+                },
             })
             .await
     }
@@ -1129,5 +1479,173 @@ command = "true"
 inject = ["TYPESAFE_API_KEY"]
 "#;
         assert!(toml::from_str::<ProjectConfig>(text).is_err());
+    }
+
+    #[tokio::test]
+    async fn unavailable_sandbox_stops_restricted_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = isolated_executor(tmp.path()).with_sandbox_override(false);
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("touch should-not-exist"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FactoryError::SandboxUnavailable { .. }));
+        assert!(err.to_string().contains("sandbox"));
+        assert!(!worktree.join("should-not-exist").exists());
+    }
+
+    #[tokio::test]
+    async fn stateless_executor_runs_fresh_without_session_env_or_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = base_config(
+            "printf '%s|%s' \"${FACTORY_SESSION_DIR-unset}\" \"${FACTORY_SESSION_PATH-unset}\" > env.txt",
+        );
+        config.executor.session = SessionSection {
+            mode: SessionMode::Stateless,
+            start_args: Some("--should-not-appear".into()),
+            resume_args: Some("--should-not-appear-resume".into()),
+        };
+        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
+            .await
+            .unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.session_id, None);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("env.txt")).unwrap(),
+            "unset|unset"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_executor_creates_and_resumes_exact_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let script = tmp.path().join("session-agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+spec=$(cat)
+case "$1" in
+  --session-dir=*)
+    dir=${1#--session-dir=}
+    mkdir -p "$dir"
+    printf 'INITIAL\n%s\n' "$spec" > "$dir/agent.session"
+    ;;
+  --resume=*)
+    path=${1#--resume=}
+    if [ ! -f "$path" ]; then
+      echo "cannot find session $path" >&2
+      exit 9
+    fi
+    printf 'REPAIR\n%s\n' "$spec" >> "$path"
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 8
+    ;;
+esac
+printf 'ok\n' > done.txt
+"#,
+        )
+        .unwrap();
+        let mut config = base_config(&format!("sh {}", shell_quote(&script.to_string_lossy())));
+        config.permissions.allow.push("subprocess".into());
+        config.executor.session = SessionSection {
+            mode: SessionMode::Persistent,
+            start_args: Some(r#"--session-dir="$FACTORY_SESSION_DIR""#.into()),
+            resume_args: Some(r#"--resume="$FACTORY_SESSION_PATH""#.into()),
+        };
+        let executor = isolated_executor(tmp.path());
+        let session_dir = tmp.path().join("session");
+        let initial = executor
+            .execute(ExecutionRequest {
+                task_id: "TASK-P".into(),
+                worktree: worktree.clone(),
+                specification: "Implement feature X".into(),
+                spec_path: tmp.path().join("spec.md"),
+                config: config.clone(),
+                attempt: 1,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: session_dir.clone(),
+                    session_id: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(initial.success, "{}", initial.output);
+        let session_path = initial.session_id.expect("session discovered");
+        assert!(Path::new(&session_path).exists());
+        let first_content = std::fs::read_to_string(&session_path).unwrap();
+        assert!(first_content.contains("INITIAL"));
+        assert!(first_content.contains("Implement feature X"));
+        assert!(first_content.contains("Code Factory Git ownership rules"));
+
+        let repair = executor
+            .execute(ExecutionRequest {
+                task_id: "TASK-P".into(),
+                worktree: worktree.clone(),
+                specification: "Validation failed: expected 1 got 2".into(),
+                spec_path: tmp.path().join("spec.md"),
+                config,
+                attempt: 2,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: session_dir.clone(),
+                    session_id: Some(session_path.clone()),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(repair.success, "{}", repair.output);
+        assert_eq!(repair.session_id.as_deref(), Some(session_path.as_str()));
+        let content = std::fs::read_to_string(&session_path).unwrap();
+        assert!(content.contains("INITIAL"));
+        assert!(content.contains("REPAIR"));
+        assert!(content.contains("Validation failed: expected 1 got 2"));
+    }
+
+    #[tokio::test]
+    async fn persistent_executor_missing_recorded_session_is_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = base_config("touch should-not-run");
+        config.executor.session = SessionSection {
+            mode: SessionMode::Persistent,
+            start_args: Some("--start".into()),
+            resume_args: Some("--resume".into()),
+        };
+        let missing = tmp.path().join("missing.session");
+        let err = isolated_executor(tmp.path())
+            .execute(ExecutionRequest {
+                task_id: "TASK-P".into(),
+                worktree: worktree.clone(),
+                specification: "repair".into(),
+                spec_path: tmp.path().join("spec.md"),
+                config,
+                attempt: 2,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: tmp.path().join("session"),
+                    session_id: Some(missing.to_string_lossy().to_string()),
+                },
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FactoryError::Session(_)), "{err}");
+        assert!(err.to_string().contains("restore"), "{err}");
+        assert!(!worktree.join("should-not-run").exists());
     }
 }

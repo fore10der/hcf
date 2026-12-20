@@ -61,6 +61,8 @@ pub struct TaskSummary {
     pub state: String,
     pub outcome: Option<String>,
     pub submitted_at: String,
+    pub attempts_used: u32,
+    pub max_attempts: Option<u32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -80,6 +82,12 @@ pub struct TaskDetail {
     pub commit: Option<String>,
     pub workspace_path: Option<String>,
     pub validation: Vec<serde_json::Value>,
+    pub validation_verdict: Option<String>,
+    pub validation_skipped: bool,
+    pub attempts_used: u32,
+    pub max_attempts: Option<u32>,
+    pub session_id: Option<String>,
+    pub attempts: Vec<crate::storage::TaskAttempt>,
     pub events: Vec<crate::storage::TaskEvent>,
 }
 
@@ -107,17 +115,34 @@ fn summary(t: TaskRecord) -> TaskSummary {
         state,
         outcome: t.outcome,
         submitted_at: t.submitted_at,
+        attempts_used: t.attempts_used,
+        max_attempts: t.max_attempts,
     }
 }
 
-fn detail(t: TaskRecord, events: Vec<crate::storage::TaskEvent>) -> TaskDetail {
+fn detail(
+    t: TaskRecord,
+    events: Vec<crate::storage::TaskEvent>,
+    attempts: Vec<crate::storage::TaskAttempt>,
+) -> TaskDetail {
     let state = display_state(&t);
-    let validation = t
+    let report = t
         .validation_json
         .as_deref()
-        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
+    let validation = report
+        .as_ref()
         .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
         .unwrap_or_default();
+    let validation_skipped = report
+        .as_ref()
+        .and_then(|v| v.get("skipped").and_then(|s| s.as_bool()))
+        .unwrap_or(false);
+    let validation_verdict = report
+        .as_ref()
+        .and_then(|v| v.get("verdict"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     TaskDetail {
         id: t.id.clone(),
         project: t.project_id,
@@ -134,6 +159,12 @@ fn detail(t: TaskRecord, events: Vec<crate::storage::TaskEvent>) -> TaskDetail {
         commit: t.commit,
         workspace_path: t.workspace_path,
         validation,
+        validation_verdict,
+        validation_skipped,
+        attempts_used: t.attempts_used,
+        max_attempts: t.max_attempts,
+        session_id: t.session_id,
+        attempts,
         events,
     }
 }
@@ -216,7 +247,12 @@ impl FactoryServer {
             .map_err(to_error)?
             .ok_or_else(|| ErrorData::new(ErrorCode::INVALID_PARAMS, format!("unknown task '{}'; inspect `list_tasks` for valid identifiers", args.task_id), None))?;
         let events = self.store.task_events(&args.task_id).await.map_err(to_error)?;
-        Ok(Json(detail(task, events)))
+        let attempts = self
+            .store
+            .task_attempts(&args.task_id)
+            .await
+            .map_err(to_error)?;
+        Ok(Json(detail(task, events, attempts)))
     }
 
     #[tool(description = "Withdraw a queued task; running tasks are never interrupted")]

@@ -8,16 +8,21 @@ provides the CLI, the MCP server, and the background worker.
 On the machine (the app itself needs these):
 
 - macOS with `/usr/bin/sandbox-exec` (present on all supported versions;
-  used to enforce executor permissions).
+  required to enforce executor permissions — restricted execution fails
+  with a diagnostic rather than running unsandboxed if unavailable).
 - `git` on `PATH` (the factory drives Git through the command-line tool).
-- A coding-agent CLI for the executor role (for example `claude`), unless
-  you point `[executor] command` at something else.
+- A compatible executor command for the executor role. The default
+  `factory init` template uses OMP with Jevstice, but neither is a mandatory
+  runtime dependency: point `[executor] command` at any harness that reads
+  instructions from stdin, works in the assigned directory, and exits with a
+  status. `factory init` itself does not require OMP or Jevstice installed.
 
 For the executor (configured per project, not by the factory):
 
 - Whatever tooling your `[executor] command` and `[validation] commands`
-  need (Node, npm, etc.). Credentials stay in the environment; nothing is
-  stored in plaintext in the config.
+  need. Validation commands default to an empty list (skipped); Factory
+  never discovers tests or assumes a programming language. Credentials stay
+  in the environment; nothing is stored in plaintext in the config.
 
 ## Install the binary
 
@@ -49,10 +54,10 @@ All persistent state lives under `~/Library/Application Support/factory/`:
 
 | Path | Purpose |
 | --- | --- |
-| `factory.db` | SQLite inbox: projects, tasks, events |
-| `worktrees/<project>/<task>/` | per-task execution workspace |
+| `factory.db` | SQLite inbox: projects, tasks, attempts, events, notifications |
+| `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
 | `logs/worker.log`, `logs/worker.err.log` | launchd worker logs |
-| `logs/tasks/<task>.log` | complete redacted executor output per task |
+| `logs/tasks/<task>.log` | complete redacted executor output per task (repair attempts appended) |
 
 Set `FACTORY_HOME=/some/dir` to relocate everything (tests, non-standard
 installs).

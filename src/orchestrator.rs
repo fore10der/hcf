@@ -3,17 +3,21 @@ use std::sync::Arc;
 
 use crate::config::ProjectConfig;
 use crate::error::{FactoryError, Result};
-use crate::executor::{build_executor_prompt, ExecutionRequest, Executor};
+use crate::executor::{
+    build_executor_prompt, build_repair_prompt, ExecutionOutcome, ExecutionRequest, Executor,
+    SessionRequest,
+};
 use crate::git::Git;
-use crate::storage::{Store, TaskEvidence, TaskRecord};
+use crate::storage::{now_iso, NewAttempt, Store, TaskEvidence, TaskRecord};
 use crate::task::{Stage, TaskState};
-use crate::validation::run_validation;
-use crate::{paths, validation};
+use crate::validation::{run_validation, FailureReport, ValidationReport, ValidationVerdict};
+use crate::paths;
 
-/// Runs submitted tasks end to end: workspace, executor, validation, commit.
+/// Runs submitted tasks end to end: workspace, bounded execute/validate/repair
+/// loop, independent validation, and Factory-owned commit.
 ///
 /// Transport-agnostic (CLI/MCP only submit) and executor-agnostic through
-/// the [`Executor`] trait (R3, A3).
+/// the [`Executor`] trait (R1).
 pub struct Orchestrator {
     pub store: Store,
     pub git: Git,
@@ -21,7 +25,8 @@ pub struct Orchestrator {
 }
 
 /// Workspace layout for one task:
-/// `<worktrees_root>/<project>/<task>/worktree` plus `specification.md`.
+/// `<worktrees_root>/<project>/<task>/worktree` plus `specification.md` and
+/// `session/`.
 pub struct TaskWorkspace {
     pub dir: PathBuf,
     pub worktree: PathBuf,
@@ -32,7 +37,11 @@ pub struct TaskWorkspace {
 impl TaskWorkspace {
     pub fn new(project_id: &str, task_id: &str, title: &str) -> Result<Self> {
         let slug = slug::slugify(title);
-        let slug = if slug.is_empty() { "task".to_string() } else { slug };
+        let slug = if slug.is_empty() {
+            "task".to_string()
+        } else {
+            slug
+        };
         let slug = slug.chars().take(40).collect::<String>();
         let slug = slug.trim_matches('-').to_string();
         let branch = format!("factory/{task_id}-{slug}");
@@ -44,34 +53,82 @@ impl TaskWorkspace {
             base_rev: String::new(),
         })
     }
+
+    pub fn session_dir(&self) -> PathBuf {
+        self.dir.join("session")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FailureOutcome {
+    Exhausted,
+    Error,
+}
+
+impl FailureOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            FailureOutcome::Exhausted => "EXHAUSTED",
+            FailureOutcome::Error => "ERROR",
+        }
+    }
 }
 
 impl Orchestrator {
     pub fn new(store: Store, git: Git, executor: Arc<dyn Executor>) -> Self {
-        Self { store, git, executor }
+        Self {
+            store,
+            git,
+            executor,
+        }
     }
 
-    /// Execute one claimed task through all stages, recording every failure
-    /// with its stage (R34). Never returns Err for task-level failures; only
-    /// for storage-level problems.
+    /// Execute one claimed task through workspace preparation and the
+    /// bounded execute/validate/repair controller. Never returns Err for
+    /// task-level failures; only for storage-level problems.
     pub async fn run_task(&self, task: TaskRecord) -> Result<()> {
         tracing::info!("task {} starting execution", task.id);
         match self.run_pipeline(&task).await {
             Ok(()) => Ok(()),
-            Err(PipelineFailure::Stage { stage, detail, evidence }) => {
-                tracing::warn!("task {} failed at {}: {detail}", task.id, stage.as_str());
-                self.fail(&task.id, stage, &detail, evidence).await
+            Err(PipelineFailure::Stage {
+                stage,
+                detail,
+                evidence,
+                outcome,
+            }) => {
+                tracing::warn!(
+                    "task {} ended {} at {}: {detail}",
+                    task.id,
+                    outcome.as_str(),
+                    stage.as_str()
+                );
+                self.store
+                    .finish(
+                        &task.id,
+                        TaskState::Failed,
+                        Some(outcome.as_str()),
+                        Some((stage, &detail)),
+                        evidence.as_ref(),
+                    )
+                    .await
             }
             Err(PipelineFailure::Setup { stage, detail }) => {
-                // Failed before any workspace evidence existed.
-                tracing::warn!("task {} failed at {}: {detail}", task.id, stage.as_str());
-                self.fail(&task.id, stage, &detail, None).await
+                tracing::warn!("task {} error at {}: {detail}", task.id, stage.as_str());
+                self.store
+                    .finish(
+                        &task.id,
+                        TaskState::Failed,
+                        Some("ERROR"),
+                        Some((stage, &detail)),
+                        None,
+                    )
+                    .await
             }
         }
     }
 
     async fn run_pipeline(&self, task: &TaskRecord) -> std::result::Result<(), PipelineFailure> {
-        // --- Stage: workspace creation (R24, R34) ---
+        // --- Stage: workspace preparation ---
         let project = self
             .store
             .get_project(&task.project_id)
@@ -84,17 +141,19 @@ impl Orchestrator {
                 )
             })?;
         let config = ProjectConfig::load(Path::new(&project.repo_path)).map_err(|e| {
-            setup(Stage::WorkspaceCreation, format!("invalid configuration: {e}"))
+            setup(
+                Stage::WorkspaceCreation,
+                format!("invalid configuration: {e}"),
+            )
         })?;
 
         let mut ws = TaskWorkspace::new(&project.id, &task.id, &task.title)
             .map_err(|e| setup(Stage::WorkspaceCreation, e.to_string()))?;
         let repo = Path::new(&project.repo_path);
 
-        // Workspace recovery shared by resume and retry (A: continue the
-        // same task, never a fresh checkout): reuse the existing dirty
-        // worktree, recreate it from the existing branch, or initialize
-        // normally when the failure preceded workspace creation.
+        // Workspace recovery shared by resume, retry, and repair attempts:
+        // reuse the existing dirty worktree, recreate it from the existing
+        // branch, or initialize normally when the failure preceded creation.
         let recovery = if let Some(branch) = task.branch.as_deref() {
             ws.branch = branch.to_string();
             if !self
@@ -103,7 +162,6 @@ impl Orchestrator {
                 .await
                 .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
             {
-                // Branch was removed (e.g. manually); start over from base.
                 None
             } else if self
                 .git
@@ -135,7 +193,8 @@ impl Orchestrator {
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                 self.store
                     .record_event(&task.id, "workspace_reused", &format!("{note} {}", ws.branch))
-                    .await?;
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
             }
             None => {
                 let base_rev = self
@@ -156,176 +215,739 @@ impl Orchestrator {
                     .record_event(
                         &task.id,
                         "workspace_created",
-                        &format!("branch {} from {} ({})", ws.branch, config.project.base_branch, ws.base_rev),
+                        &format!(
+                            "branch {} from {} ({})",
+                            ws.branch, config.project.base_branch, ws.base_rev
+                        ),
+                    )
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+            }
+        }
+
+        // Original specification is written once and never rewritten across
+        // attempts, preserving the immutable submitted task.
+        let spec_path = ws.dir.join("specification.md");
+        let initial_prompt = build_executor_prompt(&task.specification);
+        if !spec_path.exists() {
+            std::fs::write(&spec_path, &initial_prompt)
+                .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;
+        }
+
+        let max_attempts = config.executor.max_attempts.max(1);
+        let mut attempts_used = task.attempts_used;
+        let mut session_id = task.session_id.clone();
+        let mut latest_validation_json = task.validation_json.clone();
+        let mut latest_output_tail = task.executor_output_tail.clone();
+        let mut latest_report: Option<ValidationReport> = latest_validation_json
+            .as_deref()
+            .and_then(ValidationReport::from_json);
+
+        if attempts_used >= max_attempts {
+            let detail = format!(
+                "attempt budget already exhausted ({attempts_used}/{max_attempts})"
+            );
+            return Err(stage_fail_with(
+                FailureOutcome::Exhausted,
+                Stage::Validation,
+                detail,
+                &ws,
+                latest_validation_json.clone(),
+                latest_output_tail.clone(),
+            ));
+        }
+
+        loop {
+            if self.task_stopped(&task.id).await? {
+                return Ok(());
+            }
+            let attempt = attempts_used + 1;
+            let started_at = now_iso();
+            let is_persistent = config.executor.session.is_persistent();
+
+            let prompt = if attempt == 1 {
+                initial_prompt.clone()
+            } else {
+                let report = latest_report.clone().unwrap_or_else(|| fallback_repair_report(task));
+                build_repair_prompt(
+                    &task.specification,
+                    &report,
+                    attempt,
+                    max_attempts,
+                    is_persistent,
+                )
+            };
+
+            self.store
+                .record_event(
+                    &task.id,
+                    "attempt_started",
+                    &format!("attempt {attempt}/{max_attempts}"),
+                )
+                .await?;
+
+            let head_before = match self.git.rev_parse(&ws.worktree, "HEAD").await {
+                Ok(rev) => rev,
+                Err(e) => {
+                    let detail =
+                        format!("failed to record worktree HEAD before execution: {e}");
+                    self.persist_attempt(
+                        task,
+                        attempt,
+                        max_attempts,
+                        started_at.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
                     )
                     .await?;
-            }
-        }
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::ChangeVerification,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        latest_output_tail.clone(),
+                    ));
+                }
+            };
 
-        // --- Stage: executor startup + execution (R28-R30) ---
-        // Full specification lives beside the worktree so it never appears
-        // in the implementation diff. The prompt always prepends mandatory
-        // Factory Git ownership rules (R1), independent of the submission.
-        let spec_path = ws.dir.join("specification.md");
-        let executor_prompt = build_executor_prompt(&task.specification);
-        std::fs::write(&spec_path, &executor_prompt)
-            .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;
-        let head_before = self
-            .git
-            .rev_parse(&ws.worktree, "HEAD")
-            .await
-            .map_err(|e| {
-                stage_fail(
-                    Stage::ChangeVerification,
-                    format!("failed to record worktree HEAD before execution: {e}"),
-                    &ws,
+            let request = ExecutionRequest {
+                task_id: task.id.clone(),
+                worktree: ws.worktree.clone(),
+                specification: prompt,
+                spec_path: spec_path.clone(),
+                config: config.clone(),
+                attempt,
+                max_attempts,
+                session: SessionRequest {
+                    mode: config.executor.session.mode,
+                    session_dir: ws.session_dir(),
+                    session_id: session_id.clone(),
+                },
+            };
+
+            let outcome = match self.executor.execute(request).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let (stage, detail) = classify_executor_error(&e);
+                    self.persist_attempt(
+                        task,
+                        attempt,
+                        max_attempts,
+                        started_at.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        stage,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        latest_output_tail.clone(),
+                    ));
+                }
+            };
+
+            let evidence_tail = (!outcome.output.is_empty()).then(|| outcome.output.clone());
+            if let Some(found) = &outcome.session_id {
+                session_id = Some(found.clone());
+            }
+            self.store
+                .record_event(
+                    &task.id,
+                    "executor_finished",
+                    &format!(
+                        "attempt={} success={} timed_out={} permission_denied={} exit={:?}",
+                        attempt,
+                        outcome.success,
+                        outcome.timed_out,
+                        outcome.permission_denied,
+                        outcome.exit_code
+                    ),
                 )
-            })?;
-        let req = ExecutionRequest {
-            task_id: task.id.clone(),
-            worktree: ws.worktree.clone(),
-            specification: executor_prompt,
-            spec_path,
-            config: config.clone(),
-        };
-        let outcome = match self.executor.execute(req).await {
-            Ok(o) => o,
-            Err(FactoryError::ExecutorStartup { command, message }) => {
-                return Err(stage_fail(
-                    Stage::ExecutorStartup,
-                    format!("command '{command}': {message}"),
+                .await?;
+
+            if self.task_stopped(&task.id).await? {
+                return Ok(());
+            }
+
+            // Verify Git safety on every attempt: executors only edit the
+            // working tree and must never move HEAD or change branches.
+            let head_after = match self.git.rev_parse(&ws.worktree, "HEAD").await {
+                Ok(rev) => rev,
+                Err(e) => {
+                    let detail =
+                        format!("failed to record worktree HEAD after execution: {e}");
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::ChangeVerification,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        evidence_tail,
+                    ));
+                }
+            };
+            let branch_after = match self.git.current_branch(&ws.worktree).await {
+                Ok(branch) => branch,
+                Err(e) => {
+                    let detail = format!("failed to verify worktree branch: {e}");
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::ChangeVerification,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        evidence_tail,
+                    ));
+                }
+            };
+            if head_after != head_before || branch_after != ws.branch {
+                let detail = format!(
+                    "Executor modified Git history: HEAD {head_before} -> {head_after}, branch '{}' -> '{}'",
+                    ws.branch, branch_after
+                );
+                self.persist_attempt_outcome(
+                    task,
                     &ws,
+                    attempt,
+                    max_attempts,
+                    &started_at,
+                    Some(&outcome),
+                    evidence_tail.clone(),
+                    None,
+                    None,
+                    session_id.clone(),
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::ChangeVerification,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    evidence_tail,
                 ));
             }
-            Err(FactoryError::Secret(message)) => {
-                return Err(stage_fail(Stage::ExecutorStartup, message, &ws));
-            }
-            Err(e) => return Err(stage_fail(Stage::Execution, e.to_string(), &ws)),
-        };
-        let evidence_tail = (!outcome.output.is_empty()).then(|| outcome.output.clone());
-        self.store
-            .record_event(
-                &task.id,
-                "executor_finished",
-                &format!(
-                    "success={} timed_out={} permission_denied={} exit={:?}",
-                    outcome.success, outcome.timed_out, outcome.permission_denied, outcome.exit_code
-                ),
-            )
-            .await?;
 
-        // Defensive verification (R4): executors must not change HEAD.
-        // Check before change verification so a committed implementation is
-        // reported as a Git ownership violation, never as "no changes".
-        let head_after = self
-            .git
-            .rev_parse(&ws.worktree, "HEAD")
-            .await
-            .map_err(|e| {
-                stage_fail_evidence(
-                    Stage::ChangeVerification,
-                    format!("failed to record worktree HEAD after execution: {e}"),
-                    &ws,
-                    evidence_tail.clone(),
-                )
-            })?;
-        if head_after != head_before {
-            return Err(stage_fail_evidence(
-                Stage::ChangeVerification,
-                format!(
-                    "Executor modified Git history: HEAD changed from {head_before} to {head_after}"
-                ),
-                &ws,
-                evidence_tail,
-            ));
-        }
-
-        if outcome.timed_out {
-            return Err(stage_fail_evidence(
-                Stage::ExecutionTimeout,
-                format!(
+            if outcome.timed_out {
+                let detail = format!(
                     "executor exceeded {}s and was terminated",
                     config.executor.timeout_seconds
-                ),
-                &ws,
-                evidence_tail,
-            ));
-        }
-        if outcome.permission_denied {
-            return Err(stage_fail_evidence(
-                Stage::PermissionEnforcement,
-                "executor attempted a non-permitted operation".to_string(),
-                &ws,
-                evidence_tail,
-            ));
-        }
-        if !outcome.success {
-            return Err(stage_fail_evidence(
-                Stage::Execution,
-                format!("executor exited with code {:?}", outcome.exit_code),
-                &ws,
-                evidence_tail,
-            ));
-        }
+                );
+                self.persist_attempt_outcome(
+                    task,
+                    &ws,
+                    attempt,
+                    max_attempts,
+                    &started_at,
+                    Some(&outcome),
+                    evidence_tail.clone(),
+                    None,
+                    None,
+                    session_id.clone(),
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::ExecutionTimeout,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    evidence_tail,
+                ));
+            }
+            if outcome.permission_denied {
+                let detail = "executor attempted a non-permitted operation".to_string();
+                self.persist_attempt_outcome(
+                    task,
+                    &ws,
+                    attempt,
+                    max_attempts,
+                    &started_at,
+                    Some(&outcome),
+                    evidence_tail.clone(),
+                    None,
+                    None,
+                    session_id.clone(),
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::PermissionEnforcement,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    evidence_tail,
+                ));
+            }
+            if !outcome.success {
+                let detail = format!("executor exited with code {:?}", outcome.exit_code);
+                self.persist_attempt_outcome(
+                    task,
+                    &ws,
+                    attempt,
+                    max_attempts,
+                    &started_at,
+                    Some(&outcome),
+                    evidence_tail.clone(),
+                    None,
+                    None,
+                    session_id.clone(),
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::Execution,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    evidence_tail,
+                ));
+            }
 
-        // --- Stage: change verification (R32) before validation ---
-        let changed = self
-            .git
-            .has_changes(&ws.worktree)
-            .await
-            .map_err(|e| stage_fail(Stage::ChangeVerification, e.to_string(), &ws))?;
-        if !changed {
-            return Err(stage_fail_evidence(
-                Stage::ChangeVerification,
-                "executor produced no implementation changes".to_string(),
-                &ws,
-                evidence_tail.clone(),
-            ));
-        }
+            // Verify that the attempt produced an implementation.
+            let changed = match self.git.has_changes(&ws.worktree).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    let detail = format!("failed to verify implementation changes: {e}");
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::ChangeVerification,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        evidence_tail,
+                    ));
+                }
+            };
+            if !changed {
+                let detail = "executor produced no implementation changes".to_string();
+                self.persist_attempt_outcome(
+                    task,
+                    &ws,
+                    attempt,
+                    max_attempts,
+                    &started_at,
+                    Some(&outcome),
+                    evidence_tail.clone(),
+                    None,
+                    None,
+                    session_id.clone(),
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::ChangeVerification,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    evidence_tail,
+                ));
+            }
 
-        // --- Stage: validation (R31) ---
-        self.store.set_validating(&task.id).await?;
-        let report = run_validation(&ws.worktree, &config.validation.commands)
-            .await
-            .map_err(|e| stage_fail(Stage::Validation, e.to_string(), &ws))?;
-        let validation_json = serde_json::to_string(&report).ok();
-        if !report.passed {
-            let failed: Vec<String> = report
-                .results
-                .iter()
-                .filter(|r| !r.passed)
-                .map(|r| format!("'{}' (exit {:?})", r.command, r.exit_code))
-                .collect();
-            return Err(stage_fail_full(
-                Stage::Validation,
-                format!("validation failed: {}", failed.join(", ")),
-                &ws,
+            if self.task_stopped(&task.id).await? {
+                return Ok(());
+            }
+
+            // --- Independent validation (or intentional skip) ---
+            if config.validation.commands.is_empty() {
+                let report = ValidationReport::skipped();
+                let report_json = serde_json::to_string(&report).ok();
+                self.store
+                    .record_event(&task.id, "validation_skipped", "no validation commands configured")
+                    .await?;
+                if self.task_stopped(&task.id).await? {
+                    return Ok(());
+                }
+                return self
+                    .commit_and_finish(
+                        task,
+                        &ws,
+                        repo,
+                        &started_at,
+                        attempt,
+                        max_attempts,
+                        Some(&outcome),
+                        evidence_tail,
+                        report_json,
+                        Some("SKIPPED"),
+                        session_id,
+                    )
+                    .await;
+            }
+
+            self.store
+                .set_validating(&task.id)
+                .await
+                .map_err(|e| stage_setup(Stage::Validation, e.to_string()))?;
+            let report = match run_validation(&ws.worktree, &config.validation).await {
+                Ok(report) => report,
+                Err(e) => {
+                    let detail = format!("validation infrastructure error: {e}");
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        None,
+                        None,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::Validation,
+                        detail,
+                        &ws,
+                        latest_validation_json.clone(),
+                        evidence_tail,
+                    ));
+                }
+            };
+            let validation_json = serde_json::to_string(&report).ok();
+            latest_validation_json = validation_json.clone();
+            latest_output_tail = evidence_tail.clone();
+            latest_report = Some(report.clone());
+            let verdict_str = report.verdict_str().to_string();
+
+            match (report.skipped, report.verdict) {
+                (_, Some(ValidationVerdict::Pass)) => {
+                    if self.task_stopped(&task.id).await? {
+                        return Ok(());
+                    }
+                    return self
+                        .commit_and_finish(
+                            task,
+                            &ws,
+                            repo,
+                            &started_at,
+                            attempt,
+                            max_attempts,
+                            Some(&outcome),
+                            evidence_tail,
+                            validation_json,
+                            Some(&verdict_str),
+                            session_id,
+                        )
+                        .await;
+                }
+                (_, Some(ValidationVerdict::Fail)) => {
+                    let detail = validation_failure_summary(&report);
+                    if attempt >= max_attempts {
+                        self.persist_attempt_outcome(
+                            task,
+                            &ws,
+                            attempt,
+                            max_attempts,
+                            &started_at,
+                            Some(&outcome),
+                            evidence_tail.clone(),
+                            validation_json.clone(),
+                            Some(&verdict_str),
+                            session_id.clone(),
+                            "EXHAUSTED",
+                            Some(detail.clone()),
+                        )
+                        .await?;
+                        return Err(stage_fail_with(
+                            FailureOutcome::Exhausted,
+                            Stage::Validation,
+                            format!(
+                                "{detail} (attempt {attempt}/{max_attempts} reached; no automatic repair remains)"
+                            ),
+                            &ws,
+                            validation_json,
+                            evidence_tail,
+                        ));
+                    }
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        validation_json.clone(),
+                        Some(&verdict_str),
+                        session_id.clone(),
+                        "FAILED",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    let still_active = self
+                        .store
+                        .set_running_for_repair(
+                            &task.id,
+                            &format!(
+                                "validation FAIL on attempt {attempt}/{max_attempts}; starting repair"
+                            ),
+                        )
+                        .await?;
+                    if !still_active {
+                        return Ok(());
+                    }
+                    attempts_used = attempt;
+                    continue;
+                }
+                (_, Some(ValidationVerdict::Error)) => {
+                    let detail = validation_error_summary(&report);
+                    self.persist_attempt_outcome(
+                        task,
+                        &ws,
+                        attempt,
+                        max_attempts,
+                        &started_at,
+                        Some(&outcome),
+                        evidence_tail.clone(),
+                        validation_json.clone(),
+                        Some(&verdict_str),
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::Validation,
+                        detail,
+                        &ws,
+                        validation_json,
+                        evidence_tail,
+                    ));
+                }
+                _ => unreachable!("non-skipped validation has a verdict"),
+            }
+        }
+    }
+
+    async fn task_stopped(&self, id: &str) -> Result<bool> {
+        match self.store.get_task(id).await? {
+            None => Ok(true),
+            Some(current) => Ok(matches!(
+                current.state,
+                TaskState::Paused | TaskState::Discarding | TaskState::Terminal
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_attempt(
+        &self,
+        task: &TaskRecord,
+        attempt: u32,
+        max_attempts: u32,
+        started_at: String,
+        outcome: Option<&ExecutionOutcome>,
+        output_tail: Option<String>,
+        validation_json: Option<String>,
+        validation_verdict: Option<&str>,
+        session_id: Option<String>,
+        attempt_outcome: &str,
+        error_detail: Option<String>,
+    ) -> Result<()> {
+        let _ = task;
+        self.store
+            .record_attempt(&NewAttempt {
+                task_id: task.id.clone(),
+                attempt_number: attempt,
+                max_attempts,
+                started_at,
+                finished_at: now_iso(),
+                executor_success: outcome.map(|o| o.success),
+                exit_code: outcome.and_then(|o| o.exit_code),
+                timed_out: outcome.map(|o| o.timed_out).unwrap_or(false),
+                permission_denied: outcome.map(|o| o.permission_denied).unwrap_or(false),
+                output_tail,
+                validation_verdict: validation_verdict.map(str::to_string),
                 validation_json,
-                evidence_tail,
-            ));
-        }
+                session_id,
+                outcome: attempt_outcome.to_string(),
+                error_detail,
+            })
+            .await
+    }
 
-        // --- Stage: commit creation (R32) ---
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_attempt_outcome(
+        &self,
+        task: &TaskRecord,
+        ws: &TaskWorkspace,
+        attempt: u32,
+        max_attempts: u32,
+        started_at: &str,
+        outcome: Option<&ExecutionOutcome>,
+        output_tail: Option<String>,
+        validation_json: Option<String>,
+        validation_verdict: Option<&str>,
+        session_id: Option<String>,
+        attempt_outcome: &str,
+        error_detail: Option<String>,
+    ) -> std::result::Result<(), PipelineFailure> {
+        let _ = ws;
+        self.persist_attempt(
+            task,
+            attempt,
+            max_attempts,
+            started_at.to_string(),
+            outcome,
+            output_tail,
+            validation_json,
+            validation_verdict,
+            session_id,
+            attempt_outcome,
+            error_detail,
+        )
+        .await
+        .map_err(|e| PipelineFailure::Setup {
+            stage: Stage::Execution,
+            detail: e.to_string(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_and_finish(
+        &self,
+        task: &TaskRecord,
+        ws: &TaskWorkspace,
+        repo: &Path,
+        started_at: &str,
+        attempt: u32,
+        max_attempts: u32,
+        outcome: Option<&ExecutionOutcome>,
+        evidence_tail: Option<String>,
+        validation_json: Option<String>,
+        validation_verdict: Option<&str>,
+        session_id: Option<String>,
+    ) -> std::result::Result<(), PipelineFailure> {
         let message = format!("factory({}): {}", task.id, task.title);
         let commit = match self.git.commit_all(&ws.worktree, &message).await {
-            Ok(c) => c,
+            Ok(commit) => commit,
             Err(e) => {
+                let detail = e.to_string();
+                self.persist_attempt_outcome(
+                    task,
+                    ws,
+                    attempt,
+                    max_attempts,
+                    started_at,
+                    outcome,
+                    evidence_tail.clone(),
+                    validation_json.clone(),
+                    validation_verdict,
+                    session_id,
+                    "ERROR",
+                    Some(format!("commit creation failed: {detail}")),
+                )
+                .await?;
                 return Err(stage_fail_full(
+                    FailureOutcome::Error,
                     Stage::CommitCreation,
-                    e.to_string(),
-                    &ws,
+                    detail,
+                    ws,
                     validation_json,
                     evidence_tail,
                 ));
             }
         };
+        self.persist_attempt_outcome(
+            task,
+            ws,
+            attempt,
+            max_attempts,
+            started_at,
+            outcome,
+            evidence_tail.clone(),
+            validation_json.clone(),
+            validation_verdict,
+            session_id,
+            "SUCCEEDED",
+            None,
+        )
+        .await?;
 
-        // --- Finalize (R26): remove worktree, keep branch, record refs ---
         if let Err(e) = self.git.remove_worktree(repo, &ws.worktree).await {
             tracing::warn!("worktree removal failed for {}: {e}", task.id);
             self.store
                 .record_event(&task.id, "worktree_removal_failed", &e.to_string())
-                .await?;
+                .await
+                .map_err(|e| PipelineFailure::Setup {
+                    stage: Stage::WorkspaceCreation,
+                    detail: e.to_string(),
+                })?;
         }
         let evidence = TaskEvidence {
             branch: Some(ws.branch.clone()),
@@ -334,32 +956,93 @@ impl Orchestrator {
             validation_json,
             executor_output_tail: evidence_tail,
         };
-        let outcome_note = if config.validation.commands.is_empty() {
-            "completed (no validation commands configured)".to_string()
-        } else {
-            "completed; validation passed".to_string()
-        };
         self.store
-            .finish(&task.id, TaskState::Completed, Some(&outcome_note), None, Some(&evidence))
+            .finish(
+                &task.id,
+                TaskState::Completed,
+                Some("SUCCEEDED"),
+                None,
+                Some(&evidence),
+            )
             .await?;
         self.store
-            .record_event(&task.id, "delivered", &format!("branch {} commit {}", ws.branch, commit))
+            .record_event(
+                &task.id,
+                "delivered",
+                &format!("branch {} commit {}", ws.branch, commit),
+            )
             .await?;
-        tracing::info!("task {} completed on branch {} ({})", task.id, ws.branch, commit);
+        tracing::info!(
+            "task {} SUCCEEDED on branch {} ({})",
+            task.id,
+            ws.branch,
+            commit
+        );
         Ok(())
     }
+}
 
-    /// Running/Validating -> Failed -> Terminal with stage evidence (R34).
-    async fn fail(
-        &self,
-        id: &str,
-        stage: Stage,
-        detail: &str,
-        evidence: Option<TaskEvidence>,
-    ) -> Result<()> {
-        self.store
-            .finish(id, TaskState::Failed, Some("failed"), Some((stage, detail)), evidence.as_ref())
-            .await
+fn classify_executor_error(e: &FactoryError) -> (Stage, String) {
+    match e {
+        FactoryError::ExecutorStartup { .. } | FactoryError::Secret(_) => {
+            (Stage::ExecutorStartup, e.to_string())
+        }
+        FactoryError::SandboxUnavailable { .. } | FactoryError::UnsupportedOperation { .. } => {
+            (Stage::PermissionEnforcement, e.to_string())
+        }
+        FactoryError::Session(_) => (Stage::Session, e.to_string()),
+        _ => (Stage::Execution, e.to_string()),
+    }
+}
+
+fn fallback_repair_report(task: &TaskRecord) -> ValidationReport {
+    let detail = task
+        .failure_detail
+        .clone()
+        .unwrap_or_else(|| "previous attempt failed validation".to_string());
+    ValidationReport {
+        skipped: false,
+        verdict: Some(ValidationVerdict::Fail),
+        passed: false,
+        results: Vec::new(),
+        failure: Some(FailureReport {
+            failed_commands: Vec::new(),
+            failed_tests: Vec::new(),
+            expected: Vec::new(),
+            actual: Vec::new(),
+            diagnostics: detail,
+        }),
+    }
+}
+
+fn validation_failure_summary(report: &ValidationReport) -> String {
+    let commands: Vec<String> = report
+        .failure
+        .as_ref()
+        .map(|f| f.failed_commands.clone())
+        .unwrap_or_default();
+    if commands.is_empty() {
+        "validation failed".to_string()
+    } else {
+        format!("validation failed: {}", commands.join(", "))
+    }
+}
+
+fn validation_error_summary(report: &ValidationReport) -> String {
+    let diagnostics: Vec<String> = report
+        .results
+        .iter()
+        .filter(|r| r.verdict == ValidationVerdict::Error)
+        .map(|r| {
+            r.diagnostic
+                .clone()
+                .unwrap_or_else(|| format!("'{}'", r.command))
+        })
+        .collect();
+    if diagnostics.is_empty() {
+        "validation error: reliable validation verdict unavailable".to_string()
+    } else {
+        format!("validation error: {}", diagnostics.join("; "))
     }
 }
 
@@ -368,13 +1051,13 @@ enum PipelineFailure {
         stage: Stage,
         detail: String,
         evidence: Option<TaskEvidence>,
+        outcome: FailureOutcome,
     },
     Setup {
         stage: Stage,
         detail: String,
     },
 }
-
 
 /// Storage-level failures during a task become setup failures.
 impl From<FactoryError> for PipelineFailure {
@@ -385,32 +1068,21 @@ impl From<FactoryError> for PipelineFailure {
         }
     }
 }
+
 fn setup(stage: Stage, detail: String) -> PipelineFailure {
     PipelineFailure::Setup { stage, detail }
 }
 
-fn stage_fail(stage: Stage, detail: String, ws: &TaskWorkspace) -> PipelineFailure {
-    PipelineFailure::Stage {
-        stage,
-        detail,
-        evidence: Some(workspace_evidence(ws, None, None)),
-    }
+fn stage_setup(stage: Stage, detail: String) -> PipelineFailure {
+    PipelineFailure::Setup { stage, detail }
 }
 
-fn stage_fail_evidence(
-    stage: Stage,
-    detail: String,
-    ws: &TaskWorkspace,
-    output_tail: Option<String>,
-) -> PipelineFailure {
-    PipelineFailure::Stage {
-        stage,
-        detail,
-        evidence: Some(workspace_evidence(ws, None, output_tail)),
-    }
+fn stage_fail(stage: Stage, detail: String, ws: &TaskWorkspace) -> PipelineFailure {
+    stage_fail_full(FailureOutcome::Error, stage, detail, ws, None, None)
 }
 
 fn stage_fail_full(
+    outcome: FailureOutcome,
     stage: Stage,
     detail: String,
     ws: &TaskWorkspace,
@@ -421,7 +1093,19 @@ fn stage_fail_full(
         stage,
         detail,
         evidence: Some(workspace_evidence(ws, validation_json, output_tail)),
+        outcome,
     }
+}
+
+fn stage_fail_with(
+    outcome: FailureOutcome,
+    stage: Stage,
+    detail: String,
+    ws: &TaskWorkspace,
+    validation_json: Option<String>,
+    output_tail: Option<String>,
+) -> PipelineFailure {
+    stage_fail_full(outcome, stage, detail, ws, validation_json, output_tail)
 }
 
 fn workspace_evidence(
@@ -438,5 +1122,4 @@ fn workspace_evidence(
     }
 }
 
-/// Convenience alias used by the orchestrator.
-pub type ValidationReport = validation::ValidationReport;
+

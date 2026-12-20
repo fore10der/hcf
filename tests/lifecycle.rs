@@ -285,6 +285,9 @@ async fn discard_prompt_asks_confirmation() {
         workspace_path: Some("/tmp/ws/TASK-L9".to_string()),
         validation_json: None,
         executor_output_tail: None,
+        attempts_used: 0,
+        max_attempts: Some(10),
+        session_id: None,
     };
     let prompt = lifecycle::discard_prompt(&task);
     assert!(prompt.contains("TASK-L9"), "{prompt}");

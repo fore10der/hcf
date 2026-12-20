@@ -16,6 +16,12 @@ pub enum FactoryError {
     #[error("executor startup failed for command '{command}': {message}")]
     ExecutorStartup { command: String, message: String },
 
+    #[error("executor session error: {0}")]
+    Session(String),
+
+    #[error("sandbox enforcement unavailable: {message}")]
+    SandboxUnavailable { message: String },
+
     #[error("secret injection failed: {0}")]
     Secret(String),
 

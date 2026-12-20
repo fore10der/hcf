@@ -115,11 +115,28 @@ impl Git {
     /// True when `path` is a registered worktree of the repository.
     pub async fn worktree_registered(&self, repo: &Path, worktree: &Path) -> Result<bool> {
         let out = self.list_worktrees(repo).await?;
-        let target = worktree.to_string_lossy().to_string();
+        let target = worktree.to_string_lossy().trim_end_matches('/').to_string();
+        let target_canonical = worktree
+            .canonicalize()
+            .ok()
+            .map(|p| p.to_string_lossy().trim_end_matches('/').to_string());
         Ok(out.lines().any(|line| {
-            line.strip_prefix("worktree ")
-                .map(|p| p.trim() == target.trim_end_matches('/'))
-                .unwrap_or(false)
+            let Some(listed) = line.strip_prefix("worktree ") else {
+                return false;
+            };
+            let listed = listed.trim().trim_end_matches('/');
+            if listed == target {
+                return true;
+            }
+            match (
+                &target_canonical,
+                Path::new(listed).canonicalize().ok().map(|p| {
+                    p.to_string_lossy().trim_end_matches('/').to_string()
+                }),
+            ) {
+                (Some(a), Some(b)) => *a == b,
+                _ => false,
+            }
         }))
     }
 
