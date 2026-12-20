@@ -556,7 +556,12 @@ impl Executor for CommandExecutor {
             })?;
         }
 
-        let mut effective_command = config.executor.command.clone();
+        // Multiline TOML commands (for example the `factory init` template)
+        // end with a newline; appending session arguments after trailing
+        // whitespace would make /bin/sh run them as a separate command
+        // (exit 127). Trailing whitespace is shell-insignificant, so trim
+        // before appending for both start and resume.
+        let mut effective_command = config.executor.command.trim_end().to_owned();
         if persistent {
             let args = if restoring {
                 config.executor.session.resume_args()
@@ -1647,5 +1652,168 @@ printf 'ok\n' > done.txt
         assert!(matches!(err, FactoryError::Session(_)), "{err}");
         assert!(err.to_string().contains("restore"), "{err}");
         assert!(!worktree.join("should-not-run").exists());
+    }
+
+    /// Replaces the template's omp command body with a mock executable while
+    /// keeping the multiline TOML shape and trailing whitespace.
+    fn template_with_mock_command(template: &str, mock: &Path) -> String {
+        let (head, rest) = template.split_once("command = \"\"\"\n").unwrap();
+        let (_, tail) = rest.split_once("\n\"\"\"").unwrap();
+        format!(
+            "{head}command = \"\"\"\nsh {} \n\"\"\"{tail}",
+            shell_quote(&mock.to_string_lossy())
+        )
+    }
+
+    const MOCK_AGENT: &str = r#"#!/bin/sh
+cat >/dev/null
+if [ "$#" -gt 0 ]; then printf '%s\n' "$@" > args.txt; else : > args.txt; fi
+if [ -n "${FACTORY_SESSION_PATH:-}" ] && [ ! -f "$FACTORY_SESSION_PATH" ]; then
+  echo "missing session $FACTORY_SESSION_PATH" >&2
+  exit 9
+fi
+if [ -n "${FACTORY_SESSION_DIR:-}" ]; then
+  printf 'session\n' > "$FACTORY_SESSION_DIR/mock.session"
+fi
+"#;
+
+    fn read_args(worktree: &Path) -> Vec<String> {
+        std::fs::read_to_string(worktree.join("args.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Writes the mock executable under a directory whose name contains a
+    /// space, so the configured command also exercises shell quoting.
+    fn write_mock_agent(dir: &Path) -> PathBuf {
+        let agent_dir = dir.join("agent dir");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let mock = agent_dir.join("mock agent.sh");
+        std::fs::write(&mock, MOCK_AGENT).unwrap();
+        mock
+    }
+
+    /// Persistent multiline command (trailing spaces + newline, paths with
+    /// spaces): /bin/sh must deliver the session arguments to the mock
+    /// executable itself, not run them as a separate command (exit 127).
+    async fn persistent_multiline_command_delivers_session_args(
+        config_text: &str,
+        tag: &str,
+        tmp: &Path,
+    ) {
+        let mut config: ProjectConfig = toml::from_str(config_text).unwrap();
+        config.validate().unwrap();
+        assert!(config.executor.session.is_persistent());
+        config.permissions.allow.push("subprocess".into());
+        let worktree = tmp.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let session_dir = tmp.join("session dir");
+        let executor = isolated_executor(tmp);
+
+        let initial = executor
+            .execute(ExecutionRequest {
+                task_id: format!("TASK-{tag}"),
+                worktree: worktree.clone(),
+                specification: "Implement feature X".into(),
+                spec_path: tmp.join("spec.md"),
+                config: config.clone(),
+                attempt: 1,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: session_dir.clone(),
+                    session_id: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(initial.success, "output: {}", initial.output);
+        assert_eq!(
+            read_args(&worktree),
+            vec![format!("--session-dir={}", session_dir.display())],
+            "initial run receives --session-dir as one argument"
+        );
+        let session_path = initial.session_id.expect("session discovered");
+        assert_eq!(Path::new(&session_path), session_dir.join("mock.session").as_path());
+
+        let repair = executor
+            .execute(ExecutionRequest {
+                task_id: format!("TASK-{tag}"),
+                worktree: worktree.clone(),
+                specification: "Validation failed".into(),
+                spec_path: tmp.join("spec.md"),
+                config,
+                attempt: 2,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir,
+                    session_id: Some(session_path.clone()),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(repair.success, "output: {}", repair.output);
+        assert_eq!(
+            read_args(&worktree),
+            vec![format!("--resume={session_path}")],
+            "repair run receives --resume for the same session"
+        );
+        assert_eq!(repair.session_id.as_deref(), Some(session_path.as_str()));
+    }
+
+    #[tokio::test]
+    async fn template_multiline_command_delivers_session_args() {
+        let template = ProjectConfig::template("demo");
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = write_mock_agent(tmp.path());
+        let config_text = template_with_mock_command(&template, &mock);
+        let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
+        assert!(
+            parsed.executor.command.ends_with(" \n"),
+            "fixture must keep the template trailing whitespace: {:?}",
+            parsed.executor.command
+        );
+        persistent_multiline_command_delivers_session_args(&config_text, "ML", tmp.path())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn crlf_template_multiline_command_delivers_session_args() {
+        let template = ProjectConfig::template("demo");
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = write_mock_agent(tmp.path());
+        let config_text =
+            template_with_mock_command(&template, &mock).replace('\n', "\r\n");
+        let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
+        assert!(
+            parsed.executor.command.ends_with(" \r\n"),
+            "CRLF fixture must keep trailing whitespace: {:?}",
+            parsed.executor.command
+        );
+        persistent_multiline_command_delivers_session_args(&config_text, "MLCRLF", tmp.path())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stateless_multiline_command_with_trailing_newline_stays_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = write_mock_agent(tmp.path());
+        let config_text =
+            template_with_mock_command(&ProjectConfig::template("demo"), &mock);
+        let mut config: ProjectConfig = toml::from_str(&config_text).unwrap();
+        config.executor.session = SessionSection::default();
+        config.permissions.allow.push("subprocess".into());
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
+            .await
+            .unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        assert_eq!(outcome.session_id, None);
+        assert!(read_args(&worktree).is_empty());
     }
 }
