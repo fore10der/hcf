@@ -221,8 +221,12 @@ confirmed discard cleans up Git resources and deletes the row.
 `workspace_creation`, `executor_startup`, `execution`,
 `permission_enforcement`, `execution_timeout`, `session`, `validation`,
 `change_verification`, `commit_creation`. A terminal failure records stage
-+ detail. Intermediate validation failures during automatic repair are
-recorded per attempt and do not stop the task or emit terminal failure
++ detail. `permission_enforcement` reports explicit sandbox enforcement or
+initialization failures (and remains readable on historical records);
+Factory does not infer permission violations from executor output.
+Permission-related messages are still retained in `factory logs` as
+diagnostic output. Intermediate validation failures during automatic repair
+are recorded per attempt and do not stop the task or emit terminal failure
 notifications. Manual `factory task retry` starts a fresh attempt budget
 and session; the worker continues with the next queued task after any
 terminal outcome.

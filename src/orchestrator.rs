@@ -435,11 +435,10 @@ impl Orchestrator {
                     &task.id,
                     "executor_finished",
                     &format!(
-                        "attempt={} success={} timed_out={} permission_denied={} exit={:?}",
+                        "attempt={} success={} timed_out={} exit={:?}",
                         attempt,
                         outcome.success,
                         outcome.timed_out,
-                        outcome.permission_denied,
                         outcome.exit_code
                     ),
                 )
@@ -567,33 +566,6 @@ impl Orchestrator {
                 return Err(stage_fail_full(
                     FailureOutcome::Error,
                     Stage::ExecutionTimeout,
-                    detail,
-                    &ws,
-                    latest_validation_json.clone(),
-                    evidence_tail,
-                ));
-            }
-            if outcome.permission_denied {
-                let detail = "executor attempted a non-permitted operation".to_string();
-                self.persist_attempt_outcome(
-                    task,
-                    reporter,
-                    &ws,
-                    attempt,
-                    max_attempts,
-                    &started_at,
-                    Some(&outcome),
-                    evidence_tail.clone(),
-                    None,
-                    None,
-                    session_id.clone(),
-                    "ERROR",
-                    Some(detail.clone()),
-                )
-                .await?;
-                return Err(stage_fail_full(
-                    FailureOutcome::Error,
-                    Stage::PermissionEnforcement,
                     detail,
                     &ws,
                     latest_validation_json.clone(),
@@ -929,7 +901,6 @@ impl Orchestrator {
                 executor_success: outcome.map(|o| o.success),
                 exit_code: outcome.and_then(|o| o.exit_code),
                 timed_out: outcome.map(|o| o.timed_out).unwrap_or(false),
-                permission_denied: outcome.map(|o| o.permission_denied).unwrap_or(false),
                 output_tail,
                 validation_verdict: validation_verdict.map(str::to_string),
                 validation_json,

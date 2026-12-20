@@ -46,7 +46,7 @@ The last case is where HCF saves you a round of supervision. You can review the 
 1. **Submit a task.** Use the CLI or an MCP client. Both write to the same SQLite queue across projects. Include the requirements and acceptance criteria in the specification because the worker cannot ask follow-up questions.
 2. **Isolate the work.** The worker claims the oldest queued task and creates a branch and worktree from the project's configured local base branch. The executor gets a dedicated session directory and a read-only copy of the original specification at `$FACTORY_SPEC_PATH`.
 3. **Run the agent.** HCF passes instructions on standard input. The macOS sandbox protects Git metadata and Factory configuration from executor writes.
-4. **Validate and repair.** HCF runs the configured checks after each implementation or repair attempt. On validation failure, it sends a structured report to the executor in the same worktree. The project can reuse the conversation or start a fresh one. The default budget is **10 attempts total**, including the first.
+4. **Validate and repair.** HCF runs the configured checks after each implementation or repair attempt. When validation commands are configured, HCF's prompt tells the executor that HCF owns verification and validation, so the executor focuses on implementation, tests, and review instead of running builds or tests itself. Projects without configured commands retain the executor's existing autonomy. On validation failure, HCF sends a structured report to the executor in the same worktree. The project can reuse the conversation or start a fresh one. The default budget is **10 attempts total**, including the first.
 5. **Hand back the branch.** After validation passes or HCF skips it because no commands are configured, HCF handles the implementation commit. You decide whether to merge, push, or open a pull request.
 
 ### Why I use OMP, Jevstice, and Jev
@@ -112,7 +112,7 @@ For background operation, follow the [macOS LaunchAgent instructions](docs/insta
 | --- | --- | --- |
 | `SUCCEEDED` | HCF completed the task. Validation passed or was skipped. | Review the branch and confirm which commands actually ran. |
 | `EXHAUSTED` | Validation failed on the last allowed attempt. | Read the last failure report and inspect the preserved changes before retrying. |
-| `ERROR` | An execution, session, Git safety, or validation infrastructure problem prevented completion. | Check the logs and preserved workspace to diagnose the cause. |
+| `ERROR` | An execution, sandbox initialization, session, Git safety, or validation infrastructure problem prevented completion. | Check the logs and preserved workspace to diagnose the cause. |
 
 You can pause and resume work. A manual `factory task retry` starts a fresh session and attempt budget while preserving the working copy. Optional Telegram notifications report task status changes.
 

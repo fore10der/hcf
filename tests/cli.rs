@@ -7,7 +7,7 @@ use std::process::Command;
 use factory::config::{ProjectConfig, SessionMode};
 use factory::projects::Projects;
 use factory::storage::{NewAttempt, Store, TaskEvidence};
-use factory::task::TaskState;
+use factory::task::{Stage, TaskState};
 use factory::validation::{ValidationReport, ValidationResult, ValidationVerdict};
 
 fn git(dir: &Path, args: &[&str]) {
@@ -64,19 +64,22 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert_eq!(parsed.executor.timeout_seconds, 28_800);
     assert_eq!(parsed.executor.max_attempts, 10);
     assert_eq!(parsed.executor.session.mode, SessionMode::Persistent);
-    assert!(parsed.executor.command.contains("--print"));
+    assert!(parsed.executor.command.starts_with("omp --print"));
     assert!(parsed.executor.command.contains("--mode=json"));
     assert!(parsed.executor.command.contains("--model=local-llm/qfn3.8"));
     assert!(parsed.executor.command.contains("--no-extensions"));
     assert!(parsed.executor.command.contains("-e \"$HOME/.omp/jevstice\""));
     assert!(parsed.executor.command.contains("--no-lsp"));
-    let (_, rest) = parsed
-        .executor
-        .command
+    let command = &parsed.executor.command;
+    assert_eq!(command.matches("--append-system-prompt=").count(), 1);
+    let (_, rest) = command
         .split_once("--append-system-prompt='")
         .expect("Jevstice workflow prompt");
     let (prompt, _) = rest.split_once("' --tools=").expect("quoted prompt");
     assert!(prompt.contains("Before editing, call jev_requirements"));
+    assert!(prompt.contains("Call jev_* tools directly as native OMP tools"));
+    assert!(!prompt.contains("eval"));
+    assert!(prompt.contains("if an actual invocation confirms it"));
     assert!(prompt.contains("Before finishing, call jev_review and jev_acceptance"));
     assert!(prompt.contains("Continue working if checks are unavailable."));
     assert_eq!(parsed.validation.commands, Vec::<String>::new());
@@ -95,7 +98,7 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
         r#"--resume="$FACTORY_SESSION_PATH""#
     );
 
-    // AC17: only approved file and Jevstice operations are exposed.
+    // Only file operations and native Jevstice tools are allowed.
     let tools_arg = parsed
         .executor
         .command
@@ -129,7 +132,7 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
         "jev_todo",
     ];
     assert_eq!(tools, expected);
-    for forbidden in ["bash", "shell", "python", "subagent", "task"] {
+    for forbidden in ["bash", "shell", "eval", "python", "subagent", "task"] {
         assert!(
             !tools.contains(&forbidden),
             "forbidden tool {forbidden} exposed"
@@ -240,7 +243,6 @@ async fn ac24_cli_show_and_history_expose_attempts_and_verdicts() {
             executor_success: Some(true),
             exit_code: Some(0),
             timed_out: false,
-            permission_denied: false,
             output_tail: Some("first".into()),
             validation_verdict: Some("FAIL".into()),
             validation_json: Some(serde_json::to_string(&fail_report).unwrap()),
@@ -260,7 +262,6 @@ async fn ac24_cli_show_and_history_expose_attempts_and_verdicts() {
             executor_success: Some(true),
             exit_code: Some(0),
             timed_out: false,
-            permission_denied: false,
             output_tail: Some("second".into()),
             validation_verdict: Some("PASS".into()),
             validation_json: Some(serde_json::to_string(&pass_report).unwrap()),
@@ -317,4 +318,73 @@ async fn ac24_cli_show_and_history_expose_attempts_and_verdicts() {
     assert!(text.contains("attempts:    2/2"), "{text}");
     assert!(text.contains("execution attempts:"), "{text}");
     assert!(text.contains("validation:  PASS"), "{text}");
+}
+
+#[tokio::test]
+async fn historical_permission_failure_records_remain_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+    store
+        .register_project("p", &repo.to_string_lossy(), "p", "main")
+        .await
+        .unwrap();
+    let task = Projects::new(&store)
+        .submit("p", "Historical permission failure", "# Spec\nLegacy.\n")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tasks SET state = 'failed', outcome = 'ERROR',
+                failure_stage = 'permission_enforcement',
+                failure_detail = 'executor attempted a non-permitted operation'
+         WHERE id = ?",
+    )
+    .bind(&task.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_attempts
+            (task_id, attempt_number, started_at, finished_at, executor_success,
+             exit_code, timed_out, permission_denied, output_tail,
+             validation_verdict, validation_json, session_id, outcome, error_detail)
+         VALUES (?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', 1,
+                 0, 0, 1, 'Operation not permitted',
+                 NULL, NULL, NULL, 'ERROR', 'executor attempted a non-permitted operation')",
+    )
+    .bind(&task.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let loaded = store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(loaded.failure_stage, Some(Stage::PermissionEnforcement));
+    let attempts = store.task_attempts(&task.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].permission_denied);
+    assert!(attempts[0]
+        .output_tail
+        .as_deref()
+        .unwrap()
+        .contains("Operation not permitted"));
+
+    let show = factory(&home, &repo, &["show", &task.id, "--json"]);
+    assert!(
+        show.status.success(),
+        "show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown["failure_stage"], "permission_enforcement");
+    assert_eq!(shown["attempts"][0]["permission_denied"], true);
+    assert_eq!(shown["attempts"][0]["outcome"], "ERROR");
+
+    let show_human = factory(&home, &repo, &["show", &task.id]);
+    assert!(show_human.status.success());
+    let text = String::from_utf8_lossy(&show_human.stdout);
+    assert!(text.contains("permission_enforcement"), "{text}");
 }

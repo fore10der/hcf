@@ -14,6 +14,7 @@ use factory::error::{FactoryError, Result as FactoryResult};
 use factory::executor::{CommandExecutor, ExecutionOutcome, ExecutionRequest, Executor};
 use factory::git::Git;
 use factory::lifecycle;
+use factory::log_event::{LogKind, LogQuery};
 use factory::orchestrator::Orchestrator;
 use factory::projects::Projects;
 use factory::secrets::{CredentialStore, SecretError};
@@ -184,7 +185,6 @@ fn ok(session_id: Option<String>) -> ExecutionOutcome {
     ExecutionOutcome {
         success: true,
         timed_out: false,
-        permission_denied: false,
         exit_code: Some(0),
         output: "ok".to_string(),
         session_id,
@@ -1085,4 +1085,149 @@ async fn ac24_task_history_has_attempts_and_validation_outcomes() {
     let events = case.store.task_events(&task.id).await.unwrap();
     assert!(events.iter().any(|e| e.kind == "attempt_started"));
     assert!(events.iter().any(|e| e.kind == "attempt_finished"));
+}
+
+#[tokio::test]
+async fn permission_related_output_does_not_fail_executor_or_skip_validation() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = script_dir.path().join("permission-agent.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'operation not permitted\nOperation not permitted\n'
+printf 'Permission denied\n' >&2
+printf 'sandbox-exec: (deny file-write*)\n(deny network*)\n'
+printf 'sandbox-'
+sleep 0.05
+printf 'exec: (deny'
+sleep 0.05
+printf ' network*)\n'
+(printf 'tamper' >> .git) 2>/dev/null || true
+printf 'impl\n' > made.txt
+"#,
+    )
+    .unwrap();
+    let command = format!(
+        "sh {}",
+        factory::executor::shell_quote(&script.to_string_lossy())
+    );
+    let config = build_config(1, &["test -f made.txt"], 10, None, "", &command);
+    let case = setup_with_config(&config, &[]).await;
+    let task = submit(&case, "Permission output", "# Spec\nPermission words.\n").await;
+    let executor: Arc<dyn Executor> = Arc::new(command_executor(case._tmp.path()));
+    let done = drive(&case, executor).await;
+
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.failure_stage, None);
+    assert_eq!(validation_verdict(&done).as_deref(), Some("PASS"));
+    let report: serde_json::Value =
+        serde_json::from_str(done.validation_json.as_deref().unwrap()).unwrap();
+    assert_eq!(report["results"][0]["command"], "test -f made.txt");
+    assert_eq!(report["results"][0]["verdict"], "PASS");
+
+    let attempts = case.store.task_attempts(&task.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(!attempts[0].permission_denied);
+    assert_eq!(attempts[0].exit_code, Some(0));
+    assert_eq!(attempts[0].validation_verdict.as_deref(), Some("PASS"));
+
+    let events = case.store.task_events(&task.id).await.unwrap();
+    let finished = events
+        .iter()
+        .find(|e| e.kind == "executor_finished")
+        .unwrap();
+    assert!(
+        !finished.detail.as_deref().unwrap_or("").contains("permission_denied"),
+        "completion event must not report output-derived permission violations: {finished:?}"
+    );
+
+    let logs = case
+        .store
+        .query_task_logs(&task.id, &LogQuery::default())
+        .await
+        .unwrap();
+    let output: String = logs
+        .iter()
+        .filter(|e| e.kind == LogKind::GenericOutput)
+        .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()))
+        .collect();
+    for phrase in [
+        "operation not permitted",
+        "Operation not permitted",
+        "Permission denied",
+        "sandbox-exec: (deny file-write*)",
+        "(deny network*)",
+    ] {
+        assert!(output.contains(phrase), "log lost {phrase:?}: {output}");
+    }
+    assert!(logs.iter().any(|e| {
+        e.kind == LogKind::TaskFinished
+            && e.payload["outcome"] == "SUCCEEDED"
+            && e.payload.get("failure_stage").is_none()
+    }));
+}
+
+#[tokio::test]
+async fn failed_execution_with_permission_output_keeps_execution_failure_handling() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = script_dir.path().join("failing-agent.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'Operation not permitted\nPermission denied\n(deny file-write*)\nsandbox-exec: failed\n'
+printf 'partial\n' > partial.txt
+exit 7
+"#,
+    )
+    .unwrap();
+    let command = format!(
+        "sh {}",
+        factory::executor::shell_quote(&script.to_string_lossy())
+    );
+    let config = build_config(
+        1,
+        &["printf validated > validation-marker.txt"],
+        10,
+        None,
+        "",
+        &command,
+    );
+    let case = setup_with_config(&config, &[]).await;
+    let task = submit(&case, "Failing permission output", "# Spec\nFail.\n").await;
+    let executor: Arc<dyn Executor> = Arc::new(command_executor(case._tmp.path()));
+    let done = drive(&case, executor).await;
+
+    assert_eq!(done.outcome.as_deref(), Some("ERROR"));
+    assert_eq!(done.failure_stage, Some(Stage::Execution));
+    assert!(done
+        .failure_detail
+        .as_deref()
+        .unwrap()
+        .contains("executor exited with code Some(7)"));
+    assert!(done.validation_json.is_none());
+    let worktree = worktree_of(&done);
+    assert!(worktree.join("partial.txt").exists());
+    assert!(
+        !worktree.join("validation-marker.txt").exists(),
+        "validation must not run after failed execution"
+    );
+    let attempts = case.store.task_attempts(&task.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].exit_code, Some(7));
+    assert!(!attempts[0].permission_denied);
+    assert_eq!(attempts[0].validation_verdict, None);
+    let logs = case
+        .store
+        .query_task_logs(&task.id, &LogQuery::default())
+        .await
+        .unwrap();
+    let output: String = logs
+        .iter()
+        .filter(|e| e.kind == LogKind::GenericOutput)
+        .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()))
+        .collect();
+    assert!(output.contains("Operation not permitted"), "{output}");
+    assert!(output.contains("(deny file-write*)"), "{output}");
 }

@@ -81,14 +81,23 @@ compatible command can replace it without touching Factory.
   base branch).
 - `CI=1` set; it must not prompt for input. `$FACTORY_ATTEMPT` and
   `$FACTORY_MAX_ATTEMPTS` expose attempt progress.
-- Permissions enforced by the seatbelt sandbox; a non-permitted operation
-  fails the task at `permission_enforcement` rather than hanging on a
-  prompt. When OS sandbox enforcement is unavailable, restricted execution
-  fails with a diagnostic instead of running unsandboxed.
+- Permissions enforced by the seatbelt sandbox. Prohibited operations are
+  denied by the OS rather than hanging on a prompt; the executor may handle
+  a denial and still exit successfully. Factory does not infer runtime
+  permission violations from executor output, and permission-related text
+  remains visible in execution logs for diagnostics. When OS sandbox
+  enforcement is unavailable or fails to initialize, restricted execution
+  fails at `permission_enforcement` with a diagnostic instead of running
+  unsandboxed.
 - Every executor prompt starts with mandatory Git ownership rules that take
   precedence over conflicting task instructions: the executor must not
   commit, push, merge, or create branches, and all implementation changes
-  must remain uncommitted.
+  must remain uncommitted. When `[validation].commands` is nonempty, the
+  prompt also tells the executor that Code Factory owns verification and
+  validation command execution; the executor implements, updates tests and
+  reviews its changes, then exits so Factory can run validation. Projects
+  without configured validation commands omit that guidance and retain the
+  executor's existing autonomy.
 - The sandbox denies filesystem writes to Git metadata (the worktree
   `.git` entry, the worktree-specific Git directory, and the shared
   repository Git directory including refs and objects) and to `.factory`
@@ -101,8 +110,10 @@ compatible command can replace it without touching Factory.
   access and exclude terminal/shell subprocesses. Harness tool allowlists
   live in `[executor] command` (the generated OMP configuration exposes
   only `read`, `write`, `edit`, `grep`, `glob` and the approved Jevstice
-  diagnostic operations; `--no-extensions` and `--no-lsp` disable
-  automatic discovery). Jevstice verdicts are diagnostic and never replace
+  tools). OMP calls Jevstice directly through its native tool interface.
+  The allowlist excludes `eval`. `--no-extensions` and `--no-lsp` disable
+  automatic discovery.
+  Jevstice verdicts are diagnostic and never replace
   Factory's independent validation.
 
 ### Automatic repair lifecycle
@@ -121,10 +132,13 @@ compatible command can replace it without touching Factory.
 5. Exhausting `max_attempts` on validation failure ends with `EXHAUSTED`,
    preserving the latest working copy and failure report. No commit is
    created.
-6. Executor startup/process failure, executor timeout, permission
-   violation, Git safety violation, session restore failure, and
-   validation infrastructure errors end immediately with `ERROR`; no
-   repair starts and no validation runs against an older version.
+6. Executor startup/process failure, executor timeout, sandbox
+   initialization failure (`permission_enforcement`), Git safety
+   violation, session restore failure, and validation infrastructure errors
+   end immediately with `ERROR`; no repair starts and no validation runs
+   against an older version. A denied operation handled by the executor
+   does not independently fail the task: outcome classification comes from
+   the executor exit status and validation.
 
 Attempts run inside one worker claim. Intermediate validation failures do
 not mark the task terminally failed or emit terminal failure

@@ -135,7 +135,9 @@ git status --short          # note your dirty state; it stays untouched
    active task; its workspace, session and attempt progress are preserved
    until `factory task resume`.
 
-6. `ERROR` outcomes (executor startup/process failure, timeout, permission
-   violation, Git safety violation, session restore failure, validation
-   infrastructure error) stop immediately without repair and retain
-   diagnostics and available workspace evidence.
+6. `ERROR` outcomes (executor startup/process failure, timeout, sandbox
+   initialization failure, Git safety violation, session restore failure,
+   validation infrastructure error) stop immediately without repair and
+   retain diagnostics and available workspace evidence. Permission-related
+   output alone never causes an `ERROR` outcome; denied-operation handling is
+   determined by the executor exit status and validation.

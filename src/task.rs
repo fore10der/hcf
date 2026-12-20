@@ -192,4 +192,18 @@ mod tests {
             assert_eq!(TaskState::parse(s.as_str()).unwrap(), s);
         }
     }
+
+    #[test]
+    fn historical_permission_enforcement_stage_remains_parseable() {
+        assert_eq!(
+            Stage::parse("permission_enforcement"),
+            Some(Stage::PermissionEnforcement)
+        );
+        assert_eq!(
+            serde_json::to_string(&Stage::PermissionEnforcement).unwrap(),
+            "\"permission_enforcement\""
+        );
+        let legacy: Stage = serde_json::from_str("\"permission_enforcement\"").unwrap();
+        assert_eq!(legacy, Stage::PermissionEnforcement);
+    }
 }

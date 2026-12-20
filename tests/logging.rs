@@ -1061,3 +1061,139 @@ async fn legacy_config_without_logging_section_keeps_plain_text_events() {
     let parsed = ProjectConfig::load(&case.repo).unwrap();
     assert_eq!(parsed.logging.format, factory::config::LoggingFormat::Text);
 }
+
+#[tokio::test]
+async fn task_009_structured_tool_result_with_permission_source_succeeds() {
+    let script = r#"#!/bin/sh
+spec=$(cat)
+case "$1" in
+  --start=*)
+    dir=${1#--start=}
+    mkdir -p "$dir"
+    printf 'SESSION\n%s\n' "$spec" > "$dir/conv.session"
+    ;;
+  --resume=*)
+    path=${1#--resume=}
+    test -f "$path" || exit 9
+    printf 'RESUME\n%s\n' "$spec" >> "$path"
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 8
+    ;;
+esac
+emit() { printf '%s\n' "$1"; }
+emit '{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/tmp"}'
+emit '{"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1}}'
+emit '{"type":"tool_execution_start","toolCallId":"call_read","toolName":"read","args":{"path":"src/executor.rs"}}'
+emit '{"type":"tool_execution_end","toolCallId":"call_read","toolName":"read","result":{"content":[{"type":"text","text":"lower.contains(\"operation not permitted\")"}],"details":null},"isError":false}'
+emit '{"type":"tool_execution_end","toolCallId":"call_deny","toolName":"read","result":{"content":[{"type":"text","text":"(deny file-write*) Permission denied"}],"details":null},"isError":false}'
+emit '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"implemented"}],"stopReason":"stop","timestamp":2}}'
+printf 'Operation not permitted\n' >&2
+printf 'impl\n' > impl.txt
+"#;
+    let script_dir = tempfile::tempdir().unwrap();
+    let command = write_script(script_dir.path(), "task-009-agent.sh", script);
+    let config = format!(
+        r#"
+[project]
+name = "{{NAME}}"
+base_branch = "main"
+
+[executor]
+command = {command:?}
+timeout_seconds = 30
+max_attempts = 2
+
+[executor.session]
+mode = "persistent"
+start_args = '--start="$FACTORY_SESSION_DIR"'
+resume_args = '--resume="$FACTORY_SESSION_PATH"'
+
+[validation]
+commands = ["test -f impl.txt"]
+timeout_seconds = 10
+
+[permissions]
+allow = ["file_write", "network", "subprocess"]
+
+[logging]
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true
+"#
+    );
+    let case = setup_case(&config).await;
+    let task = submit(&case, "TASK-009 regression", "# Spec\nRead sandbox source.\n").await;
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let done = run_claimed(&case, claimed, command_executor(&case)).await;
+
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.failure_stage, None);
+    assert_eq!(done.attempts_used, 1);
+    let session = done.session_id.clone().expect("session persisted");
+    assert!(Path::new(&session).exists());
+
+    let report: serde_json::Value =
+        serde_json::from_str(done.validation_json.as_deref().unwrap()).unwrap();
+    assert_eq!(report["verdict"], "PASS");
+    assert_eq!(report["results"][0]["command"], "test -f impl.txt");
+
+    let attempts = case.store.task_attempts(&task.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].validation_verdict.as_deref(), Some("PASS"));
+    assert!(!attempts[0].permission_denied);
+    assert_eq!(attempts[0].exit_code, Some(0));
+    assert_eq!(attempts[0].session_id.as_deref(), Some(session.as_str()));
+
+    let events = all_events(&case.store, &task.id).await;
+    let tool_result = events
+        .iter()
+        .find(|e| e.kind == LogKind::ToolFinished && e.payload["tool_call_id"] == "call_read")
+        .expect("structured tool result logged");
+    assert_eq!(
+        tool_result.payload["result"]["content"][0]["text"],
+        "lower.contains(\"operation not permitted\")"
+    );
+    let deny_result = events
+        .iter()
+        .find(|e| e.kind == LogKind::ToolFinished && e.payload["tool_call_id"] == "call_deny")
+        .expect("denial source logged");
+    assert_eq!(
+        deny_result.payload["result"]["content"][0]["text"],
+        "(deny file-write*) Permission denied"
+    );
+    let stderr = concat_text(
+        events
+            .iter()
+            .filter(|e| e.kind == LogKind::GenericOutput && e.stream.as_deref() == Some("stderr")),
+    );
+    assert!(stderr.contains("Operation not permitted"), "{stderr}");
+    assert!(events.iter().any(|e| {
+        e.kind == LogKind::TaskFinished && e.payload["outcome"] == "SUCCEEDED"
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|e| serde_json::to_string(&e.payload).unwrap().contains("permission_enforcement")),
+        "new execution events must not report output-derived permission failures"
+    );
+    let task_events = case.store.task_events(&task.id).await.unwrap();
+    let finished = task_events
+        .iter()
+        .find(|e| e.kind == "executor_finished")
+        .unwrap();
+    assert!(!finished
+        .detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("permission_denied"));
+
+    let logs = factory(&case.root, &["logs", &task.id]);
+    assert!(logs.status.success(), "{}", String::from_utf8_lossy(&logs.stderr));
+    let logs_text = String::from_utf8_lossy(&logs.stdout);
+    assert!(logs_text.contains("operation not permitted"), "{logs_text}");
+    assert!(logs_text.contains("(deny file-write*)"), "{logs_text}");
+}

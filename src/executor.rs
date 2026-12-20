@@ -37,15 +37,24 @@ request to commit, push, merge, or create a branch.
 const VALIDATION_GUIDANCE: &str = "\
 # Tool access and validation (mandatory)
 
-- Use only the tools explicitly available in this session. If no shell or
-  command execution tool is listed, shell access is unavailable. Do not
-  probe for it, retry denied commands, or use other tools to run commands.
-- In that case, treat commands in the specification and validation reports
-  as reference material. Use the available file tools to implement changes,
-  add or update tests as needed, and review your edits against the requirements.
-- Finish once you have reviewed your changes. Report any unverified checks
-  briefly and exit so Code Factory can run validation. Missing shell access
-  alone is not a blocker.";
+- Code Factory is responsible for executing validation commands
+  after implementation.
+- Do NOT attempt to run tests, builds, compilation checks, linters,
+  or other verification commands yourself.
+- Treat verification commands in the task specification and previous
+  validation reports as reference material.
+- Use only the tools explicitly available in this session.
+- Do not attempt to discover alternative ways to execute commands,
+  bypass tool restrictions, or retry denied commands.
+- Focus on implementing the requested changes, adding or updating
+  tests, and reviewing your changes against the requirements.
+- If previous validation results are provided, use them to identify
+  and correct defects.
+- Do not treat the inability to execute verification commands as
+  a blocker.
+- Do not claim verification that was not performed.
+- Finish after implementation and review so Code Factory can execute
+  the configured validation commands.";
 
 /// Build the complete initial executor prompt from the submitted
 /// specification. Ownership rules are always prepended, independently of the
@@ -192,8 +201,6 @@ pub struct ExecutionOutcome {
     pub success: bool,
     /// Timed out and was terminated.
     pub timed_out: bool,
-    /// Output indicates a sandbox/permission denial (R29).
-    pub permission_denied: bool,
     /// Exit code when available.
     pub exit_code: Option<i32>,
     /// Captured combined output (tail).
@@ -741,7 +748,6 @@ impl CommandExecutor {
             Ok(Ok((status, captured))) => ExecutionOutcome {
                 success: status.success(),
                 timed_out: false,
-                permission_denied: captured.permission_denied,
                 exit_code: status.code(),
                 output: captured.preview,
                 session_id: None,
@@ -779,7 +785,6 @@ impl CommandExecutor {
                 ExecutionOutcome {
                     success: false,
                     timed_out: true,
-                    permission_denied: _captured.permission_denied,
                     exit_code: None,
                     output: format!(
                         "executor timed out after {}s; process group terminated",
@@ -790,7 +795,7 @@ impl CommandExecutor {
             }
         };
 
-        if persistent && outcome.success && !outcome.timed_out && !outcome.permission_denied {
+        if persistent && outcome.success && !outcome.timed_out {
             if let Some(existing) = session.session_id.as_deref() {
                 if !Path::new(existing).exists() {
                     return Err(FactoryError::Session(format!(
@@ -906,16 +911,6 @@ where
     })
 }
 
-/// Detect sandbox/permission denials so the task fails without waiting for
-/// interactive authorization (R29).
-pub(crate) fn is_permission_denied(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("operation not permitted")
-        || lower.contains("sandbox-exec:")
-        || lower.contains("(deny")
-        || lower.contains("permission denied")
-}
-
 /// Single-quote a string for POSIX shells.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -996,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_guidance_requires_configured_validation() {
+    fn validation_guidance_requires_configured_validation() {
         let report = MetadataReport::make_failure_report();
         for enabled in [false, true] {
             let initial = build_executor_prompt("Run the tests", enabled);
@@ -1006,8 +1001,32 @@ mod tests {
                 build_repair_prompt("Run the tests", &report, 2, 10, false, enabled),
                 build_repair_prompt("Run the tests", &report, 2, 10, true, enabled),
             ] {
-                assert_eq!(prompt.contains(VALIDATION_GUIDANCE), enabled);
+                assert_eq!(prompt.matches(VALIDATION_GUIDANCE).count(), usize::from(enabled));
+                assert_eq!(
+                    prompt.contains(VALIDATION_GUIDANCE),
+                    enabled
+                );
                 assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
+                let ownership_count = prompt.matches(GIT_OWNERSHIP_RULES).count();
+                assert_eq!(ownership_count, 1, "Git rules must appear once");
+                if enabled {
+                    assert!(prompt.contains(
+                        "Code Factory is responsible for executing validation commands"
+                    ));
+                    assert!(prompt.contains(
+                        "Do NOT attempt to run tests, builds, compilation checks, linters"
+                    ));
+                    assert!(prompt.contains("Treat verification commands"));
+                    assert!(prompt.contains("Use only the tools explicitly available"));
+                    assert!(prompt.contains("adding or updating\n  tests"));
+                    assert!(prompt.contains("Do not claim verification that was not performed"));
+                    assert!(prompt.contains(
+                        "Finish after implementation and review so Code Factory can execute"
+                    ));
+                } else {
+                    assert!(!prompt.contains("Code Factory is responsible for executing validation"));
+                    assert!(!prompt.contains("Do NOT attempt to run tests"));
+                }
             }
         }
     }
@@ -1644,25 +1663,220 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permission_denial_detection_preserved() {
+    async fn permission_related_output_does_not_fail_successful_executor() {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
+        let script = tmp.path().join("permission-output.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+printf 'operation not permitted\nOperation not permitted\npermission denied\n'
+printf 'Permission denied\n' >&2
+printf 'sandbox-exec: initialization failed\n(deny file-write*)\n(deny network*)\n'
+printf 'sandbox-'
+sleep 0.05
+printf 'exec: (deny'
+sleep 0.05
+printf ' network*)\n'
+printf 'lower.contains("operation not permitted")\n'
+printf 'work\n' > made.txt
+"#,
+        )
+        .unwrap();
+        let mut config = test_executor_config(&format!(
+            "sh {}",
+            shell_quote(&script.to_string_lossy())
+        ));
+        config.permissions.allow.push("subprocess".into());
         let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
             "TASK-001",
-            test_executor_config("printf 'sandbox-exec: Operation not permitted\\n'"),
+            config,
             Some(reporter.clone()),
         )
         .await
         .unwrap();
-        assert!(outcome.permission_denied);
+        assert!(outcome.success, "output: {}", outcome.output);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+        for phrase in [
+            "operation not permitted",
+            "Operation not permitted",
+            "permission denied",
+            "Permission denied",
+            "sandbox-exec: initialization failed",
+            "(deny file-write*)",
+            "(deny network*)",
+            "lower.contains(\"operation not permitted\")",
+        ] {
+            assert!(
+                outcome.output.contains(phrase),
+                "preview lost {phrase:?}: {}",
+                outcome.output
+            );
+        }
         reporter.finish().await.unwrap();
-        assert!(generic_log_text(&log_store, "TASK-001")
+        let log = generic_log_text(&log_store, "TASK-001").await;
+        for phrase in ["Operation not permitted", "Permission denied", "(deny network*)"] {
+            assert!(log.contains(phrase), "log lost {phrase:?}: {log}");
+        }
+        let events = log_store
+            .query_task_logs("TASK-001", &crate::log_event::LogQuery::default())
             .await
-            .contains("Operation not permitted"));
+            .unwrap();
+        assert!(
+            events.iter().any(|e| e.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("(deny file-write*)"))),
+            "permission-related output must remain in diagnostic logs"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_session_persists_despite_permission_related_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let script = tmp.path().join("session-output.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+mkdir -p "$FACTORY_SESSION_DIR"
+printf 'Operation not permitted\nPermission denied\n(deny file-write*)\n' > "$FACTORY_SESSION_DIR/mock.session"
+printf 'Operation not permitted\n'
+printf 'work\n' > made.txt
+"#,
+        )
+        .unwrap();
+        let mut config = base_config(&format!(
+            "sh {}",
+            shell_quote(&script.to_string_lossy())
+        ));
+        config.permissions.allow.push("subprocess".into());
+        config.executor.session = SessionSection {
+            mode: SessionMode::Persistent,
+            start_args: None,
+            resume_args: None,
+        };
+        let session_dir = tmp.path().join("session");
+        let outcome = isolated_executor(tmp.path())
+            .execute(ExecutionRequest {
+                task_id: "TASK-P".into(),
+                worktree,
+                specification: "Implement feature X".into(),
+                spec_path: tmp.path().join("spec.md"),
+                config,
+                attempt: 1,
+                max_attempts: 10,
+                session: SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: session_dir.clone(),
+                    session_id: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        assert!(outcome.output.contains("Operation not permitted"));
+        let session = outcome.session_id.expect("session persisted");
+        assert_eq!(Path::new(&session), session_dir.join("mock.session"));
+        assert!(Path::new(&session).exists());
+    }
+
+    #[tokio::test]
+    async fn command_executor_injects_validation_guidance_only_when_configured() {
+        for enabled in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let worktree = tmp.path().join("worktree");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let script = tmp.path().join("prompt-agent.sh");
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+cat > "prompt-$FACTORY_ATTEMPT.txt"
+if [ "$1" = "--start" ]; then
+  mkdir -p "$FACTORY_SESSION_DIR"
+  printf 'session\n' > "$FACTORY_SESSION_DIR/agent.session"
+fi
+printf 'work\n' > work.txt
+"#,
+            )
+            .unwrap();
+            let mut config = base_config(&format!(
+                "sh {}",
+                shell_quote(&script.to_string_lossy())
+            ));
+            config.permissions.allow.push("subprocess".into());
+            config.executor.session = SessionSection {
+                mode: SessionMode::Persistent,
+                start_args: Some("--start".into()),
+                resume_args: Some("--resume".into()),
+            };
+            if enabled {
+                config.validation.commands = vec!["cargo test".into()];
+            }
+            let executor = isolated_executor(tmp.path());
+            let session_dir = tmp.path().join("session");
+            let first = executor
+                .execute(ExecutionRequest {
+                    task_id: "TASK-P".into(),
+                    worktree: worktree.clone(),
+                    specification: "Implement feature X".into(),
+                    spec_path: tmp.path().join("spec.md"),
+                    config: config.clone(),
+                    attempt: 1,
+                    max_attempts: 10,
+                    session: SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: session_dir.clone(),
+                        session_id: None,
+                    },
+                })
+                .await
+                .unwrap();
+            assert!(first.success, "output: {}", first.output);
+            let session_path = first.session_id.expect("session discovered");
+            let second = executor
+                .execute(ExecutionRequest {
+                    task_id: "TASK-P".into(),
+                    worktree: worktree.clone(),
+                    specification: "Repair attempt prompt".into(),
+                    spec_path: tmp.path().join("spec.md"),
+                    config,
+                    attempt: 2,
+                    max_attempts: 10,
+                    session: SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir,
+                        session_id: Some(session_path),
+                    },
+                })
+                .await
+                .unwrap();
+            assert!(second.success, "output: {}", second.output);
+            for attempt in [1, 2] {
+                let prompt = std::fs::read_to_string(
+                    worktree.join(format!("prompt-{attempt}.txt")),
+                )
+                .unwrap();
+                assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
+                assert_eq!(prompt.matches(GIT_OWNERSHIP_RULES).count(), 1);
+                assert_eq!(
+                    prompt.matches(VALIDATION_GUIDANCE).count(),
+                    usize::from(enabled),
+                    "attempt {attempt} prompt: {prompt}"
+                );
+                assert_eq!(
+                    prompt.contains("Code Factory is responsible for executing validation commands"),
+                    enabled
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1726,6 +1940,27 @@ inject = ["TYPESAFE_API_KEY"]
         assert!(matches!(err, FactoryError::SandboxUnavailable { .. }));
         assert!(err.to_string().contains("sandbox"));
         assert!(!worktree.join("should-not-exist").exists());
+    }
+
+    #[test]
+    fn factory_sandbox_zero_disables_sandbox_availability() {
+        if std::env::var_os("FACTORY_SANDBOX_ZERO_CHILD").is_some() {
+            std::env::set_var("FACTORY_SANDBOX", "0");
+            assert!(!sandbox_available());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .arg("factory_sandbox_zero_disables_sandbox_availability")
+            .env("FACTORY_SANDBOX_ZERO_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

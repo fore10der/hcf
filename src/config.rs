@@ -376,7 +376,12 @@ omp --print --mode=json \
   -e "$HOME/.omp/jevstice" \
   --no-lsp \
   --append-system-prompt='You must actively use Jevstice throughout implementation. \
-  Before editing, call jev_requirements to establish requirements. \
+  Call jev_* tools directly as native OMP tools with structured arguments. \
+  Do not search for them using shell commands or JavaScript enumeration. \
+  Before editing, call jev_requirements with an items array containing one \
+  {{text, source}} per requirement, using exact user quotes for source. \
+  Only report a tool as unavailable if an actual invocation confirms it, and include the error. \
+  Report skipped checks and inconclusive verdicts separately. \
   Before implementing a complex change, call jev_plan_review. \
   When uncertain about a decision, call jev_consult. \
   During substantial implementation, call jev_course_check. \
@@ -485,9 +490,10 @@ mod tests {
                 config.executor.command
             );
         }
-        for forbidden in ["bash", "shell", "python", "task=", "subagent"] {
+        let (_, tools) = config.executor.command.split_once("--tools=").unwrap();
+        for forbidden in ["bash", "shell", "eval", "python", "task", "subagent"] {
             assert!(
-                !config.executor.command.contains(forbidden),
+                !tools.trim().split(',').any(|name| name == forbidden),
                 "unexpected tool {forbidden}"
             );
         }

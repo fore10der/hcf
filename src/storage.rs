@@ -106,7 +106,6 @@ pub struct NewAttempt {
     pub executor_success: Option<bool>,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
-    pub permission_denied: bool,
     pub output_tail: Option<String>,
     pub validation_verdict: Option<String>,
     pub validation_json: Option<String>,
@@ -1104,9 +1103,9 @@ impl Store {
         sqlx::query(
             "INSERT INTO task_attempts
                 (task_id, attempt_number, started_at, finished_at, executor_success,
-                 exit_code, timed_out, permission_denied, output_tail,
+                 exit_code, timed_out, output_tail,
                  validation_verdict, validation_json, session_id, outcome, error_detail)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&attempt.task_id)
         .bind(attempt.attempt_number as i64)
@@ -1115,7 +1114,6 @@ impl Store {
         .bind(attempt.executor_success.map(|b| if b { 1i64 } else { 0i64 }))
         .bind(attempt.exit_code.map(|c| c as i64))
         .bind(if attempt.timed_out { 1i64 } else { 0i64 })
-        .bind(if attempt.permission_denied { 1i64 } else { 0i64 })
         .bind(&attempt.output_tail)
         .bind(&attempt.validation_verdict)
         .bind(&attempt.validation_json)

@@ -50,13 +50,23 @@ do not trigger automatic repair.
 
 ### 9. Task fails at `permission_enforcement`
 
-Either the executor attempted an operation outside `[permissions] allow`
-(the sandbox denied it with "Operation not permitted"), or OS sandbox
-enforcement is unavailable (missing `/usr/bin/sandbox-exec` or
-`FACTORY_SANDBOX=0`). Add the operation (for example `network`) or change
-the executor's approach. Restricted execution always requires the sandbox;
-Factory refuses to run restricted executors unsandboxed. Harness-specific
-tools (such as OMP `--tools`) must also be allowed in `[executor] command`.
+`permission_enforcement` now indicates an explicit sandbox setup or startup
+failure: OS sandbox enforcement is unavailable (missing
+`/usr/bin/sandbox-exec` or `FACTORY_SANDBOX=0`), initialization failed, or
+the configured permission set contains an unsupported operation. Restricted
+execution always requires the sandbox; Factory refuses to run restricted
+executors unsandboxed.
+
+Factory does not scan executor output for permission-denial phrases. A
+prohibited operation is denied by the OS sandbox, but an executor that
+handles the denial and exits 0 proceeds to normal validation. If the
+executor exits non-zero after a denied operation, the task fails at
+`execution` with the executor exit code. Permission-related text remains in
+`factory logs <task>` for diagnosis. To permit an operation, add it to
+`[permissions] allow` (for example `network`) or change the executor's
+approach. Harness-specific tools (such as OMP `--tools`) must also be
+allowed in `[executor] command`. Tasks recorded by older versions may still
+show a historical `permission_enforcement` failure inferred from output.
 
 ### 10. Task fails at `execution_timeout`
 

@@ -22,7 +22,12 @@ omp --print --mode=json \
   -e "$HOME/.omp/jevstice" \
   --no-lsp \
   --append-system-prompt='You must actively use Jevstice throughout implementation. \
-  Before editing, call jev_requirements to establish requirements. \
+  Call jev_* tools directly as native OMP tools with structured arguments. \
+  Do not search for them using shell commands or JavaScript enumeration. \
+  Before editing, call jev_requirements with an items array containing one \
+  {text, source} per requirement, using exact user quotes for source. \
+  Only report a tool as unavailable if an actual invocation confirms it, and include the error. \
+  Report skipped checks and inconclusive verdicts separately. \
   Before implementing a complex change, call jev_plan_review. \
   When uncertain about a decision, call jev_consult. \
   During substantial implementation, call jev_course_check. \
@@ -154,6 +159,16 @@ without weakening assertions, skipping tests, or changing acceptance
 criteria. Validation configuration is loaded once by Factory and `.factory`
 is read-only to the executor.
 
+When `commands` is nonempty, every initial, retry and resumed-session
+prompt explicitly states that Code Factory is responsible for executing
+validation commands after implementation and instructs the executor not to
+run tests, builds, compilation checks, linters or other verification
+commands itself. It should treat verification commands as reference
+material, implement and update tests, review the changes and exit so
+Factory can validate. When the `[validation]` section is missing or
+`commands = []`, that validation-ownership guidance is omitted and the
+executor retains its existing autonomy.
+
 ### `[logging]`
 
 Optional structured task-log capture configuration. Projects without a
@@ -200,7 +215,12 @@ and validation configuration.
 The OS sandbox is required. If it is unavailable (for example a non-macOS
 host without `/usr/bin/sandbox-exec`, or `FACTORY_SANDBOX=0`), restricted
 execution fails with a `permission_enforcement` diagnostic instead of
-running unsandboxed.
+running unsandboxed. Factory does not infer runtime permission violations
+from executor output: prohibited operations are denied by the OS sandbox,
+any permission-related messages remain in the execution logs, and an
+executor that handles a denial and exits successfully proceeds to normal
+validation. `permission_enforcement` is reserved for explicit sandbox
+setup/startup failures (and historical task records).
 
 ## Alternative executor example
 

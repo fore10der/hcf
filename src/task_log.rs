@@ -5,8 +5,6 @@
 //! stream chunks are still matched. Memory use is bounded regardless of total
 //! output size.
 
-use crate::executor::is_permission_denied;
-
 /// Replacement written in place of any resolved machine secret value.
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -167,15 +165,12 @@ impl Default for RollingTail {
 #[derive(Debug, Clone, Default)]
 pub struct CapturedOutput {
     pub preview: String,
-    pub permission_denied: bool,
 }
 
 /// Bounded redacting preview sink for one executor run.
 pub struct OutputPreview {
     redactor: StreamRedactor,
     tail: RollingTail,
-    scanner: Vec<u8>,
-    permission_denied: bool,
 }
 
 impl OutputPreview {
@@ -183,8 +178,6 @@ impl OutputPreview {
         Self {
             redactor: StreamRedactor::new(secret_values),
             tail: RollingTail::new(),
-            scanner: Vec::new(),
-            permission_denied: false,
         }
     }
 
@@ -199,15 +192,6 @@ impl OutputPreview {
             return;
         }
         self.tail.push(bytes);
-        self.scanner.extend_from_slice(bytes);
-        if is_permission_denied(&String::from_utf8_lossy(&self.scanner)) {
-            self.permission_denied = true;
-        }
-        // Keep enough trailing bytes to detect a phrase split across chunks.
-        if self.scanner.len() > 512 {
-            let drop = self.scanner.len() - 256;
-            self.scanner.drain(..drop);
-        }
     }
 
     pub fn finish(mut self) -> CapturedOutput {
@@ -215,7 +199,6 @@ impl OutputPreview {
         self.emit(&remaining);
         CapturedOutput {
             preview: self.tail.preview(),
-            permission_denied: self.permission_denied,
         }
     }
 }
@@ -261,14 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn preview_redacts_split_secret_and_detects_permission_denial() {
+    fn preview_redacts_split_secret_and_retains_permission_phrases() {
         let mut preview = OutputPreview::new(["secret-value"]);
         preview.feed(b"hello secret-");
         preview.feed(b"value world");
-        preview.feed(b" operation not permitted");
+        preview.feed(b" operation not ");
+        preview.feed(b"permitted\n");
+        preview.feed(b"Permission denied\n(deny file-write*)\nsandbox-exec: failed\n");
         let captured = preview.finish();
-        assert_eq!(captured.preview, "hello [REDACTED] world operation not permitted");
-        assert!(captured.permission_denied);
+        assert_eq!(
+            captured.preview,
+            "hello [REDACTED] world operation not permitted\n\
+Permission denied\n(deny file-write*)\nsandbox-exec: failed\n"
+        );
         assert!(!captured.preview.contains("secret-value"));
     }
 }
