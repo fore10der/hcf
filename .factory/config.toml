@@ -1,6 +1,6 @@
 [project]
 name = "hcf"
-base_branch = "master"
+base_branch = "main"
 
 [executor]
 command = """
