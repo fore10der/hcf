@@ -31,25 +31,38 @@ request to commit, push, merge, or create a branch.
 - Code Factory independently validates your changes and creates the
   implementation commit itself.";
 
+const VALIDATION_GUIDANCE: &str = "\
+# Tool access and validation (mandatory)
+
+- Use only the tools explicitly available in this session. If no shell or
+  command execution tool is listed, shell access is unavailable. Do not
+  probe for it, retry denied commands, or use other tools to run commands.
+- In that case, treat commands in the specification and validation reports
+  as reference material. Use the available file tools to implement changes,
+  add or update tests as needed, and review your edits against the requirements.
+- Finish once you have reviewed your changes. Report any unverified checks
+  briefly and exit so Code Factory can run validation. Missing shell access
+  alone is not a blocker.";
+
 /// Build the complete initial executor prompt from the submitted
 /// specification. Ownership rules are always prepended, independently of the
 /// submitted task.
-pub fn build_executor_prompt(specification: &str) -> String {
-    with_ownership_rules(specification)
+pub fn build_executor_prompt(specification: &str, has_validation: bool) -> String {
+    with_ownership_rules(specification, has_validation)
 }
 
-fn with_ownership_rules(body: &str) -> String {
-    if body.starts_with(GIT_OWNERSHIP_RULES) {
-        let mut prompt = body.to_string();
-        if !prompt.ends_with('\n') {
-            prompt.push('\n');
-        }
-        return prompt;
+fn with_ownership_rules(body: &str, has_validation: bool) -> String {
+    let mut prompt = GIT_OWNERSHIP_RULES.to_owned();
+    if has_validation {
+        prompt.push_str("\n\n");
+        prompt.push_str(VALIDATION_GUIDANCE);
     }
-    let mut prompt = String::with_capacity(GIT_OWNERSHIP_RULES.len() + body.len() + 64);
-    prompt.push_str(GIT_OWNERSHIP_RULES);
-    prompt.push_str("\n\n# Submitted task specification\n\n");
-    prompt.push_str(body);
+    if let Some(rest) = body.strip_prefix(prompt.as_str()) {
+        prompt.push_str(rest);
+    } else {
+        prompt.push_str("\n\n# Submitted task specification\n\n");
+        prompt.push_str(body);
+    }
     if !prompt.ends_with('\n') {
         prompt.push('\n');
     }
@@ -131,6 +144,7 @@ pub fn build_repair_prompt(
     attempt: u32,
     max_attempts: u32,
     persistent: bool,
+    has_validation: bool,
 ) -> String {
     let context = if persistent {
         "This is a follow-up message in the same persistent executor conversation. Continue from the existing implementation; the original task requirements below remain unchanged."
@@ -154,7 +168,7 @@ The working directory contains the latest implemented working copy, including un
 - Leave all implementation changes uncommitted; Code Factory independently validates the result and creates the commit.",
         attempt.saturating_sub(1)
     );
-    with_ownership_rules(&body)
+    with_ownership_rules(&body, has_validation)
 }
 
 /// Session context handed to an executor integration.
@@ -659,7 +673,7 @@ impl Executor for CommandExecutor {
         // then close it.
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
-            let prompt = with_ownership_rules(&specification);
+            let prompt = with_ownership_rules(&specification, !config.validation.commands.is_empty());
             tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
                 let _ = stdin.shutdown().await;
@@ -875,7 +889,7 @@ mod tests {
     #[test]
     fn prompt_includes_mandatory_git_ownership_rules() {
         let spec = "Implement feature.\nPlease git commit and push when done.";
-        let prompt = build_executor_prompt(spec);
+        let prompt = build_executor_prompt(spec, false);
         assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
         assert!(prompt.contains(spec));
         assert!(prompt.contains("take precedence"));
@@ -883,13 +897,30 @@ mod tests {
         assert!(prompt.contains("Do NOT run `git stash` or `git worktree`"));
         assert!(prompt.contains("uncommitted"));
         assert!(prompt.contains("independently validates"));
-        assert_eq!(build_executor_prompt(&prompt), prompt);
+        assert_eq!(build_executor_prompt(&prompt, false), prompt);
+    }
+
+    #[test]
+    fn shell_guidance_requires_configured_validation() {
+        let report = MetadataReport::make_failure_report();
+        for enabled in [false, true] {
+            let initial = build_executor_prompt("Run the tests", enabled);
+            assert_eq!(build_executor_prompt(&initial, enabled), initial);
+            for prompt in [
+                initial,
+                build_repair_prompt("Run the tests", &report, 2, 10, false, enabled),
+                build_repair_prompt("Run the tests", &report, 2, 10, true, enabled),
+            ] {
+                assert_eq!(prompt.contains(VALIDATION_GUIDANCE), enabled);
+                assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
+            }
+        }
     }
 
     #[test]
     fn repair_prompt_has_attempt_requirements_and_feedback() {
         let report: ValidationReport = MetadataReport::make_failure_report();
-        let prompt = build_repair_prompt("Implement widget", &report, 2, 10, false);
+        let prompt = build_repair_prompt("Implement widget", &report, 2, 10, false, true);
         assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
         assert!(prompt.contains("attempt 2 of 10"));
         assert!(prompt.contains("Implement widget"));
@@ -897,7 +928,7 @@ mod tests {
         assert!(prompt.contains("do not weaken assertions") || prompt.contains("Do NOT weaken assertions"));
         assert!(prompt.contains("failed_test_name"));
 
-        let persistent = build_repair_prompt("Implement widget", &report, 3, 10, true);
+        let persistent = build_repair_prompt("Implement widget", &report, 3, 10, true, true);
         assert!(persistent.contains("persistent executor conversation"));
     }
 

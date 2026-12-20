@@ -228,7 +228,8 @@ impl Orchestrator {
         // Original specification is written once and never rewritten across
         // attempts, preserving the immutable submitted task.
         let spec_path = ws.dir.join("specification.md");
-        let initial_prompt = build_executor_prompt(&task.specification);
+        let has_validation = !config.validation.commands.is_empty();
+        let initial_prompt = build_executor_prompt(&task.specification, has_validation);
         if !spec_path.exists() {
             std::fs::write(&spec_path, &initial_prompt)
                 .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;
@@ -275,6 +276,7 @@ impl Orchestrator {
                     attempt,
                     max_attempts,
                     is_persistent,
+                    has_validation,
                 )
             };
 
@@ -618,7 +620,7 @@ impl Orchestrator {
             }
 
             // --- Independent validation (or intentional skip) ---
-            if config.validation.commands.is_empty() {
+            if !has_validation {
                 let report = ValidationReport::skipped();
                 let report_json = serde_json::to_string(&report).ok();
                 self.store
