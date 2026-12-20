@@ -1,74 +1,146 @@
-# Humble Code Factory (hcf)
+# Humble Code Factory (HCF)
 
-From feature discussion to unattended implementation.
+HCF automates the work of turning a task into a code change. **The goal is a fully automated code factory that works across all your devices, from task intake through merge.**
 
-Write a standalone Markdown specification and submit it to hcf. A background
-worker runs your coding agent in a separate Git worktree, so you can keep
-working in your checkout. When the task succeeds, you get a local branch
-to review. You decide when to merge it.
+Today, HCF handles the middle of that workflow. Submit a Markdown specification and a background worker runs your coding agent in a separate Git worktree. HCF runs the checks you configure, sends failures back for repair, and commits the result on a local branch. You can keep working in your own checkout.
 
-## What it is
+[Quick start](#quick-start) · [How it works today](#how-it-works-today) · [Task outcomes](#task-outcomes) · [Documentation](#documentation) · [Roadmap](#roadmap)
 
-Humble Code Factory is a local task runner for coding agents. One Rust
-binary, `factory`, provides a CLI, a stdio MCP server, and a macOS worker
-that runs in the foreground or as a launchd LaunchAgent.
+## From task intake to merge
 
-- **One queue across repositories.** Submit tasks from the CLI or an MCP
-  client. Both share a SQLite inbox at `~/Library/Application Support/factory/factory.db`.
-- **Your choice of coding agent.** `factory init` configures OMP with Jevstice
-  by default. Each project can use any executor that reads instructions from
-  stdin, works in the assigned directory, and returns an exit status.
-- **Isolated work.** Each task gets its own branch, worktree, session storage,
-  and history. The macOS sandbox protects Git metadata and project configuration.
-  You can supply credentials from the OS credential store.
-- **Independent validation and repair.** hcf runs your configured checks after
-  each attempt and sends failures back to the agent for repair. The default
-  limit is 10 attempts, including the first. **Validation is skipped by default**
-  until you add commands to `.factory/config.toml`.
-- **Control while tasks run.** Stream logs and tool activity, pause and resume
-  work, or retry a failed task with its changes intact. Optional Telegram
-  notifications report task status changes.
+The two remaining manual steps are getting work into the queue and merging the result. Planned integrations will let a task move through both steps without someone submitting a specification or clicking merge for every change.
 
-## Current limits
+| Stage | Available today | Planned |
+| --- | --- | --- |
+| Task intake | Submit a standalone specification through the CLI or an MCP client. | Automatically queue work from connected issue trackers and project tools. |
+| Implementation | Run a project’s chosen coding agent in an isolated worktree. | Split complex tasks and distribute work across workers. |
+| Validation and review | Run configured commands and retry failed checks within an attempt limit. | Add independent review and use CI failures to trigger repairs. |
+| Merge | HCF commits to a local branch. You review and merge it. | Merge eligible changes automatically. Projects can still require human approval where needed. |
+| Device support | Run the worker on macOS. | Extend support to Linux, Windows, and WSL, with remote execution across devices. |
 
-- The worker runs one task at a time.
-- No remote MCP transport, no auto-push, no auto-PR, no auto-merge.
-- No automatic test discovery and no language-specific validation defaults.
-- No interactive clarification during execution — the specification must be
-  standalone.
-- No automatic modification of existing project configuration files.
-- Automatic repairs stop at the attempt budget with outcome `EXHAUSTED`;
-  manual `factory task retry` starts a fresh budget and session while
-  preserving the working copy.
+For example, the goal is for a checkout bug filed in an issue tracker to enter the queue automatically. HCF would prepare a patch, run the project’s checks, repair failures, and merge the change once it meets the project’s criteria. The [roadmap](#roadmap) tracks which parts are available.
+
+## Why use HCF?
+
+A coding agent can write a patch and tell you it ran the tests. If you need to verify that claim, you still have to open the checkout, run the right command, and send any failures back to the agent.
+
+HCF gives that job to the worker. The worker runs your project's validation commands independently of the agent's summary. A failed check gives the agent a concrete report to work from. A limit on attempts keeps the worker from retrying indefinitely.
+
+> [!IMPORTANT]
+> New projects start with no validation commands. HCF can report `SUCCEEDED` with validation `SKIPPED`. Add checks to `.factory/config.toml` before relying on HCF to catch regressions.
+
+### What happens if the agent changes the wrong button?
+
+Suppose the checkout button should say **Review order** instead of **Continue**. The agent edits a similar button on the cart page. The application still builds.
+
+| What you configure | What happens |
+| --- | --- |
+| No validation commands | HCF records `SKIPPED`. The wrong change can reach review. |
+| A build command | The build passes. It tells you nothing about the checkout label. |
+| A UI test that opens checkout and checks the button text | The test finds **Continue**. HCF returns the failure to the agent for another attempt if the budget allows. |
+
+The last case is where HCF saves you a round of supervision. You can review the resulting branch and the validation history together. The checks still need to cover the behavior you care about.
+
+## How it works today
+
+1. **Submit a task.** Use the CLI or an MCP client. Both write to the same SQLite queue across projects. Include the requirements and acceptance criteria in the specification because the worker cannot ask follow-up questions.
+2. **Isolate the work.** The worker claims the oldest queued task and creates a branch and worktree from the project's configured local base branch. The executor gets a dedicated session directory and a read-only copy of the original specification at `$FACTORY_SPEC_PATH`.
+3. **Run the agent.** HCF passes instructions on standard input. The macOS sandbox protects Git metadata and Factory configuration from executor writes.
+4. **Validate and repair.** HCF runs the configured checks after each implementation or repair attempt. On validation failure, it sends a structured report to the executor in the same worktree. The project can reuse the conversation or start a fresh one. The default budget is **10 attempts total**, including the first.
+5. **Hand back the branch.** After validation passes or HCF skips it because no commands are configured, HCF handles the implementation commit. You decide whether to merge, push, or open a pull request.
+
+### Why I use OMP, Jevstice, and Jev
+
+I chose [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi), [Jevstice](https://github.com/veschin/jevstice), and Jev as my defaults for `factory init`. I want the agent to check its decisions against the task while it works, and I want HCF to run the project's tests independently.
+
+| Component | Role in the checkout example |
+| --- | --- |
+| OMP | Runs the coding agent that locates the button and edits the component. |
+| Jevstice | Gives the agent tools to submit requirements and evidence to Jev and records the verdicts. |
+| Jev | Evaluates the submitted evidence. It can flag that a cart page diff leaves the checkout requirement unproven. |
+| HCF | Runs the configured checkout test and sends a failure back for repair, even if the agent reports success. |
+
+These are my preferred tools. You can choose a different executor per project. It needs to read instructions from standard input, work in the assigned directory, and return an exit status.
+
+The default prompt tells the agent to use Jevstice throughout the task and to continue if Jev is unavailable. **Jev's verdicts are diagnostic.** They can guide an edit, but they do not grant permissions, trigger HCF's repair loop, or authorize a merge.
 
 ## Quick start
 
-```sh
-# 1. Install (see docs/installation.md)
-cargo install --path .
+On macOS, install the Rust binary from the HCF repository. See [installation](docs/installation.md) for prerequisites and executor setup.
 
-# 2. Register a repository (inside it)
+```sh
+cargo install --path .
+```
+
+In the repository where you want the agent to work, register the project and review its generated configuration.
+
+```sh
 cd ~/src/career-ops
 factory init
-
-# 3. Review the generated configuration
 $EDITOR .factory/config.toml
+```
 
-# 4. Submit a specification
+Check the base branch and executor command. Set `commands` in the existing `[validation]` section. For example, a Rust project might use the following configuration.
+
+```toml
+[validation]
+commands = ["cargo test"]
+```
+
+Use commands that work in your project's worktree. HCF can recognize common test runners for configured commands. It does not discover which tests your project should run. See [project setup](docs/project-setup.md) for the full configuration.
+
+Submit an existing specification and start the foreground worker.
+
+```sh
 factory submit specs/add-dark-mode.md --title "Add dark mode"
-
-# 5. Run the worker (foreground while learning; launchd later)
 factory worker
+```
 
-# 6. Watch results
+In another terminal, use the task ID returned by submission in place of `TASK-001`.
+
+```sh
 factory list
 factory show TASK-001
 factory logs TASK-001 --follow
 ```
 
+For background operation, follow the [macOS LaunchAgent instructions](docs/installation.md).
+
+## Task outcomes
+
+| Outcome | Meaning | What to inspect |
+| --- | --- | --- |
+| `SUCCEEDED` | HCF completed the task. Validation passed or was skipped. | Review the branch and confirm which commands actually ran. |
+| `EXHAUSTED` | Validation failed on the last allowed attempt. | Read the last failure report and inspect the preserved changes before retrying. |
+| `ERROR` | An execution, session, Git safety, or validation infrastructure problem prevented completion. | Check the logs and preserved workspace to diagnose the cause. |
+
+You can pause and resume work. A manual `factory task retry` starts a fresh session and attempt budget while preserving the working copy. Optional Telegram notifications report task status changes.
+
+## Current limits
+
+- The macOS worker runs one task at a time across registered repositories.
+- The MCP server uses local stdio. There is no remote MCP transport.
+- The worker cannot ask for clarification during execution.
+- HCF does not automatically push, open pull requests, merge, or deploy.
+- Existing project configuration files do not automatically pick up changes to the `factory init` template. Review them when upgrading.
+
+## Documentation
+
+The `factory` binary provides the CLI, stdio MCP server, and worker. They share the queue at `~/Library/Application Support/factory/factory.db`.
+
+| Guide | Contents |
+| --- | --- |
+| [Installation](docs/installation.md) | Prerequisites, installation, first run, and launchd service |
+| [Updating](docs/updating.md) | Updating the binary and LaunchAgent |
+| [Project setup](docs/project-setup.md) | Project configuration, permissions, and validation commands |
+| [CLI](docs/cli.md) | Commands, flags, and exit codes |
+| [Agent integration](docs/agent-integration.md) | MCP server and executor integration |
+| [Workflows](docs/workflows.md) | End-to-end walkthroughs |
+| [Troubleshooting](docs/troubleshooting.md) | Common failures and recovery |
+
 ## Roadmap
 
-Checked items are available today. Open items describe planned work.
+The goal is to let projects automate the entire path from an incoming task to a merged change across all devices. Checked items are available today. Unchecked items describe planned work.
 
 ### Core functionality
 
@@ -80,6 +152,7 @@ Checked items are available today. Open items describe planned work.
 - [x] Isolated Git branches and worktrees
 - [x] Automatic implementation commits
 - [x] Interrupted task detection
+- [ ] Automatic task intake from connected project tools and issue trackers
 - [ ] Task priorities and dependencies
 - [ ] Scheduled and recurring tasks
 - [ ] Automatic task decomposition
@@ -108,6 +181,7 @@ Checked items are available today. Open items describe planned work.
 - [x] Task execution history
 - [ ] Cancel tasks while preserving execution history
 - [ ] Accept a task and merge its branch locally
+- [ ] Automatic merging when a change meets the project’s merge criteria
 - [ ] Reject a task with feedback for automatic rework
 - [ ] Built-in task diff and change summary
 - [ ] Conflict detection and resolution
@@ -177,39 +251,8 @@ Checked items are available today. Open items describe planned work.
 - [x] Native macOS execution
 - [x] macOS LaunchAgent
 - [x] Credential storage backends configured for macOS, Linux, and Windows
+- [ ] Support for using HCF across all devices
 - [ ] Full Linux support with systemd
 - [ ] Full native Windows support
 - [ ] WSL compatibility
 - [ ] Cross-platform CI testing
-
-## Documentation
-
-| Document | Contents |
-| --- | --- |
-| [docs/installation.md](docs/installation.md) | Prerequisites, install, first run, launchd service |
-| [docs/updating.md](docs/updating.md) | Updating the binary and the LaunchAgent |
-| [docs/project-setup.md](docs/project-setup.md) | `.factory/config.toml` reference |
-| [docs/cli.md](docs/cli.md) | Every CLI command, flags, exit codes |
-| [docs/agent-integration.md](docs/agent-integration.md) | MCP server and executor integration |
-| [docs/workflows.md](docs/workflows.md) | End-to-end walkthroughs |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common failure scenarios |
-
-## Architecture in one paragraph
-
-Submissions (CLI or MCP `submit_task`) insert a row into the SQLite inbox.
-The worker polls the inbox, atomically claims the oldest queued task,
-creates a dedicated branch, worktree and session directory from the
-configured local base branch, and runs the configured executor command
-inside the worktree with the task instructions on stdin and the immutable
-original specification at `$FACTORY_SPEC_PATH`. Permissions are enforced
-through a macOS seatbelt sandbox; Git metadata and Factory configuration
-are read-only to the executor. Factory independently runs the configured
-validation suite after every attempt. A validation failure produces a
-structured report and starts a repair attempt in the same working copy
-(persistent conversation when configured, fresh invocation otherwise),
-up to the attempt limit. Only a passing (or intentionally skipped)
-validation leads to the Factory-owned implementation commit. Terminal
-outcomes are `SUCCEEDED`, `EXHAUSTED` (final allowed attempt failed
-validation) and `ERROR` (execution, session, Git safety or validation
-infrastructure could not complete reliably); non-success outcomes preserve
-the workspace and diagnostic evidence.
