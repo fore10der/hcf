@@ -812,7 +812,8 @@ impl Store {
             };
         }
         sqlx::query(
-            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'state_queued', ?)",
+            "INSERT INTO task_events (task_id, at, kind, detail)
+             VALUES (?1, ?2, 'manual_retry', ?3), (?1, ?2, 'state_queued', ?3)",
         )
         .bind(id)
         .bind(&at)
@@ -989,6 +990,15 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn was_retried(&self, id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'manual_retry')",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn task_events(&self, id: &str) -> Result<Vec<TaskEvent>> {

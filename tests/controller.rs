@@ -975,11 +975,17 @@ async fn ac23_retry_exhausted_starts_fresh_budget_and_session_keeps_worktree() {
             if !marker.exists() {
                 std::fs::write(&marker, "1").unwrap();
                 assert_eq!(req.session.session_id, None);
+                assert!(!req.specification.contains("# Manual retry"));
                 std::fs::write(req.worktree.join("old.txt"), "old").unwrap();
                 Ok(ok(Some("old-session".to_string())))
             } else {
                 assert_eq!(req.session.session_id, None, "retry starts a fresh session");
                 assert_eq!(req.attempt, 1);
+                assert!(req.specification.contains("previous run was aborted"));
+                assert!(req.specification.contains("uncommitted changes and untracked files"));
+                assert!(req.specification.contains("Retry after exhaustion."));
+                let saved = std::fs::read_to_string(&req.spec_path).unwrap();
+                assert!(!saved.contains("# Manual retry"));
                 assert!(req.worktree.join("old.txt").exists(), "working copy preserved");
                 std::fs::write(req.worktree.join("fixed.txt"), "fixed").unwrap();
                 Ok(ok(Some("new-session".to_string())))

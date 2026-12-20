@@ -70,7 +70,9 @@ stage/detail, timestamps, validation and output tail are cleared, and old
 session storage is removed). The available working copy is preserved:
 workspace recovery reuses the dirty worktree when present, recreates it
 from the branch when only the branch remains, or initializes normally when
-the failure preceded workspace creation. Any other state exits 2.
+the failure preceded workspace creation. The first prompt tells the executor
+that the previous run stopped and asks it to review any uncommitted changes
+and untracked files before editing. Any other state exits 2.
 
 ### `factory task discard <task>`
 

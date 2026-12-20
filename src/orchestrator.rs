@@ -318,7 +318,17 @@ impl Orchestrator {
             let is_persistent = config.executor.session.is_persistent();
 
             let prompt = if attempt == 1 {
-                initial_prompt.clone()
+                let mut prompt = initial_prompt.clone();
+                if self.store.was_retried(&task.id).await? {
+                    prompt.push_str(
+                        "\n# Manual retry\n\n\
+                         The previous run was aborted before the task completed. This is a fresh \
+                         session. The working tree may contain uncommitted changes and untracked \
+                         files from that run. Review existing work against the specification before \
+                         editing. Keep valid changes, correct incomplete work, and preserve unrelated edits.\n",
+                    );
+                }
+                prompt
             } else {
                 let report = latest_report.clone().unwrap_or_else(|| fallback_repair_report(task));
                 build_repair_prompt(
