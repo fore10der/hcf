@@ -70,6 +70,15 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert!(parsed.executor.command.contains("--no-extensions"));
     assert!(parsed.executor.command.contains("-e \"$HOME/.omp/jevstice\""));
     assert!(parsed.executor.command.contains("--no-lsp"));
+    let (_, rest) = parsed
+        .executor
+        .command
+        .split_once("--append-system-prompt='")
+        .expect("Jevstice workflow prompt");
+    let (prompt, _) = rest.split_once("' --tools=").expect("quoted prompt");
+    assert!(prompt.contains("Before editing, call jev_requirements"));
+    assert!(prompt.contains("Before finishing, call jev_review and jev_acceptance"));
+    assert!(prompt.contains("Continue working if checks are unavailable."));
     assert_eq!(parsed.validation.commands, Vec::<String>::new());
     assert_eq!(parsed.validation.timeout_seconds, 3_600);
     assert_eq!(parsed.permissions.allow, vec!["file_write", "network"]);

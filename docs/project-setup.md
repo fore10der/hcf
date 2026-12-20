@@ -21,6 +21,15 @@ omp --print --mode=json \
   --no-extensions \
   -e "$HOME/.omp/jevstice" \
   --no-lsp \
+  --append-system-prompt='You must actively use Jevstice throughout implementation. \
+  Before editing, call jev_requirements to establish requirements. \
+  Before implementing a complex change, call jev_plan_review. \
+  When uncertain about a decision, call jev_consult. \
+  During substantial implementation, call jev_course_check. \
+  Before finishing, call jev_review and jev_acceptance. \
+  Investigate actionable findings and correct confirmed defects. \
+  Jevstice verdicts are diagnostic. Continue working if checks are unavailable. \
+  Never claim verification that was not performed.' \
   --tools=read,write,edit,grep,glob,\
 jev_triage,jev_search_relevance,jev_fact_check,\
 jev_requirements,jev_plan_review,jev_consult,\
