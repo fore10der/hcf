@@ -1,36 +1,37 @@
-# Code Factory
+# Humble Code Factory (hcf)
 
 From feature discussion to unattended implementation.
 
-Code Factory turns a conversational feature spec — written down as a
-Markdown implementation specification — into working code on a dedicated
-Git branch, with no interactive session in the loop. You describe what you
-want; a background worker claims the task, runs a configured coding-agent
-executor in an isolated Git worktree, independently validates the result,
-repairs failed validation automatically within an attempt budget, and
-commits only the passing implementation. You review the branch when it is
-done.
+Write a standalone Markdown specification and submit it to hcf. A background
+worker runs your coding agent in a separate Git worktree, so you can keep
+working in your checkout. When the task succeeds, you get a local branch
+to review. You decide when to merge it.
 
 ## What it is
 
-- A single Rust binary, `factory`, providing a CLI, a stdio MCP server, and
-  a background worker.
-- Harness-agnostic: the execution controller depends only on a generic
-  executor contract (stdin instructions, working directory, exit status,
-  configurable session arguments). OMP with Jevstice is the default
-  `factory init` configuration, not a runtime dependency.
-- Bounded execute/validate/repair loop: the first implementation is attempt
-  1; up to `max_attempts` total attempts (default 10) run inside the same
-  worker claim. Independent validation owns the PASS/FAIL/ERROR verdict.
-- Dedicated per-task branch, worktree, session storage, attempt budget and
-  execution history.
-- One SQLite inbox (`~/Library/Application Support/factory/factory.db`)
-  shared by all three entry points.
-- macOS-first: the worker runs as a launchd LaunchAgent.
+Humble Code Factory is a local task runner for coding agents. One Rust
+binary, `factory`, provides a CLI, a stdio MCP server, and a macOS worker
+that runs in the foreground or as a launchd LaunchAgent.
 
-## What it is not
+- **One queue across repositories.** Submit tasks from the CLI or an MCP
+  client. Both share a SQLite inbox at `~/Library/Application Support/factory/factory.db`.
+- **Your choice of coding agent.** `factory init` configures OMP with Jevstice
+  by default. Each project can use any executor that reads instructions from
+  stdin, works in the assigned directory, and returns an exit status.
+- **Isolated work.** Each task gets its own branch, worktree, session storage,
+  and history. The macOS sandbox protects Git metadata and project configuration.
+  You can supply credentials from the OS credential store.
+- **Independent validation and repair.** hcf runs your configured checks after
+  each attempt and sends failures back to the agent for repair. The default
+  limit is 10 attempts, including the first. **Validation is skipped by default**
+  until you add commands to `.factory/config.toml`.
+- **Control while tasks run.** Stream logs and tool activity, pause and resume
+  work, or retry a failed task with its changes intact. Optional Telegram
+  notifications report task status changes.
 
-- Not a queue for parallel execution — one task runs at a time.
+## Current limits
+
+- The worker runs one task at a time.
 - No remote MCP transport, no auto-push, no auto-PR, no auto-merge.
 - No automatic test discovery and no language-specific validation defaults.
 - No interactive clarification during execution — the specification must be
@@ -64,6 +65,122 @@ factory list
 factory show TASK-001
 factory logs TASK-001 --follow
 ```
+
+## Roadmap
+
+Checked items are available today. Open items describe planned work.
+
+### Core functionality
+
+- [x] Markdown task specifications
+- [x] CLI and stdio MCP server
+- [x] Persistent SQLite task queue
+- [x] Multi-project management
+- [x] Background worker and service management
+- [x] Isolated Git branches and worktrees
+- [x] Automatic implementation commits
+- [x] Interrupted task detection
+- [ ] Task priorities and dependencies
+- [ ] Scheduled and recurring tasks
+- [ ] Automatic task decomposition
+
+### Execution
+
+- [x] Configurable executor command per project
+- [x] Persistent and stateless executor sessions
+- [x] Execution timeouts and attempt limits
+- [x] Automatic validation and repair loop
+- [x] OMP and Jevstice integration
+- [ ] Concurrent task execution with configurable worker limits
+- [ ] Parallel LLM requests with per-provider concurrency limits
+- [ ] Multiple named executors with per-task selection
+- [ ] Executor pipelines for planning, implementation, review, and repair
+- [ ] Automatic executor fallback
+- [ ] Token and cost budgets
+- [ ] Distributed workers and remote execution
+
+### Task lifecycle
+
+- [x] Submit and withdraw queued tasks
+- [x] Pause and resume tasks
+- [x] Retry failed tasks with preserved working changes
+- [x] Discard tasks and clean up associated Git resources
+- [x] Task execution history
+- [ ] Cancel tasks while preserving execution history
+- [ ] Accept a task and merge its branch locally
+- [ ] Reject a task with feedback for automatic rework
+- [ ] Built-in task diff and change summary
+- [ ] Conflict detection and resolution
+- [ ] Rollback of accepted changes
+
+### Configuration and security
+
+- [x] Per-project TOML configuration
+- [x] Machine-wide configuration for secrets and notifications
+- [x] Native OS credential storage
+- [x] Automatic secret injection and log redaction
+- [x] Configurable executor environment variables
+- [x] Execution sandbox and permission controls
+- [x] Git metadata protection
+- [x] Custom system prompts through executor arguments
+- [ ] Global executor and validation defaults with project-level overrides
+- [ ] Reusable executor and validation profiles
+- [ ] Factory-managed prompt templates
+- [ ] Configurable lifecycle hooks
+- [ ] Configuration migration and versioning
+- [ ] Docker-based execution isolation
+
+### Validation and quality
+
+- [x] Independent validation commands
+- [x] Structured validation failure reports
+- [x] Automatic runner recognition for configured commands
+- [x] Cargo, pytest, Jest, Vitest, and Go test adapters
+- [x] Jevstice tools for requirements, planning, and review
+- [ ] Automatic validation command discovery
+- [ ] Pre-submission specification quality checks
+- [ ] Independent AI reviewer executor
+- [ ] Configurable human approval gates
+- [ ] Test coverage requirements
+- [ ] Regression detection against the base branch
+
+### Observability
+
+- [x] Live execution log streaming
+- [x] Structured JSON execution events
+- [x] Tool invocation and result tracking
+- [x] Attempt-specific log filtering
+- [x] Validation and lifecycle logs
+- [x] MCP log retrieval with pagination
+- [ ] Token usage and cost reporting
+- [ ] Execution performance analytics
+- [ ] Interactive terminal dashboard (TUI)
+- [ ] Web dashboard
+- [ ] Environment diagnostics (`factory doctor`)
+
+### Integrations
+
+- [x] MCP integration for AI assistants
+- [x] Telegram task lifecycle notifications
+- [x] Notification delivery retries
+- [ ] GitHub issues, pull requests, and review feedback
+- [ ] GitLab issues, merge requests, and review feedback
+- [ ] CI/CD pipeline monitoring and automatic failure repair
+- [ ] Trello task synchronization
+- [ ] Confluence specification import and documentation updates
+- [ ] Jira and Linear integration
+- [ ] Slack and Discord notifications
+- [ ] Incoming and outgoing webhooks
+
+### Platform support
+
+- [x] Native macOS execution
+- [x] macOS LaunchAgent
+- [x] Credential storage backends configured for macOS, Linux, and Windows
+- [ ] Full Linux support with systemd
+- [ ] Full native Windows support
+- [ ] WSL compatibility
+- [ ] Cross-platform CI testing
 
 ## Documentation
 
