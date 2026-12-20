@@ -1,3 +1,7 @@
+[project]
+name = "hcf"
+base_branch = "master"
+
 [executor]
 command = """
 omp --print \
