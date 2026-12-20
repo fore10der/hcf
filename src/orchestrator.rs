@@ -8,9 +8,13 @@ use crate::executor::{
     SessionRequest,
 };
 use crate::git::Git;
+use crate::log_event::LogKind;
+use crate::log_reporter::LogReporter;
 use crate::storage::{now_iso, NewAttempt, Store, TaskEvidence, TaskRecord};
 use crate::task::{Stage, TaskState};
-use crate::validation::{run_validation, FailureReport, ValidationReport, ValidationVerdict};
+use crate::validation::{
+    run_validation_with_log, FailureReport, ValidationReport, ValidationVerdict,
+};
 use crate::paths;
 
 /// Runs submitted tasks end to end: workspace, bounded execute/validate/repair
@@ -88,14 +92,24 @@ impl Orchestrator {
     /// task-level failures; only for storage-level problems.
     pub async fn run_task(&self, task: TaskRecord) -> Result<()> {
         tracing::info!("task {} starting execution", task.id);
-        match self.run_pipeline(&task).await {
-            Ok(()) => Ok(()),
+        let reporter = LogReporter::start(self.store.clone(), &task.id).await?;
+        match self.run_pipeline(&task, &reporter).await {
+            Ok(()) => {
+                if let Err(e) = reporter.finish().await {
+                    tracing::error!("task {} log finalization failed: {e}", task.id);
+                    return Err(e);
+                }
+                Ok(())
+            }
             Err(PipelineFailure::Stage {
                 stage,
                 detail,
                 evidence,
                 outcome,
             }) => {
+                let detail = self
+                    .finalize_failure_log(&task.id, &reporter, outcome.as_str(), stage, &detail)
+                    .await;
                 tracing::warn!(
                     "task {} ended {} at {}: {detail}",
                     task.id,
@@ -113,6 +127,9 @@ impl Orchestrator {
                     .await
             }
             Err(PipelineFailure::Setup { stage, detail }) => {
+                let detail = self
+                    .finalize_failure_log(&task.id, &reporter, "ERROR", stage, &detail)
+                    .await;
                 tracing::warn!("task {} error at {}: {detail}", task.id, stage.as_str());
                 self.store
                     .finish(
@@ -127,7 +144,41 @@ impl Orchestrator {
         }
     }
 
-    async fn run_pipeline(&self, task: &TaskRecord) -> std::result::Result<(), PipelineFailure> {
+    async fn finalize_failure_log(
+        &self,
+        task_id: &str,
+        reporter: &Arc<LogReporter>,
+        outcome: &str,
+        stage: Stage,
+        detail: &str,
+    ) -> String {
+        let _ = reporter
+            .emit(
+                LogKind::TaskFinished,
+                None,
+                serde_json::json!({
+                    "outcome": outcome,
+                    "state": "failed",
+                    "failure_stage": stage.as_str(),
+                    "failure_detail": detail,
+                }),
+            )
+            .await;
+        match reporter.finish().await {
+            Ok(()) => detail.to_string(),
+            Err(e) => {
+                let combined = format!("{detail}; task log persistence failed: {e}");
+                tracing::error!("task {task_id} {combined}");
+                combined
+            }
+        }
+    }
+
+    async fn run_pipeline(
+        &self,
+        task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
+    ) -> std::result::Result<(), PipelineFailure> {
         // --- Stage: workspace preparation ---
         let project = self
             .store
@@ -280,6 +331,17 @@ impl Orchestrator {
                 )
             };
 
+            reporter.set_attempt(attempt);
+            reporter
+                .emit(
+                    LogKind::AttemptStarted,
+                    None,
+                    serde_json::json!({
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                    }),
+                )
+                .await?;
             self.store
                 .record_event(
                     &task.id,
@@ -295,6 +357,7 @@ impl Orchestrator {
                         format!("failed to record worktree HEAD before execution: {e}");
                     self.persist_attempt(
                         task,
+                        reporter,
                         attempt,
                         max_attempts,
                         started_at.clone(),
@@ -333,12 +396,13 @@ impl Orchestrator {
                 },
             };
 
-            let outcome = match self.executor.execute(request).await {
+            let outcome = match self.executor.execute_logged(request, Some(reporter.clone())).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     let (stage, detail) = classify_executor_error(&e);
                     self.persist_attempt(
                         task,
+                        reporter,
                         attempt,
                         max_attempts,
                         started_at.clone(),
@@ -394,6 +458,7 @@ impl Orchestrator {
                         format!("failed to record worktree HEAD after execution: {e}");
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -423,6 +488,7 @@ impl Orchestrator {
                     let detail = format!("failed to verify worktree branch: {e}");
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -453,6 +519,7 @@ impl Orchestrator {
                 );
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     &ws,
                     attempt,
                     max_attempts,
@@ -483,6 +550,7 @@ impl Orchestrator {
                 );
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     &ws,
                     attempt,
                     max_attempts,
@@ -509,6 +577,7 @@ impl Orchestrator {
                 let detail = "executor attempted a non-permitted operation".to_string();
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     &ws,
                     attempt,
                     max_attempts,
@@ -535,6 +604,7 @@ impl Orchestrator {
                 let detail = format!("executor exited with code {:?}", outcome.exit_code);
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     &ws,
                     attempt,
                     max_attempts,
@@ -565,6 +635,7 @@ impl Orchestrator {
                     let detail = format!("failed to verify implementation changes: {e}");
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -592,6 +663,7 @@ impl Orchestrator {
                 let detail = "executor produced no implementation changes".to_string();
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     &ws,
                     attempt,
                     max_attempts,
@@ -632,6 +704,7 @@ impl Orchestrator {
                 return self
                     .commit_and_finish(
                         task,
+                        reporter,
                         &ws,
                         repo,
                         &started_at,
@@ -650,12 +723,20 @@ impl Orchestrator {
                 .set_validating(&task.id)
                 .await
                 .map_err(|e| stage_setup(Stage::Validation, e.to_string()))?;
-            let report = match run_validation(&ws.worktree, &config.validation).await {
+            let report = match run_validation_with_log(
+                &ws.worktree,
+                &config.validation,
+                Some(reporter),
+                config.logging.validation,
+            )
+            .await
+            {
                 Ok(report) => report,
                 Err(e) => {
                     let detail = format!("validation infrastructure error: {e}");
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -693,6 +774,7 @@ impl Orchestrator {
                     return self
                         .commit_and_finish(
                             task,
+                            reporter,
                             &ws,
                             repo,
                             &started_at,
@@ -711,6 +793,7 @@ impl Orchestrator {
                     if attempt >= max_attempts {
                         self.persist_attempt_outcome(
                             task,
+                            reporter,
                             &ws,
                             attempt,
                             max_attempts,
@@ -737,6 +820,7 @@ impl Orchestrator {
                     }
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -769,6 +853,7 @@ impl Orchestrator {
                     let detail = validation_error_summary(&report);
                     self.persist_attempt_outcome(
                         task,
+                        reporter,
                         &ws,
                         attempt,
                         max_attempts,
@@ -810,6 +895,7 @@ impl Orchestrator {
     async fn persist_attempt(
         &self,
         task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
         attempt: u32,
         max_attempts: u32,
         started_at: String,
@@ -821,7 +907,18 @@ impl Orchestrator {
         attempt_outcome: &str,
         error_detail: Option<String>,
     ) -> Result<()> {
-        let _ = task;
+        reporter
+            .emit(
+                LogKind::AttemptFinished,
+                None,
+                serde_json::json!({
+                    "attempt": attempt,
+                    "outcome": attempt_outcome,
+                    "validation_verdict": validation_verdict,
+                    "error": &error_detail,
+                }),
+            )
+            .await?;
         self.store
             .record_attempt(&NewAttempt {
                 task_id: task.id.clone(),
@@ -847,6 +944,7 @@ impl Orchestrator {
     async fn persist_attempt_outcome(
         &self,
         task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
         ws: &TaskWorkspace,
         attempt: u32,
         max_attempts: u32,
@@ -862,6 +960,7 @@ impl Orchestrator {
         let _ = ws;
         self.persist_attempt(
             task,
+            reporter,
             attempt,
             max_attempts,
             started_at.to_string(),
@@ -884,6 +983,7 @@ impl Orchestrator {
     async fn commit_and_finish(
         &self,
         task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
         ws: &TaskWorkspace,
         repo: &Path,
         started_at: &str,
@@ -902,6 +1002,7 @@ impl Orchestrator {
                 let detail = e.to_string();
                 self.persist_attempt_outcome(
                     task,
+                    reporter,
                     ws,
                     attempt,
                     max_attempts,
@@ -927,6 +1028,7 @@ impl Orchestrator {
         };
         self.persist_attempt_outcome(
             task,
+            reporter,
             ws,
             attempt,
             max_attempts,
@@ -958,6 +1060,26 @@ impl Orchestrator {
             validation_json,
             executor_output_tail: evidence_tail,
         };
+        reporter
+            .emit(
+                LogKind::TaskFinished,
+                None,
+                serde_json::json!({
+                    "outcome": "SUCCEEDED",
+                    "state": "completed",
+                    "branch": &ws.branch,
+                    "commit": &commit,
+                }),
+            )
+            .await
+            .map_err(|e| PipelineFailure::Setup {
+                stage: Stage::Execution,
+                detail: format!("task log persistence failed: {e}"),
+            })?;
+        reporter.finish().await.map_err(|e| PipelineFailure::Setup {
+            stage: Stage::Execution,
+            detail: format!("task log persistence failed: {e}"),
+        })?;
         self.store
             .finish(
                 &task.id,

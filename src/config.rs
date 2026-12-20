@@ -15,6 +15,8 @@ pub struct ProjectConfig {
     pub validation: ValidationSection,
     #[serde(default)]
     pub permissions: PermissionSection,
+    #[serde(default)]
+    pub logging: LoggingSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +137,115 @@ pub struct ValidationSection {
 
 fn default_validation_timeout() -> u64 {
     3_600
+}
+
+/// Executor output interpretation and structured-log capture settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggingSection {
+    /// Executor output format. `text` captures generic stdout/stderr;
+    /// `omp-json` consumes OMP's line-delimited JSON event stream.
+    pub format: LoggingFormat,
+    /// Persist thinking events explicitly emitted by the executor.
+    pub thoughts: bool,
+    /// Persist structured tool invocation events.
+    pub tools: bool,
+    /// Include complete tool results in tool events.
+    pub tool_results: bool,
+    /// Persist validation command events.
+    pub validation: bool,
+}
+
+impl Default for LoggingSection {
+    fn default() -> Self {
+        Self {
+            format: LoggingFormat::Text,
+            thoughts: false,
+            tools: true,
+            tool_results: true,
+            validation: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoggingFormat {
+    Text,
+    OmpJson,
+}
+
+impl<'de> Deserialize<'de> for LoggingSection {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default)]
+            format: Option<LoggingFormat>,
+            #[serde(default)]
+            thoughts: Option<bool>,
+            #[serde(default)]
+            tools: Option<bool>,
+            #[serde(default)]
+            tool_results: Option<bool>,
+            #[serde(default)]
+            validation: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let defaults = LoggingSection::default();
+        Ok(LoggingSection {
+            format: raw.format.unwrap_or(defaults.format),
+            thoughts: raw.thoughts.unwrap_or(defaults.thoughts),
+            tools: raw.tools.unwrap_or(defaults.tools),
+            tool_results: raw.tool_results.unwrap_or(defaults.tool_results),
+            validation: raw.validation.unwrap_or(defaults.validation),
+        })
+    }
+}
+
+impl Serialize for LoggingSection {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LoggingSection", 5)?;
+        state.serialize_field("format", &self.format)?;
+        state.serialize_field("thoughts", &self.thoughts)?;
+        state.serialize_field("tools", &self.tools)?;
+        state.serialize_field("tool_results", &self.tool_results)?;
+        state.serialize_field("validation", &self.validation)?;
+        state.end()
+    }
+}
+
+impl Serialize for LoggingFormat {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(match self {
+            LoggingFormat::Text => "text",
+            LoggingFormat::OmpJson => "omp-json",
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for LoggingFormat {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "text" => Ok(LoggingFormat::Text),
+            "omp-json" => Ok(LoggingFormat::OmpJson),
+            other => Err(serde::de::Error::custom(format!(
+                "unsupported logging format '{other}'; expected 'text' or 'omp-json'"
+            ))),
+        }
+    }
 }
 
 impl Default for ValidationSection {
@@ -259,7 +370,7 @@ base_branch = "main"
 # Command run unattended inside the task worktree. It receives the task
 # instructions on stdin and the original specification at $FACTORY_SPEC_PATH.
 command = """
-omp --print \
+omp --print --mode=json \
   --model=local-llm/qfn3.8 \
   --no-extensions \
   -e "$HOME/.omp/jevstice" \
@@ -295,6 +406,15 @@ timeout_seconds = 3600
 # Executors never modify Git metadata or history; Code Factory owns every
 # commit regardless of this list, so git_commit grants no commit ability.
 allow = ["file_write", "network"]
+
+[logging]
+# Execution output format: "text" (generic stdout/stderr) or "omp-json"
+# (structured OMP JSON event stream; requires --mode=json in command).
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true
 "###
         )
     }
@@ -365,6 +485,12 @@ mod tests {
         assert!(config.validation.commands.is_empty());
         assert_eq!(config.validation.timeout_seconds, 3_600);
         assert_eq!(config.permissions.allow, vec!["file_write", "network"]);
+        assert_eq!(config.logging.format, LoggingFormat::OmpJson);
+        assert!(config.logging.thoughts);
+        assert!(config.logging.tools);
+        assert!(config.logging.tool_results);
+        assert!(config.logging.validation);
+        assert!(config.executor.command.contains("--mode=json"));
     }
 
     #[test]
@@ -386,6 +512,11 @@ commands = ["make test"]
         assert_eq!(config.validation.timeout_seconds, 3_600);
         assert_eq!(config.validation.runner, ValidationRunner::Auto);
         assert_eq!(config.permissions.allow, vec!["file_write", "network"]);
+        assert_eq!(config.logging.format, LoggingFormat::Text);
+        assert!(!config.logging.thoughts);
+        assert!(config.logging.tools);
+        assert!(config.logging.tool_results);
+        assert!(config.logging.validation);
     }
 
     #[test]

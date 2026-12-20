@@ -16,7 +16,7 @@ base_branch = "main"       # LOCAL branch task branches are created from
 
 [executor]
 command = """
-omp --print \
+omp --print --mode=json \
   --model=local-llm/qfn3.8 \
   --no-extensions \
   -e "$HOME/.omp/jevstice" \
@@ -42,6 +42,13 @@ timeout_seconds = 3600
 
 [permissions]
 allow = ["file_write", "network"]
+
+[logging]
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true
 ```
 
 Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
@@ -138,6 +145,33 @@ without weakening assertions, skipping tests, or changing acceptance
 criteria. Validation configuration is loaded once by Factory and `.factory`
 is read-only to the executor.
 
+### `[logging]`
+
+Optional structured task-log capture configuration. Projects without a
+`[logging]` section remain valid and use compatible plain-text capture
+(`format = "text"`).
+
+- `format` — `text` (default; generic incremental stdout/stderr capture) or
+  `omp-json` (consume OMP's line-delimited JSON print-mode event stream).
+  Factory never injects or rewrites executor arguments at runtime; for OMP
+  JSON capture, `--mode=json` must be present in `[executor] command`.
+- `thoughts` — persist explicit executor thinking events (default `false`;
+  `factory init` enables it for new OMP projects). Thinking is retrieved
+  separately with `factory logs-thoughts`.
+- `tools` — persist structured tool invocation events (default `true`).
+- `tool_results` — include complete tool results in tool events (default
+  `true`; results are never truncated to the `factory show` preview limit).
+- `validation` — persist validation start/output/finish events (default
+  `true`). Validation commands still run or skip normally regardless of
+  logging settings.
+
+Events are stored per task in SQLite with monotonically increasing sequence
+numbers, timestamps, attempt numbers, streams and structured payloads.
+Memory use is bounded by buffering and the 100 ms / 100-event flush batches;
+pending events are flushed before task completion. Resolved machine secrets
+are redacted before persistence, display, MCP responses, previews and
+diagnostics.
+
 ### `[permissions]`
 
 `allow` lists operations the executor may perform. Recognised operations:
@@ -181,10 +215,14 @@ runner = "generic"
 
 [permissions]
 allow = ["file_write", "network"]
+
+[logging]
+format = "text"
 ```
 
 Factory appends no OMP-specific arguments, requires no Jevstice extension,
-and has no dependency on OMP session storage.
+and has no dependency on OMP session storage. Existing configurations
+without `[logging]` keep working with plain-text stdout/stderr capture.
 
 ## Re-registering
 

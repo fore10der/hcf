@@ -94,20 +94,41 @@ result_*, delivered, …), followed by the per-attempt history table showing
 attempt number, attempt outcome, executor result, validation verdict and
 error detail.
 
-### `factory logs <task> [--follow]`
+### `factory logs <task> [--follow] [--attempt N] [--only CATEGORY] [--tail N] [--json]`
 
-Display the complete collected executor output for a task, with stdout and
-stderr preserved in observed chronological order; outputs of repair
-attempts are appended. `--follow` prints existing output and streams new
-output while the task is queued or running, exiting once the task reaches a
-result state.
+Display structured execution logs for a task from SQLite, in observed
+chronological order across execution, validation, automatic repairs,
+manual retries, pauses/resumes and worker restarts. Each event retains its
+timestamp, execution attempt, category, stream and payload.
 
-Logs are persisted incrementally in a task-specific file under Factory
-control (`logs/tasks/<task>.log`) as execution proceeds, so partial output
-survives failures, timeouts and interruptions. Resolved machine-wide secret
-values are redacted before anything is written to the log file, the live
-stream, or the SQLite `executor_output_tail` preview. `factory show` retains
-its 8,000-byte tail preview.
+Options:
+
+- `--follow` — display existing matching history, stream new matching
+  events while the task is queued, running or validating, and drain
+  remaining events before exiting at a terminal state.
+- `--attempt N` — only events associated with execution attempt `N`.
+- `--only CATEGORY` — restrict to `tools`, `validation`, `messages`,
+  `output` or `lifecycle`.
+- `--tail N` — only the last `N` matching events.
+- `--json` — emit structured JSON events: a JSON array for historical
+  retrieval, or one JSON object per line while following.
+
+Complete event history is retained in SQLite without truncation, rotation
+or expiration; `factory show` still keeps the bounded 8,000-byte
+`executor_output_tail` preview. Resolved machine-wide secret values are
+redacted before events reach SQLite, CLI output, MCP responses, previews
+and diagnostics, including secrets split across streaming chunks.
+
+### `factory logs-thoughts <task> [--follow]`
+
+Display explicit thinking events emitted by the executor (for example OMP
+JSON `thinking_delta` / completed thinking blocks). Thinking is kept
+separate from ordinary `factory logs` output. Supports historical and live
+following; tasks or executors without thinking events exit successfully
+with a notice. Thinking events use the same SQLite retention and secret
+redaction rules. Legacy file-based task logs under `logs/tasks/<task>.log`
+are migrated into SQLite idempotently at startup as unstructured generic
+legacy output without fabricating timestamps or attempts.
 
 ### `factory worker [--poll-seconds <n>]`
 

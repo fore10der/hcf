@@ -4,7 +4,7 @@ base_branch = "master"
 
 [executor]
 command = """
-omp --print \
+omp --print --mode=json \
   --model=local-llm/qfn3.8 \
   --no-extensions \
   -e "$HOME/.omp/jevstice" \
@@ -26,3 +26,10 @@ commands = [
 
 [permissions]
 allow = ["file_write", "network"]
+
+[logging]
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true

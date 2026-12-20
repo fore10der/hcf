@@ -32,7 +32,18 @@ Claude-style shape — check your client's MCP configuration docs.)
 | `submit_task` | `project`, `title`, `specification` | Queue a task; returns `{task_id, project, status}` |
 | `list_tasks` | `project?` | Inbox with current states and attempt counts |
 | `get_task` | `task_id` | Full detail incl. validation, attempts, sessions and events |
+| `get_task_logs` | `task_id`, `after_seq?`, `attempt?`, `category?`, `limit?`, `include_thinking?` | Structured task logs with sequence pagination, filters and explicit thinking access |
 | `remove_task` | `task_id` | Withdraw a queued task |
+
+`get_task_logs` returns `{task_id, events, next_seq, has_more}`. Pass
+`next_seq` as `after_seq` to continue incrementally, or page from `0` with
+`limit` (default 200, capped at 1000) to retrieve complete histories in
+bounded responses. `category` accepts `all`, `tools`, `validation`,
+`messages`, `output`, `lifecycle`, or `thinking`. Unfiltered retrieval
+includes thinking events by default for complete history; pass
+`include_thinking: false` to exclude them or `category: "thinking"` to
+retrieve them explicitly. Filters by execution `attempt` are supported.
+Payloads are pre-redacted and contain complete tool results.
 
 Typical loop: the client runs its summarization command (for example
 `/summarize-feature`) to turn the conversation into a standalone Markdown
@@ -119,12 +130,36 @@ Attempts run inside one worker claim. Intermediate validation failures do
 not mark the task terminally failed or emit terminal failure
 notifications.
 
-Executor `stdout` and `stderr` are captured incrementally as raw text in
-observed order and persisted to a task-specific log file outside the
-worktree, independent of executor completion. Repair attempts append to the
-same log. Resolved machine secret values are redacted across chunk
-boundaries before persistence, preview storage or display; inspect logs
-with `factory logs <task> [--follow]`.
+Executor activity is captured as structured events persisted incrementally
+in SQLite (`task_log_events`) with per-task monotonically increasing
+sequence numbers, timestamps, execution attempts and payloads:
+
+- `text` logging format: generic stdout/stderr chunks in observed order
+  (including repair attempts and manual retries).
+- `omp-json` format: line-delimited OMP `--mode=json` events are consumed
+  directly from stdout, capturing assistant messages, explicit thinking
+  blocks (when `thoughts = true`), complete tool calls/arguments/results,
+  tool failures with correlation identifiers, and timing. Streamed deltas
+  and completed-message events are deduplicated, and OMP session files are
+  never inspected.
+- Validation commands stream `validation_started`, incremental
+  `validation_output` chunks and `validation_finished` (verdict, exit code,
+  duration, diagnostics) associated with the attempt. Empty validation
+  configuration still skips validation.
+- Attempt and task lifecycle events (`attempt_started`,
+  `attempt_finished`, `task_finished`) preserve chronological ordering
+  across execution, validation and automatic repairs.
+
+Events are buffered with bounded memory, persisted in ordered batches with
+idempotent retries (100 ms or 100-event flushes), and flushed before task
+completion. Pending events are surfaced as explicit failures instead of
+silently incomplete logs. Resolved machine secret values are redacted
+across streaming chunk boundaries and recursively in structured payloads
+before persistence, CLI/MCP output, previews or diagnostics; thinking and
+tool results follow the same rules. `factory logs` and `factory
+logs-thoughts` read SQLite incrementally, and existing `logs/tasks/<task>.log`
+files are migrated idempotently as generic legacy output. `factory show`
+retains its bounded 8,000-byte preview without limiting retained history.
 
 Because executor integration sits behind a trait, the concrete invocation
 is replaceable without touching task lifecycle code.

@@ -1,9 +1,12 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::QueryBuilder;
 use std::path::{Path, PathBuf};
 
 use crate::error::{FactoryError, Result};
+use crate::log_event::{LogEvent, LogKind, LogQuery};
 use crate::task::{Stage, TaskState};
 
 pub fn now_iso() -> String {
@@ -224,7 +227,28 @@ CREATE TABLE IF NOT EXISTS task_attempts (
 CREATE INDEX IF NOT EXISTS idx_task_attempts_task ON task_attempts(task_id);
 "#;
 
-const SCHEMA_VERSION: i64 = 3;
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS task_log_events (
+    task_id   TEXT NOT NULL REFERENCES tasks(id),
+    seq       INTEGER NOT NULL,
+    attempt   INTEGER,
+    timestamp TEXT,
+    kind      TEXT NOT NULL,
+    stream    TEXT,
+    payload   TEXT NOT NULL,
+    PRIMARY KEY (task_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_task_log_events_kind
+    ON task_log_events(task_id, kind);
+CREATE TABLE IF NOT EXISTS legacy_log_migrations (
+    task_id     TEXT PRIMARY KEY,
+    migrated_at TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    event_seq   INTEGER NOT NULL
+);
+"#;
+
+const SCHEMA_VERSION: i64 = 4;
 
 impl Store {
     pub fn pool(&self) -> &sqlx::SqlitePool {
@@ -324,6 +348,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 3");
             version = 3;
+        }
+        if version < 4 {
+            let mut tx = self.pool.begin().await?;
+            for stmt in MIGRATION_V4.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(4_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 4");
+            version = 4;
         }
         let _ = version;
         Ok(())
@@ -837,6 +876,14 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM task_log_events WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM legacy_log_migrations WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let deleted = sqlx::query("DELETE FROM tasks WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -1133,6 +1180,318 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(AttemptRow::into_record).collect())
+    }
+
+    // ----- structured task logs -----
+
+    /// Highest persisted log sequence number for a task (0 when empty).
+    pub async fn max_log_seq(&self, task_id: &str) -> Result<i64> {
+        let max: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(seq) FROM task_log_events WHERE task_id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(max.unwrap_or(0))
+    }
+
+    /// Persist a batch of already-sequenced log events idempotently.
+    ///
+    /// Retrying an accepted batch does not duplicate events because the
+    /// primary key `(task_id, seq)` conflicts are ignored. The whole batch
+    /// commits atomically.
+    pub async fn append_log_events(&self, events: &[LogEvent]) -> Result<()> {
+        self.append_log_events_inner(events, false).await
+    }
+
+    /// Persist a batch only while the owning task still exists. Used by the
+    /// live reporter so a concurrent discard cannot leave orphan events.
+    pub async fn append_log_events_for_existing_task(&self, events: &[LogEvent]) -> Result<()> {
+        self.append_log_events_inner(events, true).await
+    }
+
+    async fn append_log_events_inner(
+        &self,
+        events: &[LogEvent],
+        require_task: bool,
+    ) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for event in events {
+            let payload = serde_json::to_string(&event.payload).map_err(|e| {
+                FactoryError::user(format!("cannot serialize log event payload: {e}"))
+            })?;
+            if require_task {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO task_log_events
+                        (task_id, seq, attempt, timestamp, kind, stream, payload)
+                     SELECT ?, ?, ?, ?, ?, ?, ?
+                     WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?)",
+                )
+                .bind(&event.task_id)
+                .bind(event.seq)
+                .bind(event.attempt.map(|a| a as i64))
+                .bind(&event.timestamp)
+                .bind(event.kind.as_str())
+                .bind(&event.stream)
+                .bind(&payload)
+                .bind(&event.task_id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO task_log_events
+                        (task_id, seq, attempt, timestamp, kind, stream, payload)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&event.task_id)
+                .bind(event.seq)
+                .bind(event.attempt.map(|a| a as i64))
+                .bind(&event.timestamp)
+                .bind(event.kind.as_str())
+                .bind(&event.stream)
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Query persisted log events with sequence-based incremental retrieval,
+    /// attempt/category filtering, tail selection and bounded pagination.
+    pub async fn query_task_logs(
+        &self,
+        task_id: &str,
+        query: &LogQuery,
+    ) -> Result<Vec<LogEvent>> {
+        if matches!(&query.kinds, Some(kinds) if kinds.is_empty()) {
+            return Ok(Vec::new());
+        }
+        if matches!(query.tail, Some(0)) || matches!(query.limit, Some(0)) {
+            return Ok(Vec::new());
+        }
+        let mut qb = QueryBuilder::new(
+            "SELECT task_id, seq, attempt, timestamp, kind, stream, payload
+             FROM task_log_events WHERE task_id = ",
+        );
+        qb.push_bind(task_id);
+        qb.push(" AND seq > ");
+        qb.push_bind(query.after_seq);
+        if let Some(attempt) = query.attempt {
+            qb.push(" AND attempt = ");
+            qb.push_bind(attempt as i64);
+        }
+        if let Some(kinds) = &query.kinds {
+            qb.push(" AND kind IN (");
+            let mut separated = qb.separated(", ");
+            for kind in kinds {
+                separated.push_bind(kind.as_str());
+            }
+            separated.push_unseparated(")");
+        }
+        let tail_mode = query.tail.is_some();
+        if let Some(tail) = query.tail {
+            qb.push(" ORDER BY seq DESC LIMIT ");
+            qb.push_bind(tail as i64);
+        } else {
+            qb.push(" ORDER BY seq ASC");
+            if let Some(limit) = query.limit {
+                qb.push(" LIMIT ");
+                qb.push_bind(limit as i64);
+            }
+        }
+        let rows: Vec<LogEventRow> = qb
+            .build_query_as::<LogEventRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(row.into_event()?);
+        }
+        if tail_mode {
+            events.reverse();
+        }
+        Ok(events)
+    }
+
+    /// Migrate legacy per-task text log files into SQLite as unstructured
+    /// generic output events. Idempotent, transactional per task and
+    /// non-destructive: original files are never modified or removed.
+    ///
+    /// Returns the number of legacy log files newly migrated.
+    pub async fn migrate_legacy_logs(&self, dir: &Path) -> Result<usize> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                tracing::warn!("cannot scan legacy task log directory {}: {e}", dir.display());
+                return Ok(0);
+            }
+        };
+        let legacy_secrets = self.resolve_redaction_secrets();
+        let mut migrated = 0usize;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::warn!("cannot read legacy task log entry: {e}");
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("log") {
+                continue;
+            }
+            let Some(task_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let task_id = task_id.to_string();
+            let exists: Option<i64> = match sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = ?")
+                .bind(&task_id)
+                .fetch_optional(&self.pool)
+                .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::warn!("legacy log migration skipped for {task_id}: {e}");
+                    continue;
+                }
+            };
+            if exists.is_none() {
+                continue;
+            }
+            let already: Option<i64> = match sqlx::query_scalar(
+                "SELECT 1 FROM legacy_log_migrations WHERE task_id = ?",
+            )
+            .bind(&task_id)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::warn!("legacy log migration skipped for {task_id}: {e}");
+                    continue;
+                }
+            };
+            if already.is_some() {
+                continue;
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!(
+                        "cannot read legacy log file {}: {e}; original preserved",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if bytes.is_empty() {
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO legacy_log_migrations
+                        (task_id, migrated_at, bytes, event_seq)
+                     VALUES (?, ?, 0, 0)",
+                )
+                .bind(&task_id)
+                .bind(now_iso())
+                .execute(&self.pool)
+                .await;
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&bytes);
+            let text = crate::task_log::redact_text(
+                legacy_secrets.iter().map(String::as_str),
+                &raw,
+            );
+            let payload = serde_json::json!({ "text": text, "legacy": true });
+            let payload = match serde_json::to_string(&payload) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    tracing::warn!("cannot serialize migrated log for {task_id}: {e}");
+                    continue;
+                }
+            };
+            let result: Result<bool> = async {
+                let mut tx = self.pool.begin().await?;
+                let claimed = sqlx::query(
+                    "INSERT OR IGNORE INTO legacy_log_migrations
+                        (task_id, migrated_at, bytes, event_seq)
+                     VALUES (?, ?, ?, 0)",
+                )
+                .bind(&task_id)
+                .bind(now_iso())
+                .bind(bytes.len() as i64)
+                .execute(&mut *tx)
+                .await?;
+                if claimed.rows_affected() == 0 {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let seq: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_log_events WHERE task_id = ?",
+                )
+                .bind(&task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO task_log_events
+                        (task_id, seq, attempt, timestamp, kind, stream, payload)
+                     VALUES (?, ?, NULL, NULL, ?, 'legacy', ?)",
+                )
+                .bind(&task_id)
+                .bind(seq)
+                .bind(LogKind::GenericOutput.as_str())
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE legacy_log_migrations SET event_seq = ? WHERE task_id = ?",
+                )
+                .bind(seq)
+                .bind(&task_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(true)
+            }
+            .await;
+            match result {
+                Ok(true) => {
+                    migrated += 1;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "legacy log migration failed for {task_id}: {e}; original preserved"
+                    );
+                }
+            }
+        }
+        Ok(migrated)
+    }
+
+    /// Best-effort resolution of machine secrets for redacting legacy text
+    /// before migration. Missing credential storage never blocks migration.
+    fn resolve_redaction_secrets(&self) -> Vec<String> {
+        let config = match self.machine_config_path.as_deref() {
+            Some(path) => crate::secrets::MachineConfig::load_from(path),
+            None => crate::secrets::MachineConfig::load(),
+        };
+        let Ok(config) = config else {
+            return Vec::new();
+        };
+        if config.secrets.inject.is_empty() {
+            return Vec::new();
+        }
+        let credentials = crate::secrets::NativeCredentialStore;
+        match crate::secrets::resolve_secrets(&config.secrets.inject, &credentials) {
+            Ok(values) => values.into_iter().map(|(_, value)| value).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     // ----- notification outbox -----
@@ -1433,6 +1792,40 @@ impl AttemptRow {
             outcome: self.outcome,
             error_detail: self.error_detail,
         }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct LogEventRow {
+    task_id: String,
+    seq: i64,
+    attempt: Option<i64>,
+    timestamp: Option<String>,
+    kind: String,
+    stream: Option<String>,
+    payload: String,
+}
+
+impl LogEventRow {
+    fn into_event(self) -> Result<LogEvent> {
+        let kind = LogKind::parse(&self.kind).ok_or_else(|| {
+            FactoryError::user(format!("unknown log event kind '{}' in database", self.kind))
+        })?;
+        let payload: Value = serde_json::from_str(&self.payload).unwrap_or_else(|_| {
+            Value::Object(serde_json::Map::from_iter([(
+                "text".to_string(),
+                Value::String(self.payload.clone()),
+            )]))
+        });
+        Ok(LogEvent {
+            task_id: self.task_id,
+            seq: self.seq,
+            attempt: self.attempt.and_then(|a| u32::try_from(a).ok()),
+            timestamp: self.timestamp,
+            kind,
+            stream: self.stream,
+            payload,
+        })
     }
 }
 

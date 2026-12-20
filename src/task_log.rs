@@ -1,14 +1,10 @@
-//! Streaming execution-log capture with secret redaction.
+//! Streaming execution-log redaction and bounded output preview.
 //!
-//! Output is redacted before it reaches any sink (log file, preview tail or
-//! outcome), with a bounded holdback so secrets split across stream chunks
-//! are still matched. Memory use is bounded regardless of total output size.
+//! Output is redacted before it reaches any sink (SQLite event storage,
+//! preview tail or outcome), with a bounded holdback so secrets split across
+//! stream chunks are still matched. Memory use is bounded regardless of total
+//! output size.
 
-use std::fs::File;
-use std::io::Write;
-use std::path::Path;
-
-use crate::error::Result;
 use crate::executor::is_permission_denied;
 
 /// Replacement written in place of any resolved machine secret value.
@@ -45,6 +41,10 @@ impl StreamRedactor {
             max_len,
             pending: Vec::new(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
     }
 
     /// Feed one observed output chunk and return the redacted bytes that are
@@ -103,6 +103,20 @@ impl StreamRedactor {
     }
 }
 
+/// Replace every resolved secret value in a complete text fragment.
+pub fn redact_text<'a>(
+    secret_values: impl IntoIterator<Item = &'a str>,
+    text: &str,
+) -> String {
+    let mut redactor = StreamRedactor::new(secret_values);
+    if redactor.is_empty() {
+        return text.to_string();
+    }
+    let mut bytes = redactor.push(text.as_bytes());
+    bytes.extend_from_slice(&redactor.finish());
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Bounded trailing window producing the existing 8,000-byte preview.
 pub struct RollingTail {
     buf: Vec<u8>,
@@ -156,75 +170,28 @@ pub struct CapturedOutput {
     pub permission_denied: bool,
 }
 
-/// Incremental sink: redacts chunks, persists them, and tracks the bounded
-/// preview plus permission-denial detection.
-pub struct LogCapture {
+/// Bounded redacting preview sink for one executor run.
+pub struct OutputPreview {
     redactor: StreamRedactor,
     tail: RollingTail,
     scanner: Vec<u8>,
-    file: Option<File>,
     permission_denied: bool,
 }
 
-impl LogCapture {
-    pub fn create<'a>(
-        path: &Path,
-        secret_values: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Self> {
-        Self::open(path, secret_values, false)
-    }
-
-    /// Open the task log in append mode for repair attempts, preserving the
-    /// output of earlier attempts.
-    pub fn create_append<'a>(
-        path: &Path,
-        secret_values: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Self> {
-        Self::open(path, secret_values, true)
-    }
-
-    fn open<'a>(
-        path: &Path,
-        secret_values: impl IntoIterator<Item = &'a str>,
-        append: bool,
-    ) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = if append {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?
-        } else {
-            File::create(path)?
-        };
-        Ok(Self {
+impl OutputPreview {
+    pub fn new<'a>(secret_values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
             redactor: StreamRedactor::new(secret_values),
             tail: RollingTail::new(),
             scanner: Vec::new(),
-            file: Some(file),
             permission_denied: false,
-        })
+        }
     }
 
-    pub fn ingest(&mut self, chunk: &[u8]) {
+    /// Feed observed (unredacted) output bytes into the preview.
+    pub fn feed(&mut self, chunk: &[u8]) {
         let redacted = self.redactor.push(chunk);
         self.emit(&redacted);
-    }
-
-    pub fn finish(mut self) -> CapturedOutput {
-        let remaining = self.redactor.finish();
-        self.emit(&remaining);
-        if let Some(file) = &mut self.file {
-            if let Err(e) = file.flush() {
-                tracing::warn!("task log flush failed: {e}");
-            }
-        }
-        CapturedOutput {
-            preview: self.tail.preview(),
-            permission_denied: self.permission_denied,
-        }
     }
 
     fn emit(&mut self, bytes: &[u8]) {
@@ -241,11 +208,14 @@ impl LogCapture {
             let drop = self.scanner.len() - 256;
             self.scanner.drain(..drop);
         }
-        if let Some(file) = &mut self.file {
-            if let Err(e) = file.write_all(bytes) {
-                tracing::warn!("task log write failed: {e}");
-                self.file = None;
-            }
+    }
+
+    pub fn finish(mut self) -> CapturedOutput {
+        let remaining = self.redactor.finish();
+        self.emit(&remaining);
+        CapturedOutput {
+            preview: self.tail.preview(),
+            permission_denied: self.permission_denied,
         }
     }
 }
@@ -291,16 +261,14 @@ mod tests {
     }
 
     #[test]
-    fn capture_redacts_file_and_preview() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("TASK-001.log");
-        let mut capture = LogCapture::create(&path, ["secret-value"]).unwrap();
-        capture.ingest(b"hello secret-");
-        capture.ingest(b"value world");
-        let captured = capture.finish();
-        let file = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(file, "hello [REDACTED] world");
-        assert_eq!(captured.preview, "hello [REDACTED] world");
-        assert!(!file.contains("secret-value"));
+    fn preview_redacts_split_secret_and_detects_permission_denial() {
+        let mut preview = OutputPreview::new(["secret-value"]);
+        preview.feed(b"hello secret-");
+        preview.feed(b"value world");
+        preview.feed(b" operation not permitted");
+        let captured = preview.finish();
+        assert_eq!(captured.preview, "hello [REDACTED] world operation not permitted");
+        assert!(captured.permission_denied);
+        assert!(!captured.preview.contains("secret-value"));
     }
 }

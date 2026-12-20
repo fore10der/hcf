@@ -1,12 +1,15 @@
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 use crate::config::{ValidationRunner, ValidationSection};
 use crate::error::{FactoryError, Result};
+use crate::log_event::LogKind;
+use crate::log_reporter::LogReporter;
 
 /// Reliable validation verdict, separate from the human-readable report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +130,18 @@ pub async fn run_validation(
     worktree: &Path,
     section: &ValidationSection,
 ) -> Result<ValidationReport> {
+    run_validation_with_log(worktree, section, None, false).await
+}
+
+/// Execute validation while incrementally streaming lifecycle and output
+/// events to the task log reporter. The reporter's resolved secrets also
+/// redact captured validation diagnostics even when event logging is off.
+pub async fn run_validation_with_log(
+    worktree: &Path,
+    section: &ValidationSection,
+    log: Option<&Arc<LogReporter>>,
+    log_events: bool,
+) -> Result<ValidationReport> {
     if section.commands.is_empty() {
         return Ok(ValidationReport::skipped());
     }
@@ -135,7 +150,7 @@ pub async fn run_validation(
     let mut results = Vec::with_capacity(section.commands.len());
     for command in &section.commands {
         let runner = resolve_runner(section.runner, command);
-        let result = run_command(worktree, command, timeout, runner).await?;
+        let result = run_command(worktree, command, timeout, runner, log, log_events).await?;
         results.push(result);
     }
 
@@ -164,7 +179,20 @@ async fn run_command(
     command: &str,
     timeout: Duration,
     runner: ValidationRunner,
+    log: Option<&Arc<LogReporter>>,
+    log_events: bool,
 ) -> Result<ValidationResult> {
+    let started = Instant::now();
+    let event_log = if log_events { log } else { None };
+    if let Some(reporter) = event_log {
+        reporter
+            .emit(
+                LogKind::ValidationStarted,
+                None,
+                serde_json::json!({ "command": command }),
+            )
+            .await?;
+    }
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(command)
@@ -173,24 +201,69 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(|e| {
-        FactoryError::user(format!(
-            "cannot start validation command '{command}': {e}"
-        ))
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let message = format!("cannot start validation command '{command}': {e}");
+            if let Some(reporter) = event_log {
+                let _ = reporter
+                    .emit(
+                        LogKind::ValidationFinished,
+                        None,
+                        serde_json::json!({
+                            "command": command,
+                            "verdict": ValidationVerdict::Error.as_str(),
+                            "passed": false,
+                            "exit_code": null,
+                            "timed_out": false,
+                            "duration_ms": started.elapsed().as_millis() as u64,
+                            "error": message,
+                        }),
+                    )
+                    .await;
+            }
+            return Err(FactoryError::user(message));
+        }
+    };
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut stdout_task = tokio::spawn(read_all(stdout));
-    let mut stderr_task = tokio::spawn(read_all(stderr));
+    let mut stdout_task = tokio::spawn(read_stream(
+        stdout,
+        "stdout",
+        log.cloned(),
+        log_events,
+    ));
+    let mut stderr_task = tokio::spawn(read_stream(
+        stderr,
+        "stderr",
+        log.cloned(),
+        log_events,
+    ));
 
     let wait = tokio::time::timeout(timeout, child.wait()).await;
     let (status, timed_out) = match wait {
         Ok(Ok(status)) => (Some(status), false),
         Ok(Err(e)) => {
-            return Err(FactoryError::user(format!(
-                "validation command '{command}' failed while waiting: {e}"
-            )));
+            let message = format!("validation command '{command}' failed while waiting: {e}");
+            if let Some(reporter) = event_log {
+                let _ = reporter
+                    .emit(
+                        LogKind::ValidationFinished,
+                        None,
+                        serde_json::json!({
+                            "command": command,
+                            "verdict": ValidationVerdict::Error.as_str(),
+                            "passed": false,
+                            "exit_code": null,
+                            "timed_out": false,
+                            "duration_ms": started.elapsed().as_millis() as u64,
+                            "error": message,
+                        }),
+                    )
+                    .await;
+            }
+            return Err(FactoryError::user(message));
         }
         Err(_) => {
             if let Some(pid) = pid {
@@ -203,10 +276,26 @@ async fn run_command(
         }
     };
 
-    let out_bytes = collect_reader(&mut stdout_task).await;
-    let err_bytes = collect_reader(&mut stderr_task).await;
-    let mut text = String::from_utf8_lossy(&out_bytes).to_string();
+    let out_bytes = collect_reader(&mut stdout_task).await?;
+    let err_bytes = collect_reader(&mut stderr_task).await?;
+    if let Some(reporter) = event_log {
+        reporter
+            .finish_stream(LogKind::ValidationOutput, Some("stdout"))
+            .await?;
+        reporter
+            .finish_stream(LogKind::ValidationOutput, Some("stderr"))
+            .await?;
+    }
+    let out_text = String::from_utf8_lossy(&out_bytes).to_string();
     let err_text = String::from_utf8_lossy(&err_bytes).to_string();
+    let (out_text, err_text) = match log {
+        Some(reporter) => (
+            reporter.redact_text(&out_text),
+            reporter.redact_text(&err_text),
+        ),
+        None => (out_text, err_text),
+    };
+    let mut text = out_text;
     if !err_text.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -215,8 +304,8 @@ async fn run_command(
     }
     let output_tail = tail(&text, 4000);
 
-    if timed_out {
-        return Ok(ValidationResult {
+    let result = if timed_out {
+        ValidationResult {
             command: command.to_string(),
             exit_code: None,
             passed: false,
@@ -227,44 +316,116 @@ async fn run_command(
                 timeout.as_secs()
             )),
             output_tail,
+        }
+    } else {
+        let exit_code = status.and_then(|s| s.code());
+        let success = status.map(|s| s.success()).unwrap_or(false);
+        let interp = interpret(runner, exit_code, success, &text);
+        ValidationResult {
+            command: command.to_string(),
+            exit_code,
+            passed: interp.verdict == ValidationVerdict::Pass,
+            verdict: interp.verdict,
+            executed_tests: interp.executed_tests,
+            diagnostic: interp.diagnostic,
+            output_tail,
+        }
+    };
+    if let Some(reporter) = event_log {
+        let mut payload = serde_json::json!({
+            "command": &result.command,
+            "verdict": result.verdict.as_str(),
+            "passed": result.passed,
+            "exit_code": result.exit_code,
+            "timed_out": timed_out,
+            "duration_ms": started.elapsed().as_millis() as u64,
         });
+        if let Some(diagnostic) = &result.diagnostic {
+            payload["error"] = serde_json::json!(diagnostic);
+        }
+        reporter
+            .emit(LogKind::ValidationFinished, None, payload)
+            .await?;
     }
-
-    let exit_code = status.and_then(|s| s.code());
-    let success = status.map(|s| s.success()).unwrap_or(false);
-    let interp = interpret(runner, exit_code, success, &text);
-    Ok(ValidationResult {
-        command: command.to_string(),
-        exit_code,
-        passed: interp.verdict == ValidationVerdict::Pass,
-        verdict: interp.verdict,
-        executed_tests: interp.executed_tests,
-        diagnostic: interp.diagnostic,
-        output_tail,
-    })
+    Ok(result)
 }
 
-async fn read_all<R>(reader: Option<R>) -> Vec<u8>
+/// Retained validation text is bounded independently of total output; the
+/// complete stream still reaches SQLite as ordered events.
+const VALIDATION_CAPTURE_MAX_BYTES: usize = 256 * 1024;
+
+async fn read_stream<R>(
+    reader: Option<R>,
+    stream: &'static str,
+    log: Option<Arc<LogReporter>>,
+    log_events: bool,
+) -> Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let Some(mut reader) = reader else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut buf = Vec::new();
-    // Read errors are surfaced as empty/partial output; the exit status and
-    // runner interpretation still determine the verdict.
-    let _ = reader.read_to_end(&mut buf).await;
-    buf
+    let secrets = log
+        .as_ref()
+        .map(|reporter| reporter.secret_values())
+        .unwrap_or_default();
+    let mut redactor = log
+        .as_ref()
+        .map(|_| crate::task_log::StreamRedactor::new(secrets.iter().map(String::as_str)));
+    let mut buf = vec![0u8; 4096];
+    let mut all = Vec::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if log_events {
+                    if let Some(reporter) = &log {
+                        reporter
+                            .stream(LogKind::ValidationOutput, Some(stream), &buf[..n])
+                            .await?;
+                    }
+                }
+                let redacted = match &mut redactor {
+                    Some(redactor) => redactor.push(&buf[..n]),
+                    None => buf[..n].to_vec(),
+                };
+                all.extend_from_slice(&redacted);
+                if all.len() > VALIDATION_CAPTURE_MAX_BYTES {
+                    let drop = all.len() - VALIDATION_CAPTURE_MAX_BYTES;
+                    all.drain(..drop);
+                }
+            }
+            Err(e) => {
+                tracing::debug!("validation {stream} read failed: {e}");
+                break;
+            }
+        }
+    }
+    if let Some(redactor) = &mut redactor {
+        let remaining = redactor.finish();
+        if !remaining.is_empty() {
+            all.extend_from_slice(&remaining);
+            if all.len() > VALIDATION_CAPTURE_MAX_BYTES {
+                let drop = all.len() - VALIDATION_CAPTURE_MAX_BYTES;
+                all.drain(..drop);
+            }
+        }
+    }
+    Ok(all)
 }
 
-async fn collect_reader(handle: &mut tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+async fn collect_reader(
+    handle: &mut tokio::task::JoinHandle<Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
     match tokio::time::timeout(Duration::from_secs(5), &mut *handle).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => Vec::new(),
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(FactoryError::user(format!(
+            "validation output task failed: {e}"
+        ))),
         Err(_) => {
             handle.abort();
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }

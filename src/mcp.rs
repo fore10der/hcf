@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::FactoryError;
+use crate::log_event::{kinds_for_category, LogEvent, LogQuery};
 use crate::projects::Projects;
 use crate::storage::{display_state, Store, TaskRecord};
 
@@ -43,6 +44,41 @@ pub struct ListTasksArgs {
 pub struct TaskIdArgs {
     /// Task identifier, e.g. "TASK-042"
     pub task_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskLogsArgs {
+    /// Task identifier, e.g. "TASK-042"
+    pub task_id: String,
+    /// Return only events with sequence number greater than this value
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    /// Restrict to one execution attempt
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    /// Category filter: all, tools, validation, messages, output, lifecycle, thinking
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Maximum events to return (default 200, capped at 1000)
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Include agent thinking events in unfiltered retrieval (default true;
+    /// set false to exclude them, or use category "thinking" alone)
+    #[serde(default = "default_include_thinking")]
+    pub include_thinking: bool,
+}
+
+fn default_include_thinking() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskLogsPage {
+    pub task_id: String,
+    pub events: Vec<LogEvent>,
+    /// Pass as `after_seq` to retrieve the next page
+    pub next_seq: i64,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -253,6 +289,55 @@ impl FactoryServer {
             .await
             .map_err(to_error)?;
         Ok(Json(detail(task, events, attempts)))
+    }
+
+    #[tool(description = "Retrieve structured task execution logs with sequence-based pagination, attempt/category filters, and explicit thinking access")]
+    async fn get_task_logs(
+        &self,
+        Parameters(args): Parameters<TaskLogsArgs>,
+    ) -> Result<Json<TaskLogsPage>, ErrorData> {
+        let task = self
+            .store
+            .get_task(&args.task_id)
+            .await
+            .map_err(to_error)?
+            .ok_or_else(|| {
+                ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    format!(
+                        "unknown task '{}'; inspect `list_tasks` for valid identifiers",
+                        args.task_id
+                    ),
+                    None,
+                )
+            })?;
+        let category = args.category.as_deref().unwrap_or("all");
+        let kinds = kinds_for_category(category, args.include_thinking).map_err(to_error)?;
+        let limit = args.limit.unwrap_or(200).clamp(1, 1000) as usize;
+        let after_seq = args.after_seq.unwrap_or(0).max(0);
+        let query = LogQuery {
+            after_seq,
+            attempt: args.attempt,
+            kinds,
+            tail: None,
+            limit: Some(limit + 1),
+        };
+        let mut events = self
+            .store
+            .query_task_logs(&task.id, &query)
+            .await
+            .map_err(to_error)?;
+        let has_more = events.len() > limit;
+        if has_more {
+            events.truncate(limit);
+        }
+        let next_seq = events.last().map(|event| event.seq).unwrap_or(after_seq);
+        Ok(Json(TaskLogsPage {
+            task_id: task.id,
+            events,
+            next_seq,
+            has_more,
+        }))
     }
 
     #[tool(description = "Withdraw a queued task; running tasks are never interrupted")]

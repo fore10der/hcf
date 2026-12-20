@@ -65,6 +65,7 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert_eq!(parsed.executor.max_attempts, 10);
     assert_eq!(parsed.executor.session.mode, SessionMode::Persistent);
     assert!(parsed.executor.command.contains("--print"));
+    assert!(parsed.executor.command.contains("--mode=json"));
     assert!(parsed.executor.command.contains("--model=local-llm/qfn3.8"));
     assert!(parsed.executor.command.contains("--no-extensions"));
     assert!(parsed.executor.command.contains("-e \"$HOME/.omp/jevstice\""));
@@ -72,6 +73,14 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert_eq!(parsed.validation.commands, Vec::<String>::new());
     assert_eq!(parsed.validation.timeout_seconds, 3_600);
     assert_eq!(parsed.permissions.allow, vec!["file_write", "network"]);
+    assert_eq!(
+        parsed.logging.format,
+        factory::config::LoggingFormat::OmpJson
+    );
+    assert!(parsed.logging.thoughts);
+    assert!(parsed.logging.tools);
+    assert!(parsed.logging.tool_results);
+    assert!(parsed.logging.validation);
     assert_eq!(
         parsed.executor.session.resume_args(),
         r#"--resume="$FACTORY_SESSION_PATH""#

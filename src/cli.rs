@@ -101,6 +101,26 @@ pub enum Commands {
         /// Stream new output while the task is running
         #[arg(long)]
         follow: bool,
+        /// Restrict to one execution attempt
+        #[arg(long)]
+        attempt: Option<u32>,
+        /// Restrict to a category: tools, validation, messages, output, lifecycle
+        #[arg(long)]
+        only: Option<String>,
+        /// Show only the last N matching events
+        #[arg(long)]
+        tail: Option<usize>,
+        /// Emit structured JSON events
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display explicit thinking events emitted by the executor
+    LogsThoughts {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+        /// Stream new thinking output while the task is running
+        #[arg(long)]
+        follow: bool,
     },
     /// Run the background worker in the foreground
     Worker {
@@ -182,7 +202,15 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::Show { task, json } => cmd_show(&task, json).await,
         Commands::Remove { task } => cmd_remove(&task).await,
         Commands::History { task } => cmd_history(&task).await,
-        Commands::Logs { task, follow } => cmd_logs(&task, follow).await,
+        Commands::Logs {
+            task,
+            follow,
+            attempt,
+            only,
+            tail,
+            json,
+        } => cmd_logs(&task, follow, attempt, only, tail, json).await,
+        Commands::LogsThoughts { task, follow } => cmd_logs_thoughts(&task, follow).await,
         Commands::Worker { poll_seconds } => cmd_worker(poll_seconds).await,
         Commands::Mcp => cmd_mcp().await,
         Commands::Task { action } => match action {
@@ -199,7 +227,13 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
 
 async fn open_store() -> Result<Store> {
     paths::ensure_storage()?;
-    Store::open(&paths::database_path()?).await
+    let store = Store::open(&paths::database_path()?).await?;
+    match store.migrate_legacy_logs(&paths::task_logs_dir()?).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("migrated {count} legacy task log file(s) into SQLite"),
+        Err(e) => tracing::warn!("legacy task log migration failed: {e}"),
+    }
+    Ok(store)
 }
 
 fn init_tracing() {
@@ -452,29 +486,114 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
     Ok(exit_ok())
 }
 
-async fn cmd_logs(task: &str, follow: bool) -> Result<std::process::ExitCode> {
+async fn cmd_logs(
+    task: &str,
+    follow: bool,
+    attempt: Option<u32>,
+    only: Option<String>,
+    tail: Option<usize>,
+    json: bool,
+) -> Result<std::process::ExitCode> {
     let store = open_store().await?;
     let t = store
         .get_task(task)
         .await?
         .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
-    let path = paths::task_log_path(&t.id)?;
-
-    if !follow {
-        match std::fs::read(&path) {
-            Ok(bytes) => write_stdout(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("no execution logs for {}", t.id);
+    let kinds = match only.as_deref() {
+        Some(category) => {
+            let normalized = category.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "thinking" | "thoughts") {
+                return Err(FactoryError::user(
+                    "thinking logs are available through `factory logs-thoughts`",
+                ));
             }
-            Err(e) => return Err(e.into()),
+            crate::log_event::kinds_for_category(category, false)?
         }
-        return Ok(exit_ok());
-    }
+        None => Some(crate::log_event::LogKind::ordinary_kinds()),
+    };
+    let query = crate::log_event::LogQuery {
+        after_seq: 0,
+        attempt,
+        kinds,
+        tail,
+        limit: None,
+    };
+    stream_task_logs(
+        &store,
+        &t.id,
+        follow,
+        query,
+        json,
+        if json {
+            None
+        } else {
+            Some(format!("no execution logs for {}", t.id))
+        },
+    )
+    .await?;
+    Ok(exit_ok())
+}
 
-    let mut offset = 0u64;
+async fn cmd_logs_thoughts(task: &str, follow: bool) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = store
+        .get_task(task)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
+    let query = crate::log_event::LogQuery {
+        after_seq: 0,
+        attempt: None,
+        kinds: Some(vec![crate::log_event::LogKind::AgentThinking]),
+        tail: None,
+        limit: None,
+    };
+    stream_task_logs(
+        &store,
+        &t.id,
+        follow,
+        query,
+        false,
+        Some(format!("no thinking logs for {}", t.id)),
+    )
+    .await?;
+    Ok(exit_ok())
+}
+
+async fn stream_task_logs(
+    store: &Store,
+    task_id: &str,
+    follow: bool,
+    mut query: crate::log_event::LogQuery,
+    json: bool,
+    empty_message: Option<String>,
+) -> Result<usize> {
+    let mut displayed = 0usize;
+    let mut cursor = 0i64;
+    let initial = store.query_task_logs(task_id, &query).await?;
+    if !follow {
+        if json {
+            let text = serde_json::to_string_pretty(&initial)
+                .map_err(|e| FactoryError::user(format!("cannot serialize log events: {e}")))?;
+            println!("{text}");
+            return Ok(initial.len());
+        }
+        if initial.is_empty() {
+            if let Some(message) = empty_message {
+                eprintln!("{message}");
+            }
+            return Ok(0);
+        }
+        emit_log_events(&initial, false)?;
+        return Ok(initial.len());
+    }
+    emit_log_events(&initial, json)?;
+    displayed += initial.len();
+    if let Some(last) = initial.last() {
+        cursor = last.seq;
+    }
+    query.tail = None;
     loop {
-        offset = stream_new_log_bytes(&path, offset)?;
-        let active = match store.get_task(&t.id).await? {
+        let active = match store.get_task(task_id).await? {
             Some(current) => matches!(
                 current.state,
                 crate::task::TaskState::Queued
@@ -484,44 +603,212 @@ async fn cmd_logs(task: &str, follow: bool) -> Result<std::process::ExitCode> {
             None => false,
         };
         if !active {
-            // Drain anything written between the last read and the state check.
-            stream_new_log_bytes(&path, offset)?;
+            // Drain events persisted between the last poll and the terminal state.
+            loop {
+                query.after_seq = cursor;
+                let events = store.query_task_logs(task_id, &query).await?;
+                if events.is_empty() {
+                    break;
+                }
+                emit_log_events(&events, json)?;
+                displayed += events.len();
+                cursor = events.last().map(|e| e.seq).unwrap_or(cursor);
+            }
+            if displayed == 0 {
+                if let Some(message) = empty_message {
+                    eprintln!("{message}");
+                }
+            }
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        query.after_seq = cursor;
+        let events = store.query_task_logs(task_id, &query).await?;
+        if !events.is_empty() {
+            emit_log_events(&events, json)?;
+            displayed += events.len();
+            cursor = events.last().map(|e| e.seq).unwrap_or(cursor);
+        }
     }
-    Ok(exit_ok())
+    Ok(displayed)
 }
 
-fn write_stdout(bytes: &[u8]) -> Result<()> {
+fn emit_log_events(events: &[crate::log_event::LogEvent], json: bool) -> Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    out.write_all(bytes)?;
+    if json {
+        for event in events {
+            let line = serde_json::to_string(event)
+                .map_err(|e| FactoryError::user(format!("cannot serialize log event: {e}")))?;
+            writeln!(out, "{line}")?;
+        }
+        out.flush()?;
+        return Ok(());
+    }
+    // Merge consecutive streaming chunks of the same category/attempt/stream
+    // so a single assistant/thinking/output message reads coherently while
+    // preserving event categories and timestamps in the group header.
+    let mut groups: Vec<(&crate::log_event::LogEvent, String)> = Vec::new();
+    for event in events {
+        let body = format_log_payload(event.kind, &event.payload);
+        if is_streaming_chunk_kind(event.kind) {
+            if let Some((last, combined)) = groups.last_mut() {
+                if last.kind == event.kind
+                    && last.attempt == event.attempt
+                    && last.stream == event.stream
+                {
+                    combined.push_str(&body);
+                    continue;
+                }
+            }
+        }
+        groups.push((event, body));
+    }
+    for (event, body) in groups {
+        writeln!(out, "{}", format_log_event_body(event, &body))?;
+    }
     out.flush()?;
     Ok(())
 }
 
-/// Copy log bytes from `offset` onward to stdout, returning the new offset.
-fn stream_new_log_bytes(path: &std::path::Path, mut offset: u64) -> Result<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(offset),
-        Err(e) => return Err(e.into()),
+fn is_streaming_chunk_kind(kind: crate::log_event::LogKind) -> bool {
+    use crate::log_event::LogKind;
+    matches!(
+        kind,
+        LogKind::AgentMessage
+            | LogKind::AgentThinking
+            | LogKind::GenericOutput
+            | LogKind::ValidationOutput
+    )
+}
+
+fn format_log_event_body(event: &crate::log_event::LogEvent, body: &str) -> String {
+    let mut line = String::new();
+    line.push_str(event.timestamp.as_deref().unwrap_or("-"));
+    line.push_str(" [");
+    line.push_str(event.kind.as_str());
+    line.push(']');
+    if let Some(attempt) = event.attempt {
+        line.push_str(&format!(" attempt={attempt}"));
+    }
+    if let Some(stream) = &event.stream {
+        line.push_str(&format!(" stream={stream}"));
+    }
+    if !body.is_empty() {
+        line.push(' ');
+        line.push_str(body);
+    }
+    line
+}
+
+fn format_log_payload(
+    kind: crate::log_event::LogKind,
+    payload: &serde_json::Value,
+) -> String {
+    use crate::log_event::LogKind;
+    let get = |key: &str| payload.get(key);
+    let json_value = |value: Option<&serde_json::Value>| match value {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+        None => String::new(),
     };
-    let len = file.metadata()?.len();
-    if len < offset {
-        // File was recreated/truncated; start over.
-        offset = 0;
+    match kind {
+        LogKind::AgentMessage
+        | LogKind::AgentThinking
+        | LogKind::GenericOutput
+        | LogKind::ValidationOutput => crate::log_event::payload_text(payload)
+            .map(str::to_string)
+            .unwrap_or_else(|| json_value(Some(payload))),
+        LogKind::AttemptStarted => format!(
+            "attempt {}/{}",
+            json_value(get("attempt")),
+            json_value(get("max_attempts"))
+        ),
+        LogKind::ToolStarted => {
+            let mut parts = vec![format!("tool={}", json_value(get("tool")))];
+            if let Some(id) = get("tool_call_id") {
+                parts.push(format!("tool_call_id={}", json_value(Some(id))));
+            }
+            parts.push(format!("arguments={}", json_value(get("arguments"))));
+            parts.join(" ")
+        }
+        LogKind::ToolFinished => {
+            let mut parts = vec![format!("tool={}", json_value(get("tool")))];
+            if let Some(id) = get("tool_call_id") {
+                parts.push(format!("tool_call_id={}", json_value(Some(id))));
+            }
+            if let Some(duration) = get("duration_ms") {
+                parts.push(format!("duration_ms={}", json_value(Some(duration))));
+            }
+            if let Some(result) = get("result") {
+                parts.push(format!("result={}", json_value(Some(result))));
+            }
+            parts.join(" ")
+        }
+        LogKind::ToolFailed => {
+            let mut parts = vec![format!("tool={}", json_value(get("tool")))];
+            if let Some(id) = get("tool_call_id") {
+                parts.push(format!("tool_call_id={}", json_value(Some(id))));
+            }
+            if let Some(duration) = get("duration_ms") {
+                parts.push(format!("duration_ms={}", json_value(Some(duration))));
+            }
+            if let Some(error) = get("error") {
+                parts.push(format!("error={}", json_value(Some(error))));
+            }
+            if let Some(result) = get("result") {
+                parts.push(format!("result={}", json_value(Some(result))));
+            }
+            parts.join(" ")
+        }
+        LogKind::ValidationStarted => {
+            format!("command={}", json_value(get("command")))
+        }
+        LogKind::ValidationFinished => {
+            let mut parts = vec![format!("command={}", json_value(get("command")))];
+            if let Some(verdict) = get("verdict") {
+                parts.push(format!("verdict={}", json_value(Some(verdict))));
+            }
+            if let Some(exit_code) = get("exit_code") {
+                parts.push(format!("exit_code={}", json_value(Some(exit_code))));
+            }
+            if let Some(duration) = get("duration_ms") {
+                parts.push(format!("duration_ms={}", json_value(Some(duration))));
+            }
+            if let Some(error) = get("error") {
+                parts.push(format!("error={}", json_value(Some(error))));
+            }
+            parts.join(" ")
+        }
+        LogKind::AttemptFinished => {
+            let mut parts = vec![format!("attempt={}", json_value(get("attempt")))];
+            if let Some(outcome) = get("outcome") {
+                parts.push(format!("outcome={}", json_value(Some(outcome))));
+            }
+            if let Some(verdict) = get("validation_verdict") {
+                if !verdict.is_null() {
+                    parts.push(format!("validation={}", json_value(Some(verdict))));
+                }
+            }
+            if let Some(error) = get("error") {
+                if !error.is_null() {
+                    parts.push(format!("error={}", json_value(Some(error))));
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::TaskFinished => {
+            let mut parts = Vec::new();
+            for key in ["outcome", "state", "failure_stage", "failure_detail"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
     }
-    if len == offset {
-        return Ok(offset);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    write_stdout(&buf)?;
-    Ok(offset + buf.len() as u64)
 }
 
 async fn cmd_remove(task: &str) -> Result<std::process::ExitCode> {

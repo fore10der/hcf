@@ -7,10 +7,13 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::config::{ProjectConfig, SessionMode, KNOWN_OPERATIONS};
+use crate::config::{LoggingFormat, LoggingSection, ProjectConfig, SessionMode, KNOWN_OPERATIONS};
 use crate::error::{FactoryError, Result};
+use crate::log_adapters::omp::OmpAdapter;
+use crate::log_event::LogKind;
+use crate::log_reporter::LogReporter;
 use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
-use crate::task_log::{CapturedOutput, LogCapture};
+use crate::task_log::{CapturedOutput, OutputPreview};
 use crate::validation::ValidationReport;
 
 /// Mandatory Git ownership instructions included in every executor prompt.
@@ -225,6 +228,17 @@ pub struct ExecutionRequest {
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn execute(&self, req: ExecutionRequest) -> Result<ExecutionOutcome>;
+
+    /// Execute while reporting structured events to the task log. Custom
+    /// executors may keep the default `execute` implementation; Factory's
+    /// command executor overrides this to stream structured output.
+    async fn execute_logged(
+        &self,
+        req: ExecutionRequest,
+        _log: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
+        self.execute(req).await
+    }
 }
 
 /// Default executor: run the project-configured command as an unattended
@@ -233,7 +247,7 @@ pub struct CommandExecutor {
     credentials: Arc<dyn CredentialStore>,
     /// Test/alternate location for `$FACTORY_HOME/config.toml`.
     machine_config_path: Option<PathBuf>,
-    /// Test/alternate location for per-task execution logs.
+    /// Test/alternate location for per-task runtime files (pid file).
     task_logs_dir: Option<PathBuf>,
     /// Test hook forcing sandbox availability detection.
     sandbox_override: Option<bool>,
@@ -267,7 +281,7 @@ impl CommandExecutor {
         }
     }
 
-    /// Override the Factory-owned directory holding task execution logs.
+    /// Override the Factory-owned directory holding task runtime files.
     pub fn with_task_logs_dir(mut self, dir: PathBuf) -> Self {
         self.task_logs_dir = Some(dir);
         self
@@ -279,10 +293,10 @@ impl CommandExecutor {
         self
     }
 
-    fn task_log_path(&self, task_id: &str) -> Result<PathBuf> {
+    fn task_pid_path(&self, task_id: &str) -> Result<PathBuf> {
         match &self.task_logs_dir {
-            Some(dir) => Ok(dir.join(format!("{task_id}.log"))),
-            None => crate::paths::task_log_path(task_id),
+            Some(dir) => Ok(dir.join(format!("{task_id}.pid"))),
+            None => crate::paths::task_pid_path(task_id),
         }
     }
 
@@ -519,6 +533,24 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 #[async_trait]
 impl Executor for CommandExecutor {
     async fn execute(&self, req: ExecutionRequest) -> Result<ExecutionOutcome> {
+        self.run(req, None).await
+    }
+
+    async fn execute_logged(
+        &self,
+        req: ExecutionRequest,
+        log: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
+        self.run(req, log).await
+    }
+}
+
+impl CommandExecutor {
+    async fn run(
+        &self,
+        req: ExecutionRequest,
+        reporter: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
         let ExecutionRequest {
             task_id,
             worktree,
@@ -638,20 +670,19 @@ impl Executor for CommandExecutor {
         for (name, value) in &resolved_secrets {
             cmd.env(name, value);
         }
+        let secret_values: Vec<String> = resolved_secrets
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect();
+        if let Some(log) = &reporter {
+            log.set_secrets(&secret_values);
+            log.set_attempt(attempt);
+        }
 
-        let log_path = self.task_log_path(&task_id)?;
-        let capture = if attempt > 1 {
-            LogCapture::create_append(
-                &log_path,
-                resolved_secrets.iter().map(|(_, value)| value.as_str()),
-            )?
-        } else {
-            LogCapture::create(
-                &log_path,
-                resolved_secrets.iter().map(|(_, value)| value.as_str()),
-            )?
-        };
-
+        let pid_path = self.task_pid_path(&task_id)?;
+        if let Some(parent) = pid_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
             command: config.executor.command.clone(),
             message: e.to_string(),
@@ -659,7 +690,6 @@ impl Executor for CommandExecutor {
         // Publish the child pid (process-group leader, R30) so lifecycle
         // commands can gracefully stop active execution; removed on exit.
         let _pid_file = child.id().and_then(|pid| {
-            let pid_path = log_path.with_extension("pid");
             match std::fs::write(&pid_path, pid.to_string()) {
                 Ok(()) => Some(PidFileGuard(pid_path)),
                 Err(e) => {
@@ -681,17 +711,16 @@ impl Executor for CommandExecutor {
         }
 
         // Incremental capture: stdout and stderr readers feed one bounded
-        // channel in observed arrival order; a single writer task redacts and
-        // persists each chunk, keeping memory independent of total output.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        let mut stdout_reader = spawn_stream_reader(child.stdout.take(), tx.clone());
-        let mut stderr_reader = spawn_stream_reader(child.stderr.take(), tx);
+        // channel in observed arrival order; a single writer task redacts,
+        // adapts (plain text or OMP JSON) and persists events while keeping
+        // memory independent of total output.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(StreamKind, Vec<u8>)>(64);
+        let mut stdout_reader =
+            spawn_stream_reader(child.stdout.take(), StreamKind::Stdout, tx.clone());
+        let mut stderr_reader = spawn_stream_reader(child.stderr.take(), StreamKind::Stderr, tx);
+        let logging = config.logging.clone();
         let mut writer = tokio::spawn(async move {
-            let mut capture = capture;
-            while let Some(chunk) = rx.recv().await {
-                capture.ingest(&chunk);
-            }
-            capture.finish()
+            capture_stream(&mut rx, reporter, logging, secret_values).await
         });
 
         let timeout = Duration::from_secs(config.executor.timeout_seconds.max(1));
@@ -705,7 +734,7 @@ impl Executor for CommandExecutor {
             let _ = (&mut stderr_reader).await;
             let captured = (&mut writer)
                 .await
-                .map_err(|e| FactoryError::user(format!("executor log capture failed: {e}")))?;
+                .map_err(|e| FactoryError::user(format!("executor log capture failed: {e}")))??;
             Ok::<_, FactoryError>((status, captured))
         };
         let mut outcome = match tokio::time::timeout(timeout, run).await {
@@ -733,9 +762,13 @@ impl Executor for CommandExecutor {
                 };
                 let _captured: CapturedOutput =
                     match tokio::time::timeout(Duration::from_secs(5), drain).await {
-                        Ok(Ok(captured)) => captured,
-                        Ok(Err(e)) => {
+                        Ok(Ok(Ok(captured))) => captured,
+                        Ok(Ok(Err(e))) => {
                             tracing::warn!("executor log capture failed on timeout: {e}");
+                            CapturedOutput::default()
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("executor log capture task failed on timeout: {e}");
                             CapturedOutput::default()
                         }
                         Err(_) => {
@@ -746,7 +779,7 @@ impl Executor for CommandExecutor {
                 ExecutionOutcome {
                     success: false,
                     timed_out: true,
-                    permission_denied: false,
+                    permission_denied: _captured.permission_denied,
                     exit_code: None,
                     output: format!(
                         "executor timed out after {}s; process group terminated",
@@ -782,10 +815,71 @@ impl Drop for PidFileGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl StreamKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            StreamKind::Stdout => "stdout",
+            StreamKind::Stderr => "stderr",
+        }
+    }
+}
+
+async fn capture_stream(
+    rx: &mut tokio::sync::mpsc::Receiver<(StreamKind, Vec<u8>)>,
+    reporter: Option<Arc<LogReporter>>,
+    logging: LoggingSection,
+    secrets: Vec<String>,
+) -> Result<CapturedOutput> {
+    match (logging.format, reporter) {
+        (LoggingFormat::OmpJson, Some(reporter)) => {
+            let mut adapter =
+                OmpAdapter::new(reporter, logging, secrets.iter().map(String::as_str));
+            while let Some((stream, bytes)) = rx.recv().await {
+                match stream {
+                    StreamKind::Stdout => adapter.feed_stdout(&bytes).await?,
+                    StreamKind::Stderr => adapter.feed_stderr(&bytes).await?,
+                }
+            }
+            adapter.finish().await
+        }
+        (_, reporter) => {
+            let mut preview = OutputPreview::new(secrets.iter().map(String::as_str));
+            while let Some((stream, bytes)) = rx.recv().await {
+                preview.feed(&bytes);
+                if let Some(reporter) = &reporter {
+                    reporter
+                        .stream(
+                            LogKind::GenericOutput,
+                            Some(stream.as_str()),
+                            &bytes,
+                        )
+                        .await?;
+                }
+            }
+            if let Some(reporter) = &reporter {
+                reporter
+                    .finish_stream(LogKind::GenericOutput, Some("stdout"))
+                    .await?;
+                reporter
+                    .finish_stream(LogKind::GenericOutput, Some("stderr"))
+                    .await?;
+            }
+            Ok(preview.finish())
+        }
+    }
+}
+
 /// Incrementally forward one child output stream into the capture channel.
 fn spawn_stream_reader<R>(
     reader: Option<R>,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    stream: StreamKind,
+    tx: tokio::sync::mpsc::Sender<(StreamKind, Vec<u8>)>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -799,7 +893,7 @@ where
             match reader.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).await.is_err() {
+                    if tx.send((stream, buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }
@@ -849,6 +943,7 @@ mod tests {
             permissions: PermissionSection {
                 allow: vec!["file_write".into(), "git_read".into()],
             },
+            logging: Default::default(),
         }
     }
 
@@ -1166,22 +1261,77 @@ mod tests {
         task_id: &str,
         config: ProjectConfig,
     ) -> Result<ExecutionOutcome> {
+        execute_with_task_log(executor, worktree, task_id, config, None).await
+    }
+
+    async fn execute_with_task_log(
+        executor: &CommandExecutor,
+        worktree: &Path,
+        task_id: &str,
+        config: ProjectConfig,
+        log: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
         executor
-            .execute(ExecutionRequest {
-                task_id: task_id.into(),
-                worktree: worktree.to_path_buf(),
-                specification: "spec".into(),
-                spec_path: worktree.join("spec.md"),
-                config,
-                attempt: 1,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Stateless,
-                    session_dir: worktree.join("session"),
-                    session_id: None,
+            .execute_logged(
+                ExecutionRequest {
+                    task_id: task_id.into(),
+                    worktree: worktree.to_path_buf(),
+                    specification: "spec".into(),
+                    spec_path: worktree.join("spec.md"),
+                    config,
+                    attempt: 1,
+                    max_attempts: 10,
+                    session: SessionRequest {
+                        mode: SessionMode::Stateless,
+                        session_dir: worktree.join("session"),
+                        session_id: None,
+                    },
                 },
-            })
+                log,
+            )
             .await
+    }
+
+    async fn test_reporter(tmp: &Path, task_id: &str) -> (crate::storage::Store, Arc<LogReporter>) {
+        let store = crate::storage::Store::open(&tmp.join("factory.db"))
+            .await
+            .unwrap();
+        let _ = store
+            .register_project("p", &tmp.to_string_lossy(), "p", "main")
+            .await;
+        let _ = store
+            .insert_task(&crate::storage::NewTask {
+                id: task_id.to_string(),
+                project_id: "p".to_string(),
+                title: "test".to_string(),
+                specification: "spec".to_string(),
+            })
+            .await;
+        let reporter = LogReporter::start(store.clone(), task_id).await.unwrap();
+        (store, reporter)
+    }
+
+    async fn generic_log_text(store: &crate::storage::Store, task_id: &str) -> String {
+        let events = store
+            .query_task_logs(
+                task_id,
+                &crate::log_event::LogQuery {
+                    after_seq: 0,
+                    attempt: None,
+                    kinds: Some(vec![LogKind::GenericOutput]),
+                    tail: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut out = String::new();
+        for event in events {
+            if let Some(text) = event.payload.get("text").and_then(|v| v.as_str()) {
+                out.push_str(text);
+            }
+        }
+        out
     }
 
     fn isolated_executor(tmp: &Path) -> CommandExecutor {
@@ -1350,16 +1500,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let mut config = test_executor_config(
             "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'",
         );
         config.permissions.allow.push("subprocess".into());
-        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
-            .await
-            .unwrap();
+        let outcome = execute_with_task_log(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            "TASK-001",
+            config,
+            Some(reporter.clone()),
+        )
+        .await
+        .unwrap();
         assert!(outcome.success, "output: {}", outcome.output);
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
-        assert_eq!(log, "out1\nerr1\nout2\n");
+        reporter.finish().await.unwrap();
+        assert_eq!(generic_log_text(&log_store, "TASK-001").await, "out1\nerr1\nout2\n");
     }
 
     #[tokio::test]
@@ -1367,15 +1524,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let mut config = test_executor_config(
             "printf 'HEAD-'; i=0; while [ $i -lt 1000 ]; do printf '0123456789'; i=$((i+1)); done; printf '%s' '-TAIL'",
         );
         config.permissions.allow.push("subprocess".into());
-        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
-            .await
-            .unwrap();
+        let outcome = execute_with_task_log(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            "TASK-001",
+            config,
+            Some(reporter.clone()),
+        )
+        .await
+        .unwrap();
         assert!(outcome.success, "outcome: {outcome:?}");
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        reporter.finish().await.unwrap();
+        let log = generic_log_text(&log_store, "TASK-001").await;
         assert_eq!(log.len(), 10010);
         assert!(log.starts_with("HEAD-"));
         assert!(log.ends_with("-TAIL"));
@@ -1389,18 +1554,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let outcome = execute_with(
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
+        let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
+            "TASK-001",
             test_executor_config("printf 'partial-fail'; exit 7"),
+            Some(reporter.clone()),
         )
         .await
         .unwrap();
         assert!(!outcome.success);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.exit_code, Some(7));
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
-        assert_eq!(log, "partial-fail");
+        reporter.finish().await.unwrap();
+        assert_eq!(generic_log_text(&log_store, "TASK-001").await, "partial-fail");
     }
 
     #[tokio::test]
@@ -1408,13 +1576,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let mut config = test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
         config.executor.timeout_seconds = 1;
         config.permissions.allow.push("subprocess".into());
         let started = std::time::Instant::now();
-        let outcome = execute_with(&isolated_executor(tmp.path()), &worktree, config)
-            .await
-            .unwrap();
+        let outcome = execute_with_task_log(
+            &isolated_executor(tmp.path()),
+            &worktree,
+            "TASK-001",
+            config,
+            Some(reporter.clone()),
+        )
+        .await
+        .unwrap();
         assert!(outcome.timed_out, "output: {}", outcome.output);
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, None);
@@ -1423,16 +1598,20 @@ mod tests {
             "executor timed out after 1s; process group terminated"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
-        assert_eq!(log, "partial-before-timeout\n");
+        reporter.finish().await.unwrap();
+        assert_eq!(
+            generic_log_text(&log_store, "TASK-001").await,
+            "partial-before-timeout\n"
+        );
     }
 
     #[tokio::test]
     async fn redacts_secret_split_across_stream_chunks() {
         let name = unique_secret_name("CHUNKED");
         let value = "chunked-secret-value";
-        let store = TestStore::new(&[(&name, value)]);
+        let secrets = TestStore::new(&[(&name, value)]);
         let tmp = tempfile::tempdir().unwrap();
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let machine_config = tmp.path().join("config.toml");
         std::fs::write(
             &machine_config,
@@ -1441,16 +1620,25 @@ mod tests {
         .unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let executor = CommandExecutor::with_machine_config(store, machine_config)
+        let executor = CommandExecutor::with_machine_config(secrets, machine_config)
             .with_task_logs_dir(tmp.path().join("task-logs"));
         let mut config = test_executor_config(
             "printf 'before chunked-'; sleep 0.1; printf 'secret-value after'",
         );
         config.permissions.allow.push("subprocess".into());
-        let outcome = execute_with(&executor, &worktree, config).await.unwrap();
+        let outcome = execute_with_task_log(
+            &executor,
+            &worktree,
+            "TASK-001",
+            config,
+            Some(reporter.clone()),
+        )
+        .await
+        .unwrap();
         assert!(outcome.success);
         assert_eq!(outcome.output, "before [REDACTED] after");
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
+        reporter.finish().await.unwrap();
+        let log = generic_log_text(&log_store, "TASK-001").await;
         assert_eq!(log, "before [REDACTED] after");
         assert!(!log.contains(value));
     }
@@ -1460,48 +1648,53 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let outcome = execute_with(
+        let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
+        let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
+            "TASK-001",
             test_executor_config("printf 'sandbox-exec: Operation not permitted\\n'"),
+            Some(reporter.clone()),
         )
         .await
         .unwrap();
         assert!(outcome.permission_denied);
-        let log = std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap();
-        assert!(log.contains("Operation not permitted"));
+        reporter.finish().await.unwrap();
+        assert!(generic_log_text(&log_store, "TASK-001")
+            .await
+            .contains("Operation not permitted"));
     }
 
     #[tokio::test]
-    async fn distinct_tasks_have_distinct_log_files() {
+    async fn distinct_tasks_have_distinct_log_events() {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let executor = isolated_executor(tmp.path());
-        execute_with_task(
+        let (log_store, reporter_one) = test_reporter(tmp.path(), "TASK-001").await;
+        let (_, reporter_two) = test_reporter(tmp.path(), "TASK-002").await;
+        execute_with_task_log(
             &executor,
             &worktree,
             "TASK-001",
             test_executor_config("printf one"),
+            Some(reporter_one.clone()),
         )
         .await
         .unwrap();
-        execute_with_task(
+        execute_with_task_log(
             &executor,
             &worktree,
             "TASK-002",
             test_executor_config("printf two"),
+            Some(reporter_two.clone()),
         )
         .await
         .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(tmp.path().join("task-logs/TASK-001.log")).unwrap(),
-            "one"
-        );
-        assert_eq!(
-            std::fs::read_to_string(tmp.path().join("task-logs/TASK-002.log")).unwrap(),
-            "two"
-        );
+        reporter_one.finish().await.unwrap();
+        reporter_two.finish().await.unwrap();
+        assert_eq!(generic_log_text(&log_store, "TASK-001").await, "one");
+        assert_eq!(generic_log_text(&log_store, "TASK-002").await, "two");
     }
 
     #[test]
