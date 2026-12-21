@@ -139,14 +139,18 @@ oldest queued tasks and executes them end to end, up to
 `[worker] max_concurrent_tasks` at the same time
 (`$FACTORY_HOME/config.toml`, default 1, positive integers only; the limit
 is read once at startup, changes apply on restart, an invalid value fails
-startup with exit code 2). Slots fill in FIFO order and the limit is shared
-across all projects; each task keeps its own branch, worktree and session
-directory. Idle polls are a single DB query. `Ctrl-C` or SIGTERM stops it:
-no new tasks are claimed, every active executor process group and its
-descendants is terminated. A task interrupted mid-run is reconciled to
-`interrupted` by the next worker start. Foreground operation does not
-require a service manager (on Linux it works without a systemd user
-manager).
+startup with exit code 2 while runtime operations like secret resolution
+and notifications keep working from the same file). Slots fill in FIFO
+order and the limit is shared across all projects; each task keeps its own
+branch, worktree and session directory. One slot is held for the whole
+pipeline (workspace, executor, validation, repairs, finalization),
+independent of the executor's own LLM/provider capacity. Idle polls are a
+single DB query. `Ctrl-C` or SIGTERM stops it: no new tasks are claimed,
+every active executor process group and its descendants is terminated. A
+task that was still queued stays queued; a task interrupted mid-run is
+reconciled to `interrupted` by the next worker start. Foreground operation
+does not require a service manager (on Linux it works without a systemd
+user manager).
 
 ### `factory mcp`
 

@@ -1670,3 +1670,406 @@ async fn worker_shutdown_terminates_all_active_executor_groups() {
         assert_eq!(task.outcome.as_deref(), Some("interrupted"));
     }
 }
+
+#[tokio::test]
+async fn worker_shutdown_during_claim_leaves_no_spawned_pipeline() {
+    let case = setup(1, &[], "").await;
+    let first = submit(&case, "R6a", "# Spec\nWork.\n").await;
+    let second = submit(&case, "R6b", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 1);
+    executor.wait_for_calls(1).await;
+
+    // Free the only slot; the claim for the second task then sleeps 200 ms.
+    // Shutdown arrives inside that window, so the claim commits but no
+    // pipeline spawns: the row stays running and the next start reconciles
+    // it as interrupted instead of stranding it.
+    case.store.slow_next_claims(1);
+    executor.release_all();
+    wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
+    // Yield so the worker starts the delayed claim for the second task;
+    // the shutdown signal then arrives while that claim is in flight.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    assert_eq!(executor.calls(), vec![first.id.clone()], "claimed-during-shutdown task ran");
+    assert_eq!(case.store.get_task(&second.id).await.unwrap().unwrap().state, TaskState::Running);
+
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(interrupted.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![second.id.as_str()]);
+    let recovered = case.store.get_task(&second.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&recovered), "failed");
+    assert_eq!(recovered.outcome.as_deref(), Some("interrupted"));
+}
+
+#[tokio::test]
+async fn worker_shutdown_before_claim_leaves_tasks_queued() {
+    let case = setup(1, &[], "").await;
+    let first = submit(&case, "R6c", "# Spec\nWork.\n").await;
+    let second = submit(&case, "R6d", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 1);
+    executor.wait_for_calls(1).await;
+
+    // No claim in flight: shutdown aborts the active pipeline (row stays
+    // running for the next start) and leaves the queued task untouched.
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    assert_eq!(executor.calls(), vec![first.id.clone()]);
+    assert_eq!(case.store.get_task(&first.id).await.unwrap().unwrap().state, TaskState::Running);
+    assert_eq!(case.store.get_task(&second.id).await.unwrap().unwrap().state, TaskState::Queued);
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(interrupted.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![first.id.as_str()]);
+}
+
+/// A24/R6: shutdown while several slots are still free. Both claims sleep
+/// 200 ms; the signal is sent after the first claim commits, so it arrives
+/// while the second claim is in flight and two slots are still free. The
+/// in-flight claim commits but starts no pipeline, and no third claim is
+/// attempted.
+#[tokio::test]
+async fn worker_shutdown_during_slot_filling_stops_further_claims() {
+    let case = setup(1, &[], "").await;
+    let first = submit(&case, "A24a", "# Spec\nWork.\n").await;
+    let second = submit(&case, "A24b", "# Spec\nWork.\n").await;
+    let third = submit(&case, "A24c", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| true, succeed);
+
+    case.store.slow_next_claims(2);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 3);
+    wait_for_state(&case.store, &first.id, TaskState::Running).await;
+    // The first claim committed ~200 ms ago; the second claim is inside its
+    // 200 ms sleep, so the signal arrives mid-fill with free slots left.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(()).unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    // The task claimed inside the shutdown window never started a pipeline
+    // (at most the pre-shutdown task reached the executor), and the third
+    // was never claimed at all.
+    assert!(
+        executor.calls().len() <= 1,
+        "slot filling started a pipeline after shutdown: {:?}",
+        executor.calls()
+    );
+    assert_eq!(
+        case.store.get_task(&second.id).await.unwrap().unwrap().state,
+        TaskState::Running
+    );
+    assert_eq!(
+        case.store.get_task(&third.id).await.unwrap().unwrap().state,
+        TaskState::Queued
+    );
+
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(
+        interrupted.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec![first.id.as_str(), second.id.as_str()]
+    );
+    for id in [&first.id, &second.id] {
+        let task = case.store.get_task(id).await.unwrap().unwrap();
+        assert_eq!(display_state(&task), "failed");
+        assert_eq!(task.outcome.as_deref(), Some("interrupted"));
+    }
+    assert_eq!(
+        case.store.get_task(&third.id).await.unwrap().unwrap().state,
+        TaskState::Queued,
+        "unclaimed task must survive reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn worker_executor_panic_isolated_from_siblings() {
+    let case = setup(1, &[], "").await;
+    let panicking = submit(&case, "P1", "# Spec\nWork.\n").await;
+    let sibling = submit(&case, "P2", "# Spec\nWork.\n").await;
+    let panicking_id = panicking.id.clone();
+    let hold_id = panicking.id.clone();
+    let executor = ProbeExecutor::new(
+        move |req| req.task_id != hold_id,
+        move |req| {
+            if req.task_id == panicking_id {
+                panic!("executor exploded for {}", req.task_id);
+            }
+            succeed(req)
+        },
+    );
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+
+    wait_for_state(&case.store, &panicking.id, TaskState::Terminal).await;
+    let dead = case.store.get_task(&panicking.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&dead), "failed");
+    assert_eq!(dead.outcome.as_deref(), Some("ERROR"));
+    assert_eq!(dead.failure_stage, Some(Stage::Execution));
+    assert!(
+        dead.failure_detail.as_deref().is_some_and(|d| d.contains("pipeline panicked")),
+        "panic detail missing: {:?}",
+        dead.failure_detail
+    );
+    assert!(!handle.is_finished(), "worker loop died with the panicked pipeline");
+
+    // The panicked slot is refilled with the next queued task while the
+    // sibling keeps executing.
+    let next = submit(&case, "P3", "# Spec\nWork.\n").await;
+    executor.wait_for_calls(3).await;
+    assert!(executor.calls().contains(&next.id), "panicked slot stayed unused");
+    assert_eq!(case.store.get_task(&sibling.id).await.unwrap().unwrap().state, TaskState::Running);
+
+    executor.release_all();
+    wait_for_state(&case.store, &next.id, TaskState::Terminal).await;
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_transient_claim_failure_keeps_loop_and_siblings() {
+    let case = setup(1, &[], "").await;
+    let held = submit(&case, "C1", "# Spec\nWork.\n").await;
+    let held_id = held.id.clone();
+    let executor = ProbeExecutor::new(move |req| req.task_id == held_id, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+    executor.wait_for_calls(1).await;
+
+    case.store.fail_next_claims(2);
+    let next = submit(&case, "C2", "# Spec\nWork.\n").await;
+    executor.wait_for_calls(2).await;
+    assert!(!handle.is_finished(), "worker loop died on a transient claim error");
+    assert_eq!(executor.calls(), vec![held.id.clone(), next.id.clone()], "queue order changed");
+    assert_eq!(case.store.get_task(&held.id).await.unwrap().unwrap().state, TaskState::Running);
+
+    executor.release_all();
+    wait_for_state(&case.store, &next.id, TaskState::Terminal).await;
+    assert_eq!(executor.calls().len(), 2, "duplicate execution after retry");
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_validation_occupies_slot_until_finished() {
+    let config = build_config(1, &["sleep 0.4"], 10, None, "", "printf 'work\\n' > work.txt");
+    let case = setup_with_config(&config, &[]).await;
+    let first = submit(&case, "V1", "# Spec\nWork.\n").await;
+    let second = submit(&case, "V2", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| false, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 1);
+
+    executor.wait_for_calls(1).await;
+    // The validation command runs to completion inside the same slot: the
+    // second task must not start while the first is validating.
+    let started = std::time::Instant::now();
+    loop {
+        let task = case.store.get_task(&first.id).await.unwrap().unwrap();
+        if task.state == TaskState::Validating {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "first task never reached validating: {:?}",
+            task.state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(case.store.get_task(&second.id).await.unwrap().unwrap().state, TaskState::Queued);
+    assert_eq!(executor.calls(), vec![first.id.clone()]);
+
+    wait_for_state(&case.store, &second.id, TaskState::Terminal).await;
+    assert_eq!(executor.calls().len(), 2);
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_concurrent_repairs_keep_session_and_feedback_isolated() {
+    let config = build_config(
+        2,
+        &["test -f fixed.txt"],
+        10,
+        None,
+        "mode = \"persistent\"\nstart_args = \"--start\"\nresume_args = \"--resume\"",
+        "unused-agent",
+    );
+    let case = setup_with_config(&config, &[]).await;
+    let first = submit(&case, "R13a", "# Spec\nFirst requirements.\n").await;
+    let second = submit(&case, "R13b", "# Spec\nSecond requirements.\n").await;
+    let first_id = first.id.clone();
+    let executor = ScriptedExecutor::new(move |req| {
+        if req.attempt == 1 {
+            assert_eq!(req.session.session_id, None, "first attempt must start a session");
+            std::fs::write(req.worktree.join(format!("{}.v1.txt", req.task_id)), "v1").unwrap();
+            return Ok(ok(Some(format!("session-{}", req.task_id))));
+        }
+        // Repair resumes this task's own session with this task's feedback.
+        assert_eq!(
+            req.session.session_id.as_deref(),
+            Some(format!("session-{}", req.task_id).as_str())
+        );
+        let own = if req.task_id == first_id { "First" } else { "Second" };
+        assert!(req.specification.contains(own), "repair feedback crossed tasks");
+        assert!(
+            req.specification.contains("test -f fixed.txt"),
+            "repair lost validation feedback"
+        );
+        std::fs::write(req.worktree.join("fixed.txt"), "ok").unwrap();
+        Ok(ok(Some(format!("session-{}", req.task_id))))
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 2;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+
+    wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
+    wait_for_state(&case.store, &second.id, TaskState::Terminal).await;
+    for t in [&first, &second] {
+        let done = case.store.get_task(&t.id).await.unwrap().unwrap();
+        assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+        assert_eq!(done.attempts_used, 2);
+        assert_eq!(done.session_id.as_deref(), Some(format!("session-{}", t.id).as_str()));
+        // Every attempt of this task recorded its own conversation id.
+        let attempts = case.store.task_attempts(&t.id).await.unwrap();
+        assert_eq!(attempts.len(), 2);
+        for a in &attempts {
+            assert_eq!(
+                a.session_id.as_deref(),
+                Some(format!("session-{}", t.id).as_str()),
+                "attempt {} of {} lost its own session",
+                a.attempt_number,
+                t.id
+            );
+        }
+    }
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 4);
+    // First attempts open a session (nothing to resume yet); each repair
+    // resumes exactly its own task's conversation.
+    for call in &calls {
+        let expected = if call.attempt == 1 {
+            None
+        } else {
+            Some(format!("session-{}", call.task_id))
+        };
+        assert_eq!(
+            call.session_id.as_deref(),
+            expected.as_deref(),
+            "unexpected session on {} attempt {}: {:?}",
+            call.task_id,
+            call.attempt,
+            call.session_id
+        );
+    }
+    let session_dirs: std::collections::HashSet<PathBuf> =
+        calls.iter().map(|c| c.session_dir.clone()).collect();
+    assert_eq!(session_dirs.len(), 2, "concurrent repairs shared a session directory");
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_stateless_repairs_keep_requirements_isolated() {
+    let config = build_config(2, &["test -f fixed.txt"], 10, None, "mode = \"stateless\"", "unused-agent");
+    let case = setup_with_config(&config, &[]).await;
+    let first = submit(&case, "R13c", "# Spec\nAlpha requirements.\n").await;
+    let second = submit(&case, "R13d", "# Spec\nBeta requirements.\n").await;
+    let executor = ScriptedExecutor::new(|req| {
+        assert_eq!(req.session.session_id, None, "stateless repairs must not carry a session");
+        if req.attempt == 1 {
+            std::fs::write(req.worktree.join(format!("{}.v1.txt", req.task_id)), "v1").unwrap();
+        } else {
+            let own = if req.task_id == "TASK-001" { "Alpha" } else { "Beta" };
+            let other = if req.task_id == "TASK-001" { "Beta" } else { "Alpha" };
+            assert!(req.specification.contains(own), "requirements crossed tasks");
+            assert!(!req.specification.contains(other), "foreign requirements leaked");
+            std::fs::write(req.worktree.join("fixed.txt"), "ok").unwrap();
+        }
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 2;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+
+    wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
+    wait_for_state(&case.store, &second.id, TaskState::Terminal).await;
+    assert_eq!(executor.calls().len(), 4);
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_simultaneous_completions_refill_once_each_fifo() {
+    let case = setup(1, &[], "").await;
+    let mut first_wave = Vec::new();
+    for i in 1..=2 {
+        first_wave.push(submit(&case, &format!("Q{i}"), "# Spec\nWork.\n").await);
+    }
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+    executor.wait_for_calls(2).await;
+    for t in &first_wave {
+        wait_for_state(&case.store, &t.id, TaskState::Running).await;
+    }
+    let third = submit(&case, "Q3", "# Spec\nWork.\n").await;
+    let fourth = submit(&case, "Q4", "# Spec\nWork.\n").await;
+
+    // Both slots free at the same instant (single release wakes both).
+    executor.release_all();
+    wait_for_state(&case.store, &third.id, TaskState::Terminal).await;
+    wait_for_state(&case.store, &fourth.id, TaskState::Terminal).await;
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 4, "duplicate or missing execution");
+    let unique: std::collections::HashSet<&String> = calls.iter().collect();
+    assert_eq!(unique.len(), 4, "task executed twice: {calls:?}");
+    // (Second-wave calls are not blocked, so no peak-overlap claim here;
+    // the guarantee is one execution per task and FIFO refill.)
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_panic_and_claim_failure_recover_queue_order() {
+    let case = setup(1, &[], "").await;
+    let first = submit(&case, "Z1", "# Spec\nWork.\n").await;
+    let panicking = submit(&case, "Z2", "# Spec\nWork.\n").await;
+    let panicking_id = panicking.id.clone();
+    let hold_id = panicking.id.clone();
+    let executor = ProbeExecutor::new(
+        move |req| req.task_id != hold_id,
+        move |req| {
+            if req.task_id == panicking_id {
+                panic!("executor exploded");
+            }
+            succeed(req)
+        },
+    );
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+    executor.wait_for_calls(2).await;
+    case.store.fail_next_claims(2);
+    let last = submit(&case, "Z3", "# Spec\nWork.\n").await;
+    executor.wait_for_calls(3).await;
+    assert_eq!(executor.calls()[2], last.id, "queue resumed out of order");
+    executor.release_all();
+    wait_for_state(&case.store, &last.id, TaskState::Terminal).await;
+    wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
+    let dead = case.store.get_task(&panicking.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&dead), "failed");
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

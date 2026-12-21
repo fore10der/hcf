@@ -273,7 +273,9 @@ max_concurrent_tasks = 1
 `max_concurrent_tasks` (default 1) caps how many tasks the worker executes
 at the same time across all projects; positive integers only, read at
 worker startup, changes apply on restart (restart the service after
-editing).
+editing). An invalid value fails worker startup (exit 2); secret
+resolution and notifications keep working from the same file until it is
+fixed.
 
 Store, verify and rotate:
 

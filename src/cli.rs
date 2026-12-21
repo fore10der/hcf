@@ -919,6 +919,14 @@ async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
 }
 
 async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {
+    // Install the shutdown signal handlers before any startup I/O: SQLite
+    // open, migrations and configuration loading can take longer than a
+    // caller's startup window, and a SIGTERM that arrives before tokio owns
+    // the disposition would kill the process with the default action
+    // (signal 15) instead of a clean exit.
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    spawn_shutdown_listener(tx.clone(), tokio::signal::unix::SignalKind::terminate());
+    spawn_shutdown_listener(tx.clone(), tokio::signal::unix::SignalKind::interrupt());
     init_tracing();
     let store = open_store().await?;
     let orchestrator =
@@ -929,29 +937,41 @@ async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {
     let mut worker = Worker::new(orchestrator);
     worker.poll_interval = std::time::Duration::from_secs(poll_seconds.max(1));
     worker.max_concurrent_tasks = machine.worker.max_concurrent_tasks;
-    // Graceful shutdown on SIGTERM/SIGINT (service stop sends SIGTERM).
-    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
-    let term_tx = tx.clone();
-    tokio::spawn(async move {
-        loop {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut sig) => {
-                    sig.recv().await;
-                    let _ = term_tx.send(());
-                    break;
-                }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
-            }
-        }
-    });
-    let int_tx = tx.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = int_tx.send(());
-        }
-    });
     worker.run(rx).await?;
     Ok(exit_ok())
+}
+
+/// Register `kind` synchronously — tokio installs the OS handler inside
+/// `signal()` — then forward the first delivery to the shutdown broadcast.
+/// If registration fails, retry once per second until it succeeds.
+fn spawn_shutdown_listener(
+    tx: tokio::sync::broadcast::Sender<()>,
+    kind: tokio::signal::unix::SignalKind,
+) {
+    match tokio::signal::unix::signal(kind) {
+        Ok(mut sig) => {
+            tokio::spawn(async move {
+                sig.recv().await;
+                let _ = tx.send(());
+            });
+        }
+        Err(_) => {
+            tokio::spawn(async move {
+                loop {
+                    match tokio::signal::unix::signal(kind) {
+                        Ok(mut sig) => {
+                            sig.recv().await;
+                            let _ = tx.send(());
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
 }
 
 async fn cmd_mcp() -> Result<std::process::ExitCode> {
@@ -1042,7 +1062,9 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             println!("secret '{name}' stored in native credential storage");
         }
         SecretsAction::List => {
-            let config = MachineConfig::load()?;
+            // Runtime consumer: an invalid startup-only [worker] value must
+            // not hide the allowlist (R10).
+            let config = MachineConfig::load_runtime()?;
             let names = config.unique_names();
             if names.is_empty() {
                 println!(

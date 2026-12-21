@@ -138,23 +138,45 @@ impl MachineConfig {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(e) => {
-                return Err(FactoryError::InvalidConfig {
-                    path: path.display().to_string(),
-                    message: e.to_string(),
-                });
-            }
-        };
-        let cfg: MachineConfig =
-            toml::from_str(&text).map_err(|e| FactoryError::InvalidConfig {
+        let cfg: MachineConfig = match read_config_text(path)? {
+            Some(text) => toml::from_str(&text).map_err(|e| FactoryError::InvalidConfig {
                 path: path.display().to_string(),
                 message: e.to_string(),
-            })?;
+            })?,
+            None => return Ok(Self::default()),
+        };
+        cfg.validate(path)?;
+        Ok(cfg)
+    }
+
+    /// Load the machine configuration for *runtime* consumers (secret
+    /// resolution, notifications, redaction). The startup-only `[worker]`
+    /// section is dropped before parsing so a concurrency value edited while
+    /// the worker runs cannot fail unrelated operations (R10); strict
+    /// validation of `[worker]` stays on `load()` at worker startup.
+    /// Unknown fields in every other section are still rejected.
+    pub fn load_runtime() -> Result<Self> {
+        Self::load_runtime_from(&paths::machine_config_path()?)
+    }
+
+    pub fn load_runtime_from(path: &Path) -> Result<Self> {
+        let cfg: MachineConfig = match read_config_text(path)? {
+            Some(text) => {
+                // `toml::Table` parses a whole document (`[worker]` tables);
+                // `toml::Value::from_str` parses only an inline value.
+                let mut document: toml::Table =
+                    text.parse().map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
+                        path: path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                document.remove("worker");
+                document.try_into().map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                })?
+            }
+            None => return Ok(Self::default()),
+        };
         cfg.validate(path)?;
         Ok(cfg)
     }
@@ -187,6 +209,17 @@ impl MachineConfig {
             .filter(|name| seen.insert(name.as_str()))
             .cloned()
             .collect()
+    }
+}
+
+fn read_config_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(FactoryError::InvalidConfig {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        }),
     }
 }
 
@@ -532,6 +565,59 @@ mod tests {
         std::fs::write(&path, "[worker]\nparallel = 2\n").unwrap();
         assert!(matches!(
             MachineConfig::load_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn runtime_load_ignores_invalid_worker_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        // Valid TOML, invalid concurrency values: startup refuses, runtime
+        // consumers keep working with the default.
+        for value in ["0", "-1", "3.5", "\"3\""] {
+            std::fs::write(&path, &format!("[worker]\nmax_concurrent_tasks = {value}\n")).unwrap();
+            assert!(
+                matches!(
+                    MachineConfig::load_from(&path),
+                    Err(FactoryError::InvalidConfig { .. })
+                ),
+                "startup load must still reject {value}"
+            );
+            let runtime = MachineConfig::load_runtime_from(&path)
+                .unwrap_or_else(|e| panic!("runtime load must accept {value}: {e}"));
+            assert_eq!(runtime.worker.max_concurrent_tasks, 1);
+        }
+        // A syntactically broken file is still a configuration error for
+        // every consumer.
+        std::fs::write(&path, "[worker]\nmax_concurrent_tasks = nope\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_runtime_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn runtime_load_keeps_strict_validation_outside_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[secrets]\ninject = [\"TYPESAFE_API_KEY\"]\n\n[notifications.telegram]\nenabled = true\nchat_id = \"42\"\n",
+        )
+        .unwrap();
+        let runtime = MachineConfig::load_runtime_from(&path).unwrap();
+        assert_eq!(runtime.unique_names(), vec!["TYPESAFE_API_KEY"]);
+        assert!(runtime.notifications.telegram.enabled);
+        assert_eq!(runtime.notifications.telegram.chat_id.as_deref(), Some("42"));
+        std::fs::write(&path, "[notifications.telegram]\nenabled = true\nchat_is = \"42\"\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_runtime_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+        std::fs::write(&path, "[secrets]\ninject = [\"A=B\"]\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_runtime_from(&path),
             Err(FactoryError::InvalidConfig { .. })
         ));
     }

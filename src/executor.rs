@@ -317,8 +317,8 @@ impl CommandExecutor {
     /// before spawn. Never consults the inherited environment or project config.
     fn resolve_secrets(&self) -> Result<Vec<(String, String)>> {
         let config = match &self.machine_config_path {
-            Some(path) => MachineConfig::load_from(path)?,
-            None => MachineConfig::load()?,
+            Some(path) => MachineConfig::load_runtime_from(path)?,
+            None => MachineConfig::load_runtime()?,
         };
         if config.secrets.inject.is_empty() {
             return Ok(Vec::new());

@@ -687,3 +687,79 @@ allow = ["file_write", "network"]
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn worker_startup_rejects_invalid_max_concurrent_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "[worker]\nmax_concurrent_tasks = 0\n").unwrap();
+
+    let out = factory(&home, tmp.path(), &["worker", "--poll-seconds", "1"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("worker.max_concurrent_tasks"), "{stderr}");
+
+    // Runtime consumers keep working with the same file (R10).
+    let out = factory(&home, tmp.path(), &["secrets", "list"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_startup_accepts_valid_limit_and_stops_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "[worker]\nmax_concurrent_tasks = 2\n").unwrap();
+
+    let log_path = tmp.path().join("worker.log");
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["worker", "--poll-seconds", "1"])
+        .current_dir(tmp.path())
+        .env("FACTORY_HOME", &home)
+        .env_remove("FACTORY_SANDBOX")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&log_path).unwrap()))
+        .spawn()
+        .unwrap();
+    // Readiness barrier: signal only once the worker has installed its
+    // handlers and logged startup. A fixed sleep cannot work here — on a
+    // loaded runner the child may still be starting, where SIGTERM has the
+    // default disposition and kills it before any handler exists.
+    let started = Instant::now();
+    let startup_log = loop {
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if text.contains("worker started") {
+            break text;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "worker never reported startup: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        startup_log.contains("max 2 concurrent task(s)"),
+        "valid limit was not applied: {startup_log}"
+    );
+    assert!(worker.try_wait().unwrap().is_none(), "worker exited despite valid limit");
+    assert_eq!(
+        unsafe { libc::kill(worker.id() as i32, libc::SIGTERM) },
+        0,
+        "cannot signal foreground worker"
+    );
+    let stopped = Instant::now();
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
+        if stopped.elapsed() > Duration::from_secs(10) {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("foreground worker did not stop after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "foreground worker failed: {status}");
+}

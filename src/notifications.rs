@@ -353,8 +353,8 @@ impl Dispatcher {
     /// Process all currently due notifications once.
     pub async fn tick(&mut self) -> Result<()> {
         let loaded = match &self.config_path {
-            Some(path) => MachineConfig::load_from(path),
-            None => MachineConfig::load(),
+            Some(path) => MachineConfig::load_runtime_from(path),
+            None => MachineConfig::load_runtime(),
         };
         let config = match loaded {
             Ok(config) => config,
@@ -507,7 +507,7 @@ pub async fn run_test_notification(
     credentials: &dyn CredentialStore,
     sender: &dyn TelegramSender,
 ) -> Result<String> {
-    let config = MachineConfig::load()?;
+    let config = MachineConfig::load_runtime()?;
     run_test_notification_with_config(&config, credentials, sender).await
 }
 

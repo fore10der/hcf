@@ -191,7 +191,10 @@ max_concurrent_tasks = 2
 
 Default 1 (strictly sequential); positive integers only; the value is read
 once at worker startup, so changes apply on the next restart and an invalid
-value fails startup (exit 2).
+value fails startup (exit 2) without affecting runtime operations like
+secret resolution or notifications. One slot is held for the whole pipeline
+(workspace, executor, validation, repairs, finalization) and the limit is
+shared across all projects.
 Platform guides cover service logs, foreground behavior, optional lingering
 on Linux and troubleshooting.
 

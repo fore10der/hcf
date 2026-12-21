@@ -141,6 +141,12 @@ pub struct NotificationRecord {
 pub struct Store {
     pool: SqlitePool,
     machine_config_path: Option<PathBuf>,
+    /// Test seam: when positive, the next N `claim_next_task` calls fail
+    /// with a transient storage error before touching the database (R9).
+    fail_claims: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// Test seam: when positive, the next N `claim_next_task` calls sleep
+    /// first, so shutdown can arrive while a claim is in flight (R6).
+    slow_claims: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 const MIGRATION_V1: &str = r#"
@@ -269,6 +275,8 @@ impl Store {
         let store = Store {
             pool,
             machine_config_path: None,
+            fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         };
         store.migrate().await?;
         Ok(store)
@@ -572,6 +580,12 @@ impl Store {
     /// The single UPDATE ... WHERE state='queued' statement is the atomic
     /// claim: concurrent pollers cannot both move the same row out of queued.
     pub async fn claim_next_task(&self) -> Result<Option<TaskRecord>> {
+        if self.take_claim_failure() {
+            return Err(FactoryError::Db(sqlx::Error::PoolClosed));
+        }
+        if self.take_claim_slowdown() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
@@ -612,6 +626,40 @@ impl Store {
         rec.state = TaskState::Running;
         rec.started_at = Some(at);
         Ok(Some(rec))
+    }
+
+    /// Make the next `count` `claim_next_task` calls fail with a transient
+    /// storage error (test-only seam for R9 regression coverage).
+    pub fn fail_next_claims(&self, count: i64) {
+        self.fail_claims
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_claim_failure(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let remaining = self.fail_claims.load(Ordering::SeqCst);
+        remaining > 0
+            && self
+                .fail_claims
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    /// Make the next `count` `claim_next_task` calls sleep 200 ms before
+    /// touching the database (test-only seam for in-flight-claim shutdown).
+    pub fn slow_next_claims(&self, count: i64) {
+        self.slow_claims
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_claim_slowdown(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let remaining = self.slow_claims.load(Ordering::SeqCst);
+        remaining > 0
+            && self
+                .slow_claims
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
     }
 
     /// Transition a task state, validating against the R19 table.
@@ -1486,8 +1534,8 @@ impl Store {
     /// before migration. Missing credential storage never blocks migration.
     fn resolve_redaction_secrets(&self) -> Vec<String> {
         let config = match self.machine_config_path.as_deref() {
-            Some(path) => crate::secrets::MachineConfig::load_from(path),
-            None => crate::secrets::MachineConfig::load(),
+            Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
+            None => crate::secrets::MachineConfig::load_runtime(),
         };
         let Ok(config) = config else {
             return Vec::new();
@@ -1516,8 +1564,8 @@ impl Store {
         event: &str,
     ) -> Result<()> {
         let loaded = match config_path {
-            Some(path) => crate::secrets::MachineConfig::load_from(path),
-            None => crate::secrets::MachineConfig::load(),
+            Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
+            None => crate::secrets::MachineConfig::load_runtime(),
         };
         let config = match loaded {
             Ok(config) => config,
@@ -1612,8 +1660,8 @@ impl Store {
     /// flag; delivery failures never propagate to the caller.
     pub async fn enqueue_alert(&self, task_id: &str, event: &str, message: &str) -> Result<()> {
         let loaded = match self.machine_config_path.as_deref() {
-            Some(path) => crate::secrets::MachineConfig::load_from(path),
-            None => crate::secrets::MachineConfig::load(),
+            Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
+            None => crate::secrets::MachineConfig::load_runtime(),
         };
         let config = loaded.unwrap_or_default();
         if !config.notifications.telegram.enabled {

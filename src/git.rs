@@ -18,11 +18,24 @@ impl Default for Git {
     }
 }
 
+/// Lock-contention retry schedule (R11): at most `LOCK_RETRY_ATTEMPTS`
+/// invocations, waiting `LOCK_RETRY_BASE_DELAY` and then twice that between
+/// them. Git lock files are held for milliseconds, so a short bounded window
+/// clears genuine contention without pinning a concurrency slot; contention
+/// that outlasts the window is a real failure and propagates.
+const LOCK_RETRY_ATTEMPTS: usize = 3;
+const LOCK_RETRY_BASE_DELAY: Duration = Duration::from_millis(25);
+
 impl Git {
     pub fn new() -> Self {
         Self {
             bin: std::env::var("FACTORY_GIT").unwrap_or_else(|_| "git".to_string()),
         }
+    }
+
+    /// Use an explicit Git binary (tests inject a scripted fake through it).
+    pub fn with_bin(bin: impl Into<String>) -> Self {
+        Self { bin: bin.into() }
     }
 
     async fn run(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
@@ -51,10 +64,12 @@ impl Git {
     /// Git lock file. Concurrent tasks on the same repository share refs and
     /// worktree metadata, so short-lived `*.lock` races are expected.
     async fn run_shared(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
-        let mut delay = Duration::from_millis(100);
+        let mut attempts = 0usize;
+        let mut delay = LOCK_RETRY_BASE_DELAY;
         loop {
+            attempts += 1;
             match self.run(dir, args).await {
-                Err(e) if Self::is_lock_contention(&e) && delay < Duration::from_millis(400) => {
+                Err(e) if attempts < LOCK_RETRY_ATTEMPTS && Self::is_lock_contention(&e) => {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
@@ -63,9 +78,20 @@ impl Git {
         }
     }
 
-    /// True when a failed Git command reports lock-file contention.
+    /// True when a failed Git command reports lock-file contention (R11):
+    /// genuine lock diagnostics — `cannot lock ref ...`, `could not lock
+    /// config file ...`, `Unable to create '<path>.lock': File exists` —
+    /// not any diagnostic that merely mentions `lock` inside a branch name
+    /// or path (e.g. a branch called `blocked`).
     fn is_lock_contention(error: &FactoryError) -> bool {
-        matches!(error, FactoryError::Git { stderr, .. } if stderr.contains("lock"))
+        let FactoryError::Git { stderr, .. } = error else {
+            return false;
+        };
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("cannot lock")
+            || lower.contains("could not lock")
+            || (lower.contains(".lock")
+                && (lower.contains("file exists") || lower.contains("unable to create")))
     }
 
     /// Absolute path of the top-level of the repository containing `path`.
@@ -227,5 +253,117 @@ impl Git {
     pub async fn status_porcelain(&self, repo: &Path) -> Result<String> {
         self.run(Some(repo), &["status", "--porcelain", "--untracked-files=all"])
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_err(stderr: &str) -> FactoryError {
+        FactoryError::Git {
+            args: "branch task x".to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn real_lock_diagnostics_are_contention() {
+        for stderr in [
+            "fatal: cannot lock ref 'refs/heads/task': is at abc but expected def",
+            "Unable to create '/repo/.git/HEAD.lock': File exists.",
+            "unable to create '/repo/.git/worktrees/x/HEAD.lock': File exists",
+            "error: could not lock config file /repo/.git/config: File exists",
+            "fatal: Unable to create '/repo/.git/index.lock': File exists.",
+        ] {
+            assert!(Git::is_lock_contention(&git_err(stderr)), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn incidental_lock_substrings_are_not_contention() {
+        for stderr in [
+            "fatal: 'blocked' is not a valid branch name",
+            "fatal: not a git repository (or any of the parent directories): .git",
+            "error: pathspec 'clockwork' did not match any file(s)",
+            "fatal: cannot resolve 'unlock-me' as a branch",
+        ] {
+            assert!(!Git::is_lock_contention(&git_err(stderr)), "{stderr}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn scripted_git(dir: &std::path::Path, script: &str) -> Git {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-git.sh");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Git::with_bin(path.to_string_lossy().to_string())
+    }
+
+    /// First `fail_times` invocations report real lock contention, then the
+    /// command succeeds: `run_shared` must retry and return Ok.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_lock_contention_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("calls");
+        let git = scripted_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nc=$(cat \"{counter}\" 2>/dev/null || echo 0)\nc=$((c+1))\necho $c > \"{counter}\"\nif [ \"$c\" -le 2 ]; then\n  echo \"fatal: cannot lock ref 'refs/heads/task': is at abc but expected def\" >&2\n  exit 1\nfi\nexit 0\n",
+                counter = counter.display()
+            ),
+        );
+        git.run_shared(Some(tmp.path()), &["branch", "task", "abc"])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
+    }
+
+    /// Persistent contention retries are bounded (~3 attempts) and the
+    /// failure is propagated, not swallowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_lock_contention_is_bounded_and_propagated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("calls");
+        let git = scripted_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nc=$(cat \"{counter}\" 2>/dev/null || echo 0)\nc=$((c+1))\necho $c > \"{counter}\"\necho \"fatal: cannot lock ref 'refs/heads/task': is at abc but expected def\" >&2\nexit 1\n",
+                counter = counter.display()
+            ),
+        );
+        let started = std::time::Instant::now();
+        let err = git
+            .run_shared(Some(tmp.path()), &["branch", "task", "abc"])
+            .await
+            .unwrap_err();
+        assert!(Git::is_lock_contention(&err));
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
+    }
+
+    /// A non-contention failure whose message merely contains `lock`
+    /// (branch named `blocked`) must fail immediately without retries.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocked_branch_failure_is_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("calls");
+        let git = scripted_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nc=$(cat \"{counter}\" 2>/dev/null || echo 0)\nc=$((c+1))\necho $c > \"{counter}\"\necho \"fatal: 'blocked' is not a valid branch name\" >&2\nexit 1\n",
+                counter = counter.display()
+            ),
+        );
+        let err = git
+            .run_shared(Some(tmp.path()), &["branch", "blocked", "abc"])
+            .await
+            .unwrap_err();
+        assert!(!Git::is_lock_contention(&err));
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "1");
     }
 }
