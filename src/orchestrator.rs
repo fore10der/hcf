@@ -264,8 +264,9 @@ impl Orchestrator {
 
         // Workspace recovery shared by resume, retry, and repair attempts.
         // Serialized with owner lifecycle handoffs and stale execution
-        // cleanup through the per-task lock; never removes ambiguous,
-        // unregistered, wrong-branch or unreadable workspaces.
+        // cleanup through the per-task lock, which also waits for any live
+        // Git mutation process tree left by a dead worker; never removes
+        // ambiguous, unregistered, wrong-branch or unreadable workspaces.
         let prep_lock = TaskLock::acquire(&task.id)
             .await
             .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
@@ -399,11 +400,11 @@ impl Orchestrator {
                     }
                     // Ownership is established: expected path is absent and
                     // the registration is this task's expected worktree.
-                    self.git.prune_worktrees(repo).await.map_err(|e| {
+                    self.git.prune_worktrees(repo, &prep_lock).await.map_err(|e| {
                         stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
                     })?;
                     self.git
-                        .add_worktree(repo, &ws.worktree, &ws.branch)
+                        .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
                         .await
                         .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                     ws.base_rev = self
@@ -560,7 +561,7 @@ impl Orchestrator {
                 // evidence): recreate the workspace from it without creating
                 // a duplicate branch.
                 self.git
-                    .add_worktree(repo, &ws.worktree, &ws.branch)
+                    .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                 ws.base_rev = self
@@ -572,12 +573,12 @@ impl Orchestrator {
             } else {
                 let base_rev = self
                     .git
-                    .create_branch(repo, &ws.branch, &config.project.base_branch)
+                    .create_branch(repo, &ws.branch, &config.project.base_branch, &prep_lock)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                 ws.base_rev = base_rev;
                 self.git
-                    .add_worktree(repo, &ws.worktree, &ws.branch)
+                    .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                 fresh_branch = true;
@@ -1354,12 +1355,14 @@ impl Orchestrator {
         // Hold the per-task lock across the ownership check, commit, final
         // evidence and worktree cleanup so owner pause/resume/discard and a
         // newer execution serialize with this destructive workspace path.
-        let _lock = TaskLock::acquire(&task.id).await?;
+        // Lock acquisition also refuses transfer while an older Git
+        // mutation process tree still holds the per-task mutation witness.
+        let lock = TaskLock::acquire(&task.id).await?;
         if self.task_stopped(task).await? {
             return Ok(());
         }
         let message = format!("factory({}): {}", task.id, task.title);
-        let commit = match self.git.commit_all(&ws.worktree, &message).await {
+        let commit = match self.git.commit_all(&ws.worktree, &message, &lock).await {
             Ok(commit) => commit,
             Err(e) => {
                 let detail = e.to_string();
@@ -1481,7 +1484,7 @@ impl Orchestrator {
         })?;
         // Remove the worktree only after ownership-confirmed finalization so
         // a stale pipeline cannot delete a newer execution's workspace (R8).
-        if let Err(e) = self.git.remove_worktree(repo, &ws.worktree).await {
+        if let Err(e) = self.git.remove_worktree(repo, &ws.worktree, &lock).await {
             tracing::warn!("worktree removal failed for {}: {e}", task.id);
             let recorded = self
                 .store

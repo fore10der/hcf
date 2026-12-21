@@ -1275,7 +1275,10 @@ impl Store {
     ///
     /// Tasks left in running/validating by an interrupted worker are marked
     /// failed with an explicit interrupted-execution stage detail; they are
-    /// never silently completed or automatically re-queued.
+    /// never silently completed or automatically re-queued. Acquiring the
+    /// per-task lock also waits for any live Git mutation process tree from
+    /// the dead worker, so interrupted reconciliation cannot transfer
+    /// ownership while an old operation can still mutate Git resources.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<TaskRecord>> {
         // Recover tasks stranded in a result state without re-emitting their
         // result event, notification or a duplicate terminal transition (R5).

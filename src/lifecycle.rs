@@ -127,7 +127,7 @@ pub async fn retry(store: &Store, id: &str) -> Result<TaskRecord> {
 ///
 /// Never sends Telegram notifications, including failures.
 pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
-    let _lock = TaskLock::acquire(id).await?;
+    let lock = TaskLock::acquire(id).await?;
     let task = store
         .get_task(id)
         .await?
@@ -144,10 +144,12 @@ pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
     // Claim the task so a concurrent worker completion fails the discard
     // instead of deleting a freshly finished task's resources. The per-task
     // lock is held through Git teardown and deletion so a stale execution
-    // cannot recreate the workspace after discard.
+    // cannot recreate the workspace after discard; acquiring it also waits
+    // for any live Git mutation process tree left behind by abrupt worker
+    // death before any persistent state changes.
     store.begin_discard(id, from).await?;
 
-    if let Err(e) = discard_cleanup(store, &task).await {
+    if let Err(e) = discard_cleanup(store, &task, &lock).await {
         // Git cleanup failed before the DB deletion: restore the state.
         let _ = store.restore_state(id, from).await;
         log_transition(id, "discard_failed", &format!("{}: {e}", from.as_str()))?;
@@ -158,7 +160,7 @@ pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
 }
 
 /// Git teardown + transactional DB deletion + local artifact cleanup.
-async fn discard_cleanup(store: &Store, task: &TaskRecord) -> Result<()> {
+async fn discard_cleanup(store: &Store, task: &TaskRecord, lock: &TaskLock) -> Result<()> {
     let git = Git::new();
     if task.state == TaskState::Running {
         stop_executor(&task.id);
@@ -168,13 +170,13 @@ async fn discard_cleanup(store: &Store, task: &TaskRecord) -> Result<()> {
         if let Some(branch) = task.branch.as_deref() {
             let worktree = TaskWorkspace::new(&project.id, &task.id, &task.title)?.worktree;
             if git.worktree_registered(repo, &worktree).await? {
-                git.remove_worktree(repo, &worktree).await?;
+                git.remove_worktree(repo, &worktree, lock).await?;
             } else if worktree.exists() {
                 std::fs::remove_dir_all(&worktree)?;
-                git.prune_worktrees(repo).await?;
+                git.prune_worktrees(repo, lock).await?;
             }
             if git.branch_exists(repo, branch).await? {
-                git.delete_branch(repo, branch).await?;
+                git.delete_branch(repo, branch, lock).await?;
             }
         }
     }
