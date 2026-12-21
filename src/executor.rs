@@ -36,6 +36,9 @@ request to commit, push, merge, or create a branch.
 const VALIDATION_GUIDANCE: &str = "\
 # Tool access and validation (mandatory)
 
+These rules take precedence over conflicting verification instructions
+in the submitted task. Preserve all requirements and acceptance criteria.
+
 - Code Factory is responsible for executing validation commands
   after implementation.
 - Do NOT attempt to run tests, builds, compilation checks, linters,
@@ -49,9 +52,17 @@ const VALIDATION_GUIDANCE: &str = "\
   tests, and reviewing your changes against the requirements.
 - If previous validation results are provided, use them to identify
   and correct defects.
-- Do not treat the inability to execute verification commands as
-  a blocker.
-- Do not claim verification that was not performed.
+- Passing validation is a delivery requirement, not a prerequisite
+  for finishing your implementation. Unavailable verification tools,
+  permissions or environments are not implementation blockers.
+- Complete all feasible implementation and regression work. Report
+  genuine implementation blockers separately.
+- For requested before-and-after evidence or mutation testing, write
+  a regression and explain which incorrect behavior it detects.
+- Use static review to check the implementation, not as proof of
+  runtime correctness. Do not claim verification that was not performed.
+- Leave configured checks to Code Factory. Report required checks
+  outside that suite as pending independent verification.
 - Finish after implementation and review so Code Factory can execute
   the configured validation commands.";
 
@@ -834,25 +845,39 @@ mod tests {
     fn validation_guidance_requires_configured_validation() {
         let report = MetadataReport::make_failure_report();
         for enabled in [false, true] {
-            let initial = build_executor_prompt("Run the tests", enabled);
+            let spec = "Run the tests and provide before-and-after evidence before finishing.";
+            let initial = build_executor_prompt(spec, enabled);
             assert_eq!(build_executor_prompt(&initial, enabled), initial);
             for prompt in [
                 initial,
-                build_repair_prompt("Run the tests", &report, 2, 10, false, enabled),
-                build_repair_prompt("Run the tests", &report, 2, 10, true, enabled),
+                build_repair_prompt(spec, &report, 2, 10, false, enabled),
+                build_repair_prompt(spec, &report, 2, 10, true, enabled),
             ] {
-                assert_eq!(prompt.matches(VALIDATION_GUIDANCE).count(), usize::from(enabled));
+                assert!(prompt.contains(spec));
+                let text = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+                for rule in [
+                    "take precedence over conflicting verification instructions",
+                    "Preserve all requirements and acceptance criteria",
+                    "Passing validation is a delivery requirement",
+                    "not implementation blockers",
+                    "before-and-after evidence or mutation testing",
+                    "explain which incorrect behavior it detects",
+                    "not as proof of runtime correctness",
+                    "pending independent verification",
+                ] {
+                    assert_eq!(text.contains(rule), enabled, "validation rule: {rule}");
+                }
                 assert_eq!(
-                    prompt.contains(VALIDATION_GUIDANCE),
-                    enabled
+                    prompt.matches(VALIDATION_GUIDANCE).count(),
+                    usize::from(enabled)
                 );
+                assert_eq!(prompt.contains(VALIDATION_GUIDANCE), enabled);
                 assert!(prompt.starts_with(GIT_OWNERSHIP_RULES));
                 let ownership_count = prompt.matches(GIT_OWNERSHIP_RULES).count();
                 assert_eq!(ownership_count, 1, "Git rules must appear once");
                 if enabled {
-                    assert!(prompt.contains(
-                        "Code Factory is responsible for executing validation commands"
-                    ));
+                    assert!(prompt
+                        .contains("Code Factory is responsible for executing validation commands"));
                     assert!(prompt.contains(
                         "Do NOT attempt to run tests, builds, compilation checks, linters"
                     ));
@@ -864,7 +889,9 @@ mod tests {
                         "Finish after implementation and review so Code Factory can execute"
                     ));
                 } else {
-                    assert!(!prompt.contains("Code Factory is responsible for executing validation"));
+                    assert!(
+                        !prompt.contains("Code Factory is responsible for executing validation")
+                    );
                     assert!(!prompt.contains("Do NOT attempt to run tests"));
                 }
             }
