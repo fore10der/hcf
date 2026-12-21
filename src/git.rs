@@ -3,6 +3,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::error::{FactoryError, Result};
+use crate::task_lock::TaskLock;
 
 /// Thin wrapper over the Git CLI (technical decision: Git CLI, not libgit2).
 ///
@@ -88,7 +89,7 @@ impl Git {
     }
 
     async fn run(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
-        let out = self.run_output(dir, args).await?;
+        let out = self.run_output(dir, args, None).await?;
         if !out.success {
             return Err(FactoryError::Git {
                 args: args.join(" "),
@@ -98,7 +99,28 @@ impl Git {
         Ok(out.stdout.trim().to_string())
     }
 
-    async fn run_output(&self, dir: Option<&Path>, args: &[&str]) -> Result<CommandOutput> {
+    async fn run_locked(
+        &self,
+        lock: &TaskLock,
+        dir: Option<&Path>,
+        args: &[&str],
+    ) -> Result<String> {
+        let out = self.run_output(dir, args, Some(lock)).await?;
+        if !out.success {
+            return Err(FactoryError::Git {
+                args: args.join(" "),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout.trim().to_string())
+    }
+
+    async fn run_output(
+        &self,
+        dir: Option<&Path>,
+        args: &[&str],
+        lock: Option<&TaskLock>,
+    ) -> Result<CommandOutput> {
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.args(args);
         if let Some(d) = dir {
@@ -122,10 +144,41 @@ impl Git {
         // without touching unrelated Git processes (R3).
         #[cfg(unix)]
         cmd.process_group(0);
+        // Mutation-capable Git commands carry a live mutation-lock descriptor
+        // into the child process group. Clearing close-on-exec in the child
+        // (after fork, before exec) makes the kernel maintain the lock for
+        // the entire Git process tree, including after abrupt worker death.
+        let mutation_lease = match lock {
+            Some(lock) => Some(lock.acquire_mutation().await?),
+            None => None,
+        };
+        #[cfg(unix)]
+        if let Some(lease) = &mutation_lease {
+            use std::os::unix::process::CommandExt;
+            let fd = lease.raw_fd();
+            unsafe {
+                cmd.as_std_mut().pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn()?;
+        // The child inherited the descriptor at fork. Closing the parent's
+        // copy leaves the lock held solely by the Git process tree.
+        drop(mutation_lease);
         let mut guard = GitProcessGuard::new(child.id().map(|p| p as i32));
         let out = child.wait_with_output().await?;
         guard.disarm();
+        if let Some(lock) = lock {
+            // Direct command exit is not enough: a wrapper may have spawned a
+            // mutation-capable descendant that still inherited the lock.
+            // Re-acquiring the lease proves every such process has exited.
+            let quiescent = lock.acquire_mutation().await?;
+            drop(quiescent);
+        }
         Ok(CommandOutput {
             success: out.status.success(),
             exit_code: out.status.code(),
@@ -137,12 +190,17 @@ impl Git {
     /// Run a repository-level mutation, retrying briefly when it fails on a
     /// Git lock file. Concurrent tasks on the same repository share refs and
     /// worktree metadata, so short-lived `*.lock` races are expected.
-    async fn run_shared(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    async fn run_shared_locked(
+        &self,
+        lock: &TaskLock,
+        dir: Option<&Path>,
+        args: &[&str],
+    ) -> Result<String> {
         let mut attempts = 0usize;
         let mut delay = LOCK_RETRY_BASE_DELAY;
         loop {
             attempts += 1;
-            match self.run(dir, args).await {
+            match self.run_locked(lock, dir, args).await {
                 Err(e) if attempts < LOCK_RETRY_ATTEMPTS && Self::is_lock_contention(&e) => {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
@@ -201,7 +259,7 @@ impl Git {
     pub async fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
         let target = format!("refs/heads/{branch}");
         let out = self
-            .run_output(Some(repo), &["rev-parse", "--verify", "--quiet", &target])
+            .run_output(Some(repo), &["rev-parse", "--verify", "--quiet", &target], None)
             .await?;
         if out.success {
             return Ok(true);
@@ -237,23 +295,37 @@ impl Git {
 
     /// Create `branch` pointing at the configured local base branch revision.
     /// No remote fetch is performed (R24).
-    pub async fn create_branch(&self, repo: &Path, branch: &str, base: &str) -> Result<String> {
+    pub async fn create_branch(
+        &self,
+        repo: &Path,
+        branch: &str,
+        base: &str,
+        lock: &TaskLock,
+    ) -> Result<String> {
         let base_rev = self.rev_parse(repo, base).await.map_err(|_| {
             FactoryError::user(format!(
                 "local base branch '{base}' not found in {}; create it or set project.base_branch",
                 repo.display()
             ))
         })?;
-        self.run_shared(Some(repo), &["branch", branch, &base_rev]).await?;
+        self.run_shared_locked(lock, Some(repo), &["branch", branch, &base_rev])
+            .await?;
         Ok(base_rev)
     }
 
     /// `git worktree add <path> <branch>` (R24).
-    pub async fn add_worktree(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<()> {
+    pub async fn add_worktree(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        branch: &str,
+        lock: &TaskLock,
+    ) -> Result<()> {
         if let Some(parent) = worktree.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.run_shared(
+        self.run_shared_locked(
+            lock,
             Some(repo),
             &["worktree", "add", &worktree.to_string_lossy(), branch],
         )
@@ -262,8 +334,14 @@ impl Git {
     }
 
     /// Remove a worktree (success path, R26).
-    pub async fn remove_worktree(&self, repo: &Path, worktree: &Path) -> Result<()> {
-        self.run_shared(
+    pub async fn remove_worktree(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        lock: &TaskLock,
+    ) -> Result<()> {
+        self.run_shared_locked(
+            lock,
             Some(repo),
             &["worktree", "remove", "--force", &worktree.to_string_lossy()],
         )
@@ -300,14 +378,16 @@ impl Git {
     }
 
     /// Drop stale worktree registrations whose directories are gone.
-    pub async fn prune_worktrees(&self, repo: &Path) -> Result<()> {
-        self.run(Some(repo), &["worktree", "prune"]).await?;
+    pub async fn prune_worktrees(&self, repo: &Path, lock: &TaskLock) -> Result<()> {
+        self.run_locked(lock, Some(repo), &["worktree", "prune"])
+            .await?;
         Ok(())
     }
 
     /// Force-delete a local branch (discard).
-    pub async fn delete_branch(&self, repo: &Path, branch: &str) -> Result<()> {
-        self.run_shared(Some(repo), &["branch", "-D", branch]).await?;
+    pub async fn delete_branch(&self, repo: &Path, branch: &str, lock: &TaskLock) -> Result<()> {
+        self.run_shared_locked(lock, Some(repo), &["branch", "-D", branch])
+            .await?;
         Ok(())
     }
 
@@ -331,15 +411,22 @@ impl Git {
 
     /// Stage everything and create the factory-owned implementation commit.
     /// Returns the new commit hash. Fails when nothing is staged (R32).
-    pub async fn commit_all(&self, worktree: &Path, message: &str) -> Result<String> {
-        self.run(Some(worktree), &["add", "-A"]).await?;
+    pub async fn commit_all(
+        &self,
+        worktree: &Path,
+        message: &str,
+        lock: &TaskLock,
+    ) -> Result<String> {
+        self.run_locked(lock, Some(worktree), &["add", "-A"])
+            .await?;
         let staged = self
             .run(Some(worktree), &["diff", "--cached", "--name-only"])
             .await?;
         if staged.is_empty() {
             return Err(FactoryError::user("no implementation changes to commit"));
         }
-        self.run(
+        self.run_locked(
+            lock,
             Some(worktree),
             &[
                 "-c",
@@ -429,7 +516,10 @@ mod tests {
                 counter = counter.display()
             ),
         );
-        git.run_shared(Some(tmp.path()), &["branch", "task", "abc"])
+        let lock = TaskLock::acquire_at_for_test(&tmp.path().join("task.lock"))
+            .await
+            .unwrap();
+        git.run_shared_locked(&lock, Some(tmp.path()), &["branch", "task", "abc"])
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
@@ -449,8 +539,11 @@ mod tests {
                 counter = counter.display()
             ),
         );
+        let lock = TaskLock::acquire_at_for_test(&tmp.path().join("task.lock"))
+            .await
+            .unwrap();
         let err = git
-            .run_shared(Some(tmp.path()), &["branch", "task", "abc"])
+            .run_shared_locked(&lock, Some(tmp.path()), &["branch", "task", "abc"])
             .await
             .unwrap_err();
         assert!(Git::is_lock_contention(&err));
@@ -471,8 +564,11 @@ mod tests {
                 counter = counter.display()
             ),
         );
+        let lock = TaskLock::acquire_at_for_test(&tmp.path().join("task.lock"))
+            .await
+            .unwrap();
         let err = git
-            .run_shared(Some(tmp.path()), &["branch", "blocked", "abc"])
+            .run_shared_locked(&lock, Some(tmp.path()), &["branch", "blocked", "abc"])
             .await
             .unwrap_err();
         assert!(!Git::is_lock_contention(&err));
