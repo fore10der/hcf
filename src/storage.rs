@@ -71,6 +71,9 @@ pub struct TaskRecord {
     pub max_attempts: Option<u32>,
     /// Opaque persistent session handle/path, when applicable.
     pub session_id: Option<String>,
+    /// Monotonic claim generation identifying the execution that currently
+    /// owns this task row (stale finalization protection, R8).
+    pub claim_generation: i64,
 }
 
 /// One completed attempt (implementation or repair) and its validation outcome.
@@ -253,7 +256,47 @@ CREATE TABLE IF NOT EXISTS legacy_log_migrations (
 );
 "#;
 
-const SCHEMA_VERSION: i64 = 4;
+const MIGRATION_V5: &str = r#"
+ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
+"#;
+
+const SCHEMA_VERSION: i64 = 5;
+
+/// Complete the result-state -> Terminal transition inside an open
+/// transaction, inserting the terminal event at most once (R5).
+async fn terminalize_result(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    at: &str,
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE tasks SET state = 'terminal'
+         WHERE id = ? AND state IN ('completed', 'failed', 'withdrawn')",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(());
+    }
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'state_terminal' LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if existing.is_none() {
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail)
+             VALUES (?, ?, 'state_terminal', NULL)",
+        )
+        .bind(id)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
 
 impl Store {
     pub fn pool(&self) -> &sqlx::SqlitePool {
@@ -370,6 +413,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 4");
             version = 4;
+        }
+        if version < 5 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V5.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(5_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 5");
+            version = 5;
         }
         let _ = version;
         Ok(())
@@ -502,6 +560,7 @@ impl Store {
             attempts_used: 0,
             max_attempts: None,
             session_id: None,
+            claim_generation: 0,
         })
     }
 
@@ -521,7 +580,7 @@ impl Store {
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
                     workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id
+                    attempts_used, max_attempts, session_id, claim_generation
              FROM tasks WHERE id = ?",
         )
         .bind(id)
@@ -555,7 +614,7 @@ impl Store {
                 "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                         finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
                         workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id
+                    attempts_used, max_attempts, session_id, claim_generation
                  FROM tasks WHERE project_id = ? ORDER BY submitted_at, id",
             )
             .bind(pid)
@@ -566,7 +625,7 @@ impl Store {
                 "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                         finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
                         workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id
+                    attempts_used, max_attempts, session_id, claim_generation
                  FROM tasks ORDER BY submitted_at, id",
             )
             .fetch_all(&self.pool)
@@ -591,7 +650,7 @@ impl Store {
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
                     workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id
+                    attempts_used, max_attempts, session_id, claim_generation
              FROM tasks WHERE state = 'queued' ORDER BY submitted_at, id LIMIT 1",
         )
         .fetch_optional(&mut *tx)
@@ -601,8 +660,10 @@ impl Store {
             return Ok(None);
         };
         let at = now_iso();
+        let next_generation = row.claim_generation + 1;
         let updated = sqlx::query(
-            "UPDATE tasks SET state = 'running', started_at = ?
+            "UPDATE tasks SET state = 'running', started_at = ?,
+                    claim_generation = claim_generation + 1
              WHERE id = ? AND state = 'queued'",
         )
         .bind(&at)
@@ -625,6 +686,7 @@ impl Store {
         let mut rec = row.into_record();
         rec.state = TaskState::Running;
         rec.started_at = Some(at);
+        rec.claim_generation = next_generation;
         Ok(Some(rec))
     }
 
@@ -944,11 +1006,45 @@ impl Store {
         Ok(())
     }
 
-    /// Record final evidence for a result state, then move it to Terminal.
+    /// Record final evidence for a result state and move it to Terminal in
+    /// one transaction (R5). A concurrent owner pause/discard or stale
+    /// execution (see [`Store::finish_owned`]) is never overwritten (R7/R8).
     #[allow(clippy::too_many_arguments)]
     pub async fn finish(
         &self,
         id: &str,
+        result: TaskState,
+        outcome: Option<&str>,
+        failure: Option<(Stage, &str)>,
+        evidence: Option<&TaskEvidence>,
+    ) -> Result<()> {
+        self.finish_inner(id, None, result, outcome, failure, evidence)
+            .await
+    }
+
+    /// Finalize a task only while the execution identified by
+    /// `claim_generation` still owns it in a running/validating state.
+    /// Rejected stale or concurrent owner transitions write nothing: no
+    /// failure events and no notifications (R7/R8).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        result: TaskState,
+        outcome: Option<&str>,
+        failure: Option<(Stage, &str)>,
+        evidence: Option<&TaskEvidence>,
+    ) -> Result<()> {
+        self.finish_inner(id, Some(claim_generation), result, outcome, failure, evidence)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_inner(
+        &self,
+        id: &str,
+        expected_generation: Option<i64>,
         result: TaskState,
         outcome: Option<&str>,
         failure: Option<(Stage, &str)>,
@@ -960,31 +1056,69 @@ impl Store {
                 result
             )));
         }
-        // A concurrent owner lifecycle action (pause/discard) supersedes
-        // worker finalization: the task no longer belongs to this attempt.
-        match self.get_task(id).await? {
-            // Deleted (discarded) or parked by the owner: this attempt's
-            // finalization no longer belongs to the task.
-            None => {
-                tracing::info!("task {} {} skipped: task deleted", id, result.as_str());
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT state, claim_generation FROM tasks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state_str, generation)) = current else {
+            tx.commit().await?;
+            tracing::info!("task {} {} skipped: task deleted", id, result.as_str());
+            return Ok(());
+        };
+        let state = TaskState::parse(&state_str)?;
+        if let Some(expected) = expected_generation {
+            if generation != expected
+                || !matches!(state, TaskState::Running | TaskState::Validating)
+            {
+                tx.commit().await?;
+                tracing::info!(
+                    "task {} {} rejected: state is {} (generation {} vs {})",
+                    id,
+                    result.as_str(),
+                    state.as_str(),
+                    generation,
+                    expected
+                );
                 return Ok(());
             }
-            Some(current)
-                if matches!(current.state, TaskState::Paused | TaskState::Discarding) =>
-            {
+        } else {
+            if matches!(state, TaskState::Paused | TaskState::Discarding) {
+                tx.commit().await?;
                 tracing::info!(
                     "task {} {} skipped: state is {}",
                     id,
                     result.as_str(),
-                    current.state.as_str()
+                    state.as_str()
                 );
                 return Ok(());
             }
-            Some(_) => {}
+            if state == TaskState::Terminal {
+                tx.commit().await?;
+                return Ok(());
+            }
+            if state.is_result() {
+                // Recover an interrupted prior finalization without
+                // duplicating its result event or notification (R5).
+                terminalize_result(&mut tx, id, &at).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            if result == TaskState::Withdrawn && state != TaskState::Queued {
+                tx.commit().await?;
+                tracing::info!(
+                    "task {} {} skipped: state is {}",
+                    id,
+                    result.as_str(),
+                    state.as_str()
+                );
+                return Ok(());
+            }
         }
-        let at = now_iso();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE tasks SET state = ?, finished_at = ?, outcome = ?,
                     failure_stage = ?, failure_detail = ?,
                     branch = COALESCE(?, branch),
@@ -992,7 +1126,7 @@ impl Store {
                     workspace_path = COALESCE(?, workspace_path),
                     validation_json = COALESCE(?, validation_json),
                     executor_output_tail = COALESCE(?, executor_output_tail)
-             WHERE id = ?",
+             WHERE id = ? AND state = ? AND claim_generation = ?",
         )
         .bind(result.as_str())
         .bind(&at)
@@ -1005,8 +1139,14 @@ impl Store {
         .bind(evidence.and_then(|e| e.validation_json.as_deref()))
         .bind(evidence.and_then(|e| e.executor_output_tail.as_deref()))
         .bind(id)
+        .bind(&state_str)
+        .bind(generation)
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, ?, ?)",
         )
@@ -1020,9 +1160,11 @@ impl Store {
             Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
                 .await?;
         }
+        // Result states transition to Terminal in the same transaction, so
+        // cancellation can never strand a task in an intermediate result
+        // state (R5).
+        terminalize_result(&mut tx, id, &at).await?;
         tx.commit().await?;
-        // Result states transition to Terminal once evidence is recorded.
-        self.transition(id, result, TaskState::Terminal, None).await?;
         Ok(())
     }
 
@@ -1038,6 +1180,35 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Append an event only while the claiming execution still owns the
+    /// task (or has just finalized it in the same generation).
+    pub async fn record_event_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        kind: &str,
+        detail: &str,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail)
+             SELECT ?, ?, ?, ?
+             WHERE EXISTS (
+                 SELECT 1 FROM tasks
+                 WHERE id = ? AND claim_generation = ?
+                   AND state IN ('running', 'validating', 'terminal')
+             )",
+        )
+        .bind(id)
+        .bind(now_iso())
+        .bind(kind)
+        .bind(detail)
+        .bind(id)
+        .bind(claim_generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() > 0)
     }
 
     pub(crate) async fn was_retried(&self, id: &str) -> Result<bool> {
@@ -1073,11 +1244,26 @@ impl Store {
     /// failed with an explicit interrupted-execution stage detail; they are
     /// never silently completed or automatically re-queued.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<TaskRecord>> {
+        // Recover tasks stranded in a result state without re-emitting their
+        // result event, notification or a duplicate terminal transition (R5).
+        let stranded: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tasks
+             WHERE state IN ('completed', 'failed', 'withdrawn')
+             ORDER BY submitted_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for id in stranded {
+            let at = now_iso();
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            terminalize_result(&mut tx, &id, &at).await?;
+            tx.commit().await?;
+        }
         let rows = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
                     workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id
+                    attempts_used, max_attempts, session_id, claim_generation
              FROM tasks WHERE state IN ('running', 'validating') ORDER BY submitted_at, id",
         )
         .fetch_all(&self.pool)
@@ -1085,8 +1271,9 @@ impl Store {
         let mut interrupted = Vec::new();
         for row in rows {
             let rec = row.into_record();
-            self.finish(
+            self.finish_owned(
                 &rec.id,
+                rec.claim_generation,
                 TaskState::Failed,
                 Some("interrupted"),
                 Some((Stage::Execution, "worker interrupted during execution")),
@@ -1094,8 +1281,12 @@ impl Store {
             )
             .await?;
             if let Some(mut t) = self.get_task(&rec.id).await? {
-                t.state = TaskState::Failed; // report pre-terminal view
-                interrupted.push(t);
+                if t.state == TaskState::Terminal
+                    && t.outcome.as_deref() == Some("interrupted")
+                {
+                    t.state = TaskState::Failed; // report pre-terminal view
+                    interrupted.push(t);
+                }
             }
         }
         Ok(interrupted)
@@ -1112,9 +1303,76 @@ impl Store {
         Ok(())
     }
 
+    /// Persist workspace/branch evidence only while the current execution
+    /// owns the task.
+    pub async fn set_workspace_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        workspace: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE tasks SET workspace_path = ?, branch = ?
+             WHERE id = ? AND claim_generation = ?
+               AND state IN ('running', 'validating')",
+        )
+        .bind(workspace)
+        .bind(branch)
+        .bind(id)
+        .bind(claim_generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
     pub async fn set_validating(&self, id: &str) -> Result<()> {
         self.transition(id, TaskState::Running, TaskState::Validating, None)
             .await
+    }
+
+    /// Move running -> validating only when the current execution still owns
+    /// the task. Returns false when a concurrent owner action or newer
+    /// execution superseded this pipeline.
+    pub async fn set_validating_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+    ) -> Result<bool> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET state = 'validating'
+             WHERE id = ? AND state = 'running' AND claim_generation = ?",
+        )
+        .bind(id)
+        .bind(claim_generation)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'state_validating', NULL)",
+        )
+        .bind(id)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await?;
+        let outcome: Option<String> =
+            sqlx::query_scalar("SELECT outcome FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if let Some(event) =
+            notification_event_for(TaskState::Validating, outcome.as_deref())
+        {
+            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Return from validation to running for another automatic repair attempt.
@@ -1144,20 +1402,86 @@ impl Store {
         Ok(true)
     }
 
+    /// Owned variant of [`Store::set_running_for_repair`].
+    pub async fn set_running_for_repair_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        detail: &str,
+    ) -> Result<bool> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET state = 'running'
+             WHERE id = ? AND state = 'validating' AND claim_generation = ?",
+        )
+        .bind(id)
+        .bind(claim_generation)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'state_running', ?)",
+        )
+        .bind(id)
+        .bind(&at)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Persist one completed attempt and advance the current attempt budget.
     /// Skipped when the task was paused or discarded concurrently.
     pub async fn record_attempt(&self, attempt: &NewAttempt) -> Result<()> {
-        match self.get_task(&attempt.task_id).await? {
-            None => return Ok(()),
-            Some(current)
-                if matches!(current.state, TaskState::Paused | TaskState::Discarding) =>
-            {
-                return Ok(());
-            }
-            Some(_) => {}
-        }
+        self.record_attempt_inner(attempt, None).await?;
+        Ok(())
+    }
+
+    /// Persist an attempt only while the claiming execution still owns the
+    /// task row; returns false when the write was rejected as stale/owner
+    /// superseded (R7/R8).
+    pub async fn record_attempt_owned(
+        &self,
+        attempt: &NewAttempt,
+        claim_generation: i64,
+    ) -> Result<bool> {
+        self.record_attempt_inner(attempt, Some(claim_generation)).await
+    }
+
+    async fn record_attempt_inner(
+        &self,
+        attempt: &NewAttempt,
+        expected_generation: Option<i64>,
+    ) -> Result<bool> {
         let at = now_iso();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT state, claim_generation FROM tasks WHERE id = ?",
+        )
+        .bind(&attempt.task_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state_str, generation)) = current else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let state = TaskState::parse(&state_str)?;
+        if let Some(expected) = expected_generation {
+            if generation != expected
+                || !matches!(state, TaskState::Running | TaskState::Validating)
+            {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        } else if matches!(state, TaskState::Paused | TaskState::Discarding) {
+            tx.commit().await?;
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO task_attempts
                 (task_id, attempt_number, started_at, finished_at, executor_success,
@@ -1220,7 +1544,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Complete attempt history for a task in chronological order.
@@ -1257,19 +1581,31 @@ impl Store {
     /// primary key `(task_id, seq)` conflicts are ignored. The whole batch
     /// commits atomically.
     pub async fn append_log_events(&self, events: &[LogEvent]) -> Result<()> {
-        self.append_log_events_inner(events, false).await
+        self.append_log_events_inner(events, false, None).await
     }
 
     /// Persist a batch only while the owning task still exists. Used by the
     /// live reporter so a concurrent discard cannot leave orphan events.
     pub async fn append_log_events_for_existing_task(&self, events: &[LogEvent]) -> Result<()> {
-        self.append_log_events_inner(events, true).await
+        self.append_log_events_inner(events, true, None).await
+    }
+
+    /// Persist a batch only while the claiming execution still owns the
+    /// task; stale pipelines cannot append evidence to a newer execution.
+    pub async fn append_log_events_for_execution(
+        &self,
+        events: &[LogEvent],
+        claim_generation: i64,
+    ) -> Result<()> {
+        self.append_log_events_inner(events, true, Some(claim_generation))
+            .await
     }
 
     async fn append_log_events_inner(
         &self,
         events: &[LogEvent],
         require_task: bool,
+        execution_generation: Option<i64>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -1279,7 +1615,29 @@ impl Store {
             let payload = serde_json::to_string(&event.payload).map_err(|e| {
                 FactoryError::user(format!("cannot serialize log event payload: {e}"))
             })?;
-            if require_task {
+            if let Some(claim_generation) = execution_generation {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO task_log_events
+                        (task_id, seq, attempt, timestamp, kind, stream, payload)
+                     SELECT ?, ?, ?, ?, ?, ?, ?
+                     WHERE EXISTS (
+                         SELECT 1 FROM tasks
+                         WHERE id = ? AND claim_generation = ?
+                           AND state IN ('running', 'validating')
+                     )",
+                )
+                .bind(&event.task_id)
+                .bind(event.seq)
+                .bind(event.attempt.map(|a| a as i64))
+                .bind(&event.timestamp)
+                .bind(event.kind.as_str())
+                .bind(&event.stream)
+                .bind(&payload)
+                .bind(&event.task_id)
+                .bind(claim_generation)
+                .execute(&mut *tx)
+                .await?;
+            } else if require_task {
                 sqlx::query(
                     "INSERT OR IGNORE INTO task_log_events
                         (task_id, seq, attempt, timestamp, kind, stream, payload)
@@ -1906,6 +2264,7 @@ struct TaskRow {
     attempts_used: i64,
     max_attempts: Option<i64>,
     session_id: Option<String>,
+    claim_generation: i64,
 }
 
 impl TaskRow {
@@ -1930,6 +2289,7 @@ impl TaskRow {
             attempts_used: self.attempts_used.max(0) as u32,
             max_attempts: self.max_attempts.and_then(|n| u32::try_from(n).ok()),
             session_id: self.session_id,
+            claim_generation: self.claim_generation,
         }
     }
 }

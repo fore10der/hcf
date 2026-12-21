@@ -60,6 +60,24 @@ impl LogReporter {
     /// Start a reporter for `task_id`, continuing sequence numbers from the
     /// highest already-persisted event.
     pub async fn start(store: Store, task_id: &str) -> Result<Arc<Self>> {
+        Self::start_with_generation(store, task_id, None).await
+    }
+
+    /// Start a reporter bound to the claiming execution generation so stale
+    /// pipelines cannot append events to a newer execution (R8).
+    pub async fn start_owned(
+        store: Store,
+        task_id: &str,
+        claim_generation: i64,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_generation(store, task_id, Some(claim_generation)).await
+    }
+
+    async fn start_with_generation(
+        store: Store,
+        task_id: &str,
+        claim_generation: Option<i64>,
+    ) -> Result<Arc<Self>> {
         let next_seq = store.max_log_seq(task_id).await? + 1;
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let secrets = Arc::new(RwLock::new(Vec::new()));
@@ -74,6 +92,7 @@ impl LogReporter {
             secrets: secrets.clone(),
             attempt: attempt.clone(),
             error: error.clone(),
+            claim_generation,
         };
         let handle = tokio::spawn(consumer.run(rx));
         Ok(Arc::new(Self {
@@ -218,6 +237,7 @@ struct Consumer {
     secrets: Arc<RwLock<Vec<String>>>,
     attempt: Arc<AtomicU32>,
     error: Arc<Mutex<Option<String>>>,
+    claim_generation: Option<i64>,
 }
 
 impl Consumer {
@@ -344,7 +364,19 @@ impl Consumer {
         let batch = std::mem::take(&mut self.batch);
         let mut last_error = None;
         for attempt in 0..PERSIST_RETRIES {
-            match self.store.append_log_events_for_existing_task(&batch).await {
+            let persisted = match self.claim_generation {
+                Some(claim_generation) => {
+                    self.store
+                        .append_log_events_for_execution(&batch, claim_generation)
+                        .await
+                }
+                None => {
+                    self.store
+                        .append_log_events_for_existing_task(&batch)
+                        .await
+                }
+            };
+            match persisted {
                 Ok(()) => return self.recorded_error(),
                 Err(e) => {
                     last_error = Some(e.to_string());

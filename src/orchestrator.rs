@@ -92,7 +92,8 @@ impl Orchestrator {
     /// task-level failures; only for storage-level problems.
     pub async fn run_task(&self, task: TaskRecord) -> Result<()> {
         tracing::info!("task {} starting execution", task.id);
-        let reporter = LogReporter::start(self.store.clone(), &task.id).await?;
+        let reporter =
+            LogReporter::start_owned(self.store.clone(), &task.id, task.claim_generation).await?;
         match self.run_pipeline(&task, &reporter).await {
             Ok(()) => {
                 if let Err(e) = reporter.finish().await {
@@ -107,6 +108,9 @@ impl Orchestrator {
                 evidence,
                 outcome,
             }) => {
+                if self.task_stopped(&task).await? {
+                    return Ok(());
+                }
                 let detail = self
                     .finalize_failure_log(&task.id, &reporter, outcome.as_str(), stage, &detail)
                     .await;
@@ -117,8 +121,9 @@ impl Orchestrator {
                     stage.as_str()
                 );
                 self.store
-                    .finish(
+                    .finish_owned(
                         &task.id,
+                        task.claim_generation,
                         TaskState::Failed,
                         Some(outcome.as_str()),
                         Some((stage, &detail)),
@@ -127,13 +132,17 @@ impl Orchestrator {
                     .await
             }
             Err(PipelineFailure::Setup { stage, detail }) => {
+                if self.task_stopped(&task).await? {
+                    return Ok(());
+                }
                 let detail = self
                     .finalize_failure_log(&task.id, &reporter, "ERROR", stage, &detail)
                     .await;
                 tracing::warn!("task {} error at {}: {detail}", task.id, stage.as_str());
                 self.store
-                    .finish(
+                    .finish_owned(
                         &task.id,
+                        task.claim_generation,
                         TaskState::Failed,
                         Some("ERROR"),
                         Some((stage, &detail)),
@@ -205,31 +214,53 @@ impl Orchestrator {
         // Workspace recovery shared by resume, retry, and repair attempts:
         // reuse the existing dirty worktree, recreate it from the existing
         // branch, or initialize normally when the failure preceded creation.
-        let recovery = if let Some(branch) = task.branch.as_deref() {
+        // Also recovers an interrupted branch/worktree mutation even when
+        // the row was not yet updated with branch evidence (R3/R6).
+        if let Some(branch) = task.branch.as_deref() {
             ws.branch = branch.to_string();
-            if !self
-                .git
-                .branch_exists(repo, &ws.branch)
-                .await
-                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
-            {
-                None
-            } else if self
+        }
+        let branch_exists = self
+            .git
+            .branch_exists(repo, &ws.branch)
+            .await
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+        let recovery = if !branch_exists {
+            None
+        } else {
+            let registered = self
                 .git
                 .worktree_registered(repo, &ws.worktree)
                 .await
-                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
-            {
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+            let usable = registered
+                && self.git.rev_parse(&ws.worktree, "HEAD").await.is_ok();
+            if usable {
                 Some("reusing existing worktree on branch")
             } else {
+                if registered {
+                    if ws.worktree.exists() {
+                        self.git
+                            .remove_worktree(repo, &ws.worktree)
+                            .await
+                            .map_err(|e| {
+                                stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
+                            })?;
+                    } else {
+                        self.git.prune_worktrees(repo).await.map_err(|e| {
+                            stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
+                        })?;
+                    }
+                } else if ws.worktree.exists() {
+                    std::fs::remove_dir_all(&ws.worktree).map_err(|e| {
+                        stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
+                    })?;
+                }
                 self.git
                     .add_worktree(repo, &ws.worktree, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
                 Some("recreated worktree from branch")
             }
-        } else {
-            None
         };
         match recovery {
             Some(note) => {
@@ -238,12 +269,27 @@ impl Orchestrator {
                     .rev_parse(repo, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                self.store
-                    .set_workspace(&task.id, &ws.dir.display().to_string(), &ws.branch)
+                if !self
+                    .store
+                    .set_workspace_owned(
+                        &task.id,
+                        task.claim_generation,
+                        &ws.dir.display().to_string(),
+                        &ws.branch,
+                    )
                     .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                self.store
-                    .record_event(&task.id, "workspace_reused", &format!("{note} {}", ws.branch))
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
+                {
+                    return Ok(());
+                }
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
+                        "workspace_reused",
+                        &format!("{note} {}", ws.branch),
+                    )
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
             }
@@ -258,13 +304,24 @@ impl Orchestrator {
                     .add_worktree(repo, &ws.worktree, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                self.store
-                    .set_workspace(&task.id, &ws.dir.display().to_string(), &ws.branch)
-                    .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                self.store
-                    .record_event(
+                if !self
+                    .store
+                    .set_workspace_owned(
                         &task.id,
+                        task.claim_generation,
+                        &ws.dir.display().to_string(),
+                        &ws.branch,
+                    )
+                    .await
+                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
+                {
+                    return Ok(());
+                }
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
                         "workspace_created",
                         &format!(
                             "branch {} from {} ({})",
@@ -274,6 +331,10 @@ impl Orchestrator {
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
             }
+        }
+
+        if self.task_stopped(task).await? {
+            return Ok(());
         }
 
         // Original specification is written once and never rewritten across
@@ -310,7 +371,7 @@ impl Orchestrator {
         }
 
         loop {
-            if self.task_stopped(&task.id).await? {
+            if self.task_stopped(task).await? {
                 return Ok(());
             }
             let attempt = attempts_used + 1;
@@ -352,9 +413,11 @@ impl Orchestrator {
                     }),
                 )
                 .await?;
-            self.store
-                .record_event(
+            let _ = self
+                .store
+                .record_event_owned(
                     &task.id,
+                    task.claim_generation,
                     "attempt_started",
                     &format!("attempt {attempt}/{max_attempts}"),
                 )
@@ -440,9 +503,14 @@ impl Orchestrator {
             if let Some(found) = &outcome.session_id {
                 session_id = Some(found.clone());
             }
-            self.store
-                .record_event(
+            if self.task_stopped(task).await? {
+                return Ok(());
+            }
+            let _ = self
+                .store
+                .record_event_owned(
                     &task.id,
+                    task.claim_generation,
                     "executor_finished",
                     &format!(
                         "attempt={} success={} timed_out={} exit={:?}",
@@ -453,10 +521,6 @@ impl Orchestrator {
                     ),
                 )
                 .await?;
-
-            if self.task_stopped(&task.id).await? {
-                return Ok(());
-            }
 
             // Verify Git safety on every attempt: executors only edit the
             // working tree and must never move HEAD or change branches.
@@ -669,7 +733,7 @@ impl Orchestrator {
                 ));
             }
 
-            if self.task_stopped(&task.id).await? {
+            if self.task_stopped(task).await? {
                 return Ok(());
             }
 
@@ -677,10 +741,16 @@ impl Orchestrator {
             if !has_validation {
                 let report = ValidationReport::skipped();
                 let report_json = serde_json::to_string(&report).ok();
-                self.store
-                    .record_event(&task.id, "validation_skipped", "no validation commands configured")
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
+                        "validation_skipped",
+                        "no validation commands configured",
+                    )
                     .await?;
-                if self.task_stopped(&task.id).await? {
+                if self.task_stopped(task).await? {
                     return Ok(());
                 }
                 return self
@@ -701,10 +771,14 @@ impl Orchestrator {
                     .await;
             }
 
-            self.store
-                .set_validating(&task.id)
+            if !self
+                .store
+                .set_validating_owned(&task.id, task.claim_generation)
                 .await
-                .map_err(|e| stage_setup(Stage::Validation, e.to_string()))?;
+                .map_err(|e| stage_setup(Stage::Validation, e.to_string()))?
+            {
+                return Ok(());
+            }
             let report = match run_validation_with_log(
                 &ws.worktree,
                 &config.validation,
@@ -747,10 +821,13 @@ impl Orchestrator {
             latest_output_tail = evidence_tail.clone();
             latest_report = Some(report.clone());
             let verdict_str = report.verdict_str().to_string();
+            if self.task_stopped(task).await? {
+                return Ok(());
+            }
 
             match (report.skipped, report.verdict) {
                 (_, Some(ValidationVerdict::Pass)) => {
-                    if self.task_stopped(&task.id).await? {
+                    if self.task_stopped(task).await? {
                         return Ok(());
                     }
                     return self
@@ -818,8 +895,9 @@ impl Orchestrator {
                     .await?;
                     let still_active = self
                         .store
-                        .set_running_for_repair(
+                        .set_running_for_repair_owned(
                             &task.id,
+                            task.claim_generation,
                             &format!(
                                 "validation FAIL on attempt {attempt}/{max_attempts}; starting repair"
                             ),
@@ -863,13 +941,13 @@ impl Orchestrator {
         }
     }
 
-    async fn task_stopped(&self, id: &str) -> Result<bool> {
-        match self.store.get_task(id).await? {
+    async fn task_stopped(&self, task: &TaskRecord) -> Result<bool> {
+        match self.store.get_task(&task.id).await? {
             None => Ok(true),
-            Some(current) => Ok(matches!(
-                current.state,
-                TaskState::Paused | TaskState::Discarding | TaskState::Terminal
-            )),
+            Some(current) => Ok(
+                current.claim_generation != task.claim_generation
+                    || !matches!(current.state, TaskState::Running | TaskState::Validating),
+            ),
         }
     }
 
@@ -901,24 +979,29 @@ impl Orchestrator {
                 }),
             )
             .await?;
-        self.store
-            .record_attempt(&NewAttempt {
-                task_id: task.id.clone(),
-                attempt_number: attempt,
-                max_attempts,
-                started_at,
-                finished_at: now_iso(),
-                executor_success: outcome.map(|o| o.success),
-                exit_code: outcome.and_then(|o| o.exit_code),
-                timed_out: outcome.map(|o| o.timed_out).unwrap_or(false),
-                output_tail,
-                validation_verdict: validation_verdict.map(str::to_string),
-                validation_json,
-                session_id,
-                outcome: attempt_outcome.to_string(),
-                error_detail,
-            })
-            .await
+        let _ = self
+            .store
+            .record_attempt_owned(
+                &NewAttempt {
+                    task_id: task.id.clone(),
+                    attempt_number: attempt,
+                    max_attempts,
+                    started_at,
+                    finished_at: now_iso(),
+                    executor_success: outcome.map(|o| o.success),
+                    exit_code: outcome.and_then(|o| o.exit_code),
+                    timed_out: outcome.map(|o| o.timed_out).unwrap_or(false),
+                    output_tail,
+                    validation_verdict: validation_verdict.map(str::to_string),
+                    validation_json,
+                    session_id,
+                    outcome: attempt_outcome.to_string(),
+                    error_detail,
+                },
+                task.claim_generation,
+            )
+            .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -976,6 +1059,9 @@ impl Orchestrator {
         validation_verdict: Option<&str>,
         session_id: Option<String>,
     ) -> std::result::Result<(), PipelineFailure> {
+        if self.task_stopped(task).await? {
+            return Ok(());
+        }
         let message = format!("factory({}): {}", task.id, task.title);
         let commit = match self.git.commit_all(&ws.worktree, &message).await {
             Ok(commit) => commit,
@@ -1007,6 +1093,9 @@ impl Orchestrator {
                 ));
             }
         };
+        if self.task_stopped(task).await? {
+            return Ok(());
+        }
         self.persist_attempt_outcome(
             task,
             reporter,
@@ -1023,17 +1112,10 @@ impl Orchestrator {
             None,
         )
         .await?;
-
-        if let Err(e) = self.git.remove_worktree(repo, &ws.worktree).await {
-            tracing::warn!("worktree removal failed for {}: {e}", task.id);
-            self.store
-                .record_event(&task.id, "worktree_removal_failed", &e.to_string())
-                .await
-                .map_err(|e| PipelineFailure::Setup {
-                    stage: Stage::WorkspaceCreation,
-                    detail: e.to_string(),
-                })?;
+        if self.task_stopped(task).await? {
+            return Ok(());
         }
+
         let evidence = TaskEvidence {
             branch: Some(ws.branch.clone()),
             commit: Some(commit.clone()),
@@ -1062,21 +1144,42 @@ impl Orchestrator {
             detail: format!("task log persistence failed: {e}"),
         })?;
         self.store
-            .finish(
+            .finish_owned(
                 &task.id,
+                task.claim_generation,
                 TaskState::Completed,
                 Some("SUCCEEDED"),
                 None,
                 Some(&evidence),
             )
             .await?;
-        self.store
-            .record_event(
+        let _ = self
+            .store
+            .record_event_owned(
                 &task.id,
+                task.claim_generation,
                 "delivered",
                 &format!("branch {} commit {}", ws.branch, commit),
             )
             .await?;
+        // Remove the worktree only after ownership-confirmed finalization so
+        // a stale pipeline cannot delete a newer execution's workspace (R8).
+        if let Err(e) = self.git.remove_worktree(repo, &ws.worktree).await {
+            tracing::warn!("worktree removal failed for {}: {e}", task.id);
+            let _ = self
+                .store
+                .record_event_owned(
+                    &task.id,
+                    task.claim_generation,
+                    "worktree_removal_failed",
+                    &e.to_string(),
+                )
+                .await
+                .map_err(|e| PipelineFailure::Setup {
+                    stage: Stage::WorkspaceCreation,
+                    detail: e.to_string(),
+                })?;
+        }
         tracing::info!(
             "task {} SUCCEEDED on branch {} ({})",
             task.id,

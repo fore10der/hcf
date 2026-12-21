@@ -733,10 +733,171 @@ async fn discard_prompt_asks_confirmation() {
         attempts_used: 0,
         max_attempts: Some(10),
         session_id: None,
+        claim_generation: 0,
     };
     let prompt = lifecycle::discard_prompt(&task);
     assert!(prompt.contains("TASK-L9"), "{prompt}");
     assert!(prompt.contains("Wire discard"), "{prompt}");
     assert!(prompt.contains("factory/TASK-L9-wire"), "{prompt}");
     assert!(prompt.ends_with("Confirm discard? [y/N]: "), "{prompt}");
+}
+
+#[tokio::test]
+async fn stale_and_owner_raced_finalization_are_rejected_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "p10", "TASK-L10").await;
+    let first = store.claim_next_task().await.unwrap().unwrap();
+
+    // Owner pause wins over an in-flight worker finalization (R7).
+    lifecycle::pause(&store, &first.id).await.unwrap();
+    let events_before = store.task_events(&first.id).await.unwrap().len();
+    let notes_before = store.list_notifications().await.unwrap().len();
+    store
+        .finish_owned(
+            &first.id,
+            first.claim_generation,
+            TaskState::Failed,
+            Some("ERROR"),
+            Some((Stage::Execution, "late")),
+            None,
+        )
+        .await
+        .unwrap();
+    let paused = store.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(paused.state, TaskState::Paused);
+    assert_eq!(paused.failure_detail, None);
+    assert_eq!(store.task_events(&first.id).await.unwrap().len(), events_before);
+    assert_eq!(store.list_notifications().await.unwrap().len(), notes_before);
+
+    // Resume + newer claim: the previous execution's delayed failure is
+    // rejected without writing events or notifications (R8).
+    lifecycle::resume(&store, &first.id).await.unwrap();
+    let second = store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(second.id, first.id);
+    assert!(second.claim_generation > first.claim_generation);
+    let events_before = store.task_events(&first.id).await.unwrap().len();
+    let notes_before = store.list_notifications().await.unwrap().len();
+    store
+        .finish_owned(
+            &first.id,
+            first.claim_generation,
+            TaskState::Failed,
+            Some("ERROR"),
+            Some((Stage::Execution, "stale")),
+            None,
+        )
+        .await
+        .unwrap();
+    let still_running = store.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(still_running.state, TaskState::Running);
+    assert_eq!(still_running.claim_generation, second.claim_generation);
+    assert_eq!(still_running.failure_detail, None);
+    assert_eq!(store.task_events(&first.id).await.unwrap().len(), events_before);
+    assert_eq!(store.list_notifications().await.unwrap().len(), notes_before);
+
+    let evidence = TaskEvidence {
+        branch: Some(format!("factory/{}-fix", first.id)),
+        commit: Some("deadbeef".to_string()),
+        workspace_path: Some("/tmp/ws".to_string()),
+        validation_json: None,
+        executor_output_tail: None,
+    };
+    store
+        .finish_owned(
+            &second.id,
+            second.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&evidence),
+        )
+        .await
+        .unwrap();
+    let done = store.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.commit.as_deref(), Some("deadbeef"));
+}
+
+#[tokio::test]
+async fn interrupted_result_finalization_recovers_without_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "p11", "TASK-L11").await;
+    let claimed = store.claim_next_task().await.unwrap().unwrap();
+    let evidence = TaskEvidence {
+        branch: Some(format!("factory/{}-done", claimed.id)),
+        commit: Some("deadbeef".to_string()),
+        workspace_path: Some("/tmp/ws".to_string()),
+        validation_json: Some("{\"verdict\":\"PASS\"}".to_string()),
+        executor_output_tail: None,
+    };
+    store
+        .finish(
+            &claimed.id,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&evidence),
+        )
+        .await
+        .unwrap();
+    // Simulate cancellation between the result write and the Terminal
+    // transition (the result event/notification already committed).
+    sqlx::query("UPDATE tasks SET state = 'completed' WHERE id = ?")
+        .bind(&claimed.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM task_events WHERE task_id = ? AND kind = 'state_terminal'")
+        .bind(&claimed.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let events_before = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(
+        events_before.iter().filter(|e| e.kind == "result_completed").count(),
+        1
+    );
+    assert_eq!(
+        events_before.iter().filter(|e| e.kind == "state_terminal").count(),
+        0
+    );
+
+    let recovered = store.reconcile_interrupted().await.unwrap();
+    assert!(recovered.is_empty(), "stranded result must not be reported as running");
+    let done = store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.commit.as_deref(), Some("deadbeef"));
+    assert_eq!(done.validation_json.as_deref(), Some("{\"verdict\":\"PASS\"}"));
+    let events_after = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(
+        events_after.iter().filter(|e| e.kind == "result_completed").count(),
+        1
+    );
+    assert_eq!(
+        events_after.iter().filter(|e| e.kind == "state_terminal").count(),
+        1
+    );
+    assert_eq!(events_after.len(), events_before.len() + 1);
+    let completed_notes = |notes: Vec<factory::storage::NotificationRecord>| {
+        notes
+            .into_iter()
+            .filter(|n| n.task_id == claimed.id && n.event == "completed")
+            .count()
+    };
+    assert_eq!(completed_notes(store.list_notifications().await.unwrap()), 1);
+
+    // Idempotent on a second worker startup.
+    let recovered = store.reconcile_interrupted().await.unwrap();
+    assert!(recovered.is_empty());
+    let events_again = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(events_again.len(), events_after.len());
+    assert_eq!(
+        events_again.iter().filter(|e| e.kind == "state_terminal").count(),
+        1
+    );
+    assert_eq!(completed_notes(store.list_notifications().await.unwrap()), 1);
 }

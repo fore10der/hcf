@@ -2037,6 +2037,22 @@ async fn worker_simultaneous_completions_refill_once_each_fifo() {
     assert_eq!(calls.len(), 4, "duplicate or missing execution");
     let unique: std::collections::HashSet<&String> = calls.iter().collect();
     assert_eq!(unique.len(), 4, "task executed twice: {calls:?}");
+    let claim_order: Vec<String> = sqlx::query_scalar(
+        "SELECT task_id FROM task_events WHERE kind = 'claimed' ORDER BY id",
+    )
+    .fetch_all(case.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        claim_order,
+        vec![
+            first_wave[0].id.clone(),
+            first_wave[1].id.clone(),
+            third.id.clone(),
+            fourth.id.clone(),
+        ],
+        "committed claims must follow FIFO submission order"
+    );
     // (Second-wave calls are not blocked, so no peak-overlap claim here;
     // the guarantee is one execution per task and FIFO refill.)
     tx.send(()).unwrap();
@@ -2070,6 +2086,337 @@ async fn worker_panic_and_claim_failure_recover_queue_order() {
     wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
     let dead = case.store.get_task(&panicking.id).await.unwrap().unwrap();
     assert_eq!(display_state(&dead), "failed");
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_lagged_shutdown_signal_does_not_claim_or_launch() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "Lagged", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 1;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    // Two signals before consumption on a capacity-one channel: the receiver
+    // observes Lagged rather than Empty (R1/A2).
+    tx.send(()).unwrap();
+    tx.send(()).unwrap();
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("worker did not stop after lagged shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+    assert!(executor.calls().is_empty(), "lagged shutdown started work: {:?}", executor.calls());
+    assert_eq!(case.store.get_task(&task.id).await.unwrap().unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn worker_panic_payload_secret_is_not_exposed() {
+    let case = setup(1, &[], "").await;
+    let secret = "SYNTHETIC-PANIC-SECRET-7f3a9c";
+    let machine_path = case._tmp.path().join("absent-machine.toml");
+    std::fs::write(
+        &machine_path,
+        "[notifications.telegram]\nenabled = true\nchat_id = \"123\"\n",
+    )
+    .unwrap();
+    let task = submit(&case, "SecretPanic", "# Spec\nPanic.\n").await;
+    let panicking_id = task.id.clone();
+    let secret_owned = secret.to_string();
+    let executor = ScriptedExecutor::new(move |req| {
+        if req.task_id == panicking_id {
+            panic!("sensitive panic payload {secret_owned}");
+        }
+        succeed(req)
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    wait_for_state(&case.store, &task.id, TaskState::Terminal).await;
+    let dead = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(dead.outcome.as_deref(), Some("ERROR"));
+    assert_eq!(dead.failure_stage, Some(Stage::Execution));
+    let detail = dead.failure_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("pipeline panicked"), "{detail}");
+    assert!(!detail.contains(secret), "panic payload leaked: {detail}");
+    for event in case.store.task_events(&task.id).await.unwrap() {
+        assert!(
+            !event.detail.as_deref().unwrap_or("").contains(secret),
+            "panic payload leaked into task event: {event:?}"
+        );
+    }
+    for attempt in case.store.task_attempts(&task.id).await.unwrap() {
+        assert!(!attempt.error_detail.as_deref().unwrap_or("").contains(secret));
+        assert!(!attempt.output_tail.as_deref().unwrap_or("").contains(secret));
+    }
+    let notes = case.store.list_notifications().await.unwrap();
+    assert!(notes.iter().any(|n| n.task_id == task.id && n.event == "failed"));
+    for note in &notes {
+        assert!(!note.message.contains(secret), "panic payload leaked into notification: {}", note.message);
+    }
+    assert!(!handle.is_finished());
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn paused_resumed_task_is_not_finalized_by_previous_pipeline() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "ResumeRace", "# Spec\nWork.\n").await;
+    let gate = Arc::new(Gate {
+        attempt: 1,
+        armed: AtomicBool::new(true),
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let executor = ScriptedExecutor::with_gate(
+        move |req| {
+            std::fs::write(req.worktree.join("stale.txt"), "stale\n").unwrap();
+            Ok(ok(None))
+        },
+        gate.clone(),
+    );
+    let first = case.store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(first.id, task.id);
+    let old_orch = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let old = tokio::spawn(async move { old_orch.run_task(first).await });
+    gate.started.notified().await;
+    lifecycle::pause(&case.store, &task.id).await.unwrap();
+    lifecycle::resume(&case.store, &task.id).await.unwrap();
+    gate.release.notify_one();
+    old.await.unwrap().unwrap();
+    let after = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(after.state, TaskState::Queued);
+    assert_eq!(after.outcome, None);
+    assert_eq!(after.failure_detail, None);
+    assert_eq!(after.attempts_used, 0);
+}
+
+#[tokio::test]
+async fn stale_execution_failure_does_not_overwrite_newer_execution() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "StaleFailure", "# Spec\nWork.\n").await;
+    let gate = Arc::new(Gate {
+        attempt: 1,
+        armed: AtomicBool::new(true),
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let calls = invocations.clone();
+    let executor = ScriptedExecutor::with_gate(
+        move |req| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                std::fs::write(req.worktree.join(format!("{}.txt", req.task_id)), "new\n").unwrap();
+                Ok(ok(None))
+            } else {
+                Ok(ExecutionOutcome {
+                    success: false,
+                    timed_out: false,
+                    exit_code: Some(1),
+                    output: "stale failure".to_string(),
+                    session_id: None,
+                })
+            }
+        },
+        gate.clone(),
+    );
+    let first = case.store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(first.id, task.id);
+    let first_generation = first.claim_generation;
+    let old_orch = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let old = tokio::spawn(async move { old_orch.run_task(first).await });
+    gate.started.notified().await;
+    lifecycle::pause(&case.store, &task.id).await.unwrap();
+    lifecycle::resume(&case.store, &task.id).await.unwrap();
+    let second = case.store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(second.id, task.id);
+    assert!(second.claim_generation > first_generation);
+    let new_orch = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    new_orch.run_task(second).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    gate.release.notify_one();
+    old.await.unwrap().unwrap();
+    let after = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(after.state, TaskState::Terminal);
+    assert_eq!(after.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(after.failure_detail, None);
+    assert_eq!(after.attempts_used, 1);
+    let events = case.store.task_events(&task.id).await.unwrap();
+    assert!(!events.iter().any(|e| e.kind == "result_failed"), "{events:?}");
+    let notes = case.store.list_notifications().await.unwrap();
+    assert!(
+        !notes.iter().any(|n| n.task_id == task.id && n.event == "failed"),
+        "stale failure generated a failure notification"
+    );
+}
+
+#[tokio::test]
+async fn worker_honors_bounded_claim_backoff_with_long_poll_interval() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "Backoff", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| false, succeed);
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_secs(5);
+    worker.max_concurrent_tasks = 1;
+    case.store.fail_next_claims(3);
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    // 100 + 200 + 400 ms backoff must retry well before a 5 s poll wait.
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_state(&case.store, &task.id, TaskState::Terminal),
+    )
+    .await
+    .expect("claim backoff waited for the polling interval instead of retrying");
+    assert_eq!(executor.calls(), vec![task.id.clone()]);
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_shutdown_terminates_factory_git_group_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "GitShutdown", "# Spec\nWork.\n").await;
+    let leader_path = case._tmp.path().join("git-leader.pid");
+    let child_path = case._tmp.path().join("git-child.pid");
+    let script_path = case._tmp.path().join("fake-git.sh");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  rev-parse)\n    if [ \"$2\" = \"--verify\" ]; then exit 1; fi\n    if [ \"$2\" = \"--show-toplevel\" ]; then pwd; exit 0; fi\n    echo \"0123456789abcdef0123456789abcdef01234567\"; exit 0 ;;\n  branch)\n    echo $$ > {leader}\n    (trap '' TERM; sleep 30) & echo $! > {child}\n    wait\n    ;;\n  *) exit 0 ;;\nesac\n",
+        leader = factory::executor::shell_quote(&leader_path.to_string_lossy()),
+        child = factory::executor::shell_quote(&child_path.to_string_lossy()),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut unrelated = Command::new("git")
+        .current_dir(&case.repo)
+        .args(["cat-file", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let unrelated_pid = unrelated.id() as i32;
+    assert!(controller_process_alive(unrelated_pid));
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(script_path.to_string_lossy().to_string()),
+        executor,
+    );
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    let leader_pid = wait_for_controller_pid_file(&leader_path).await;
+    let child_pid = wait_for_controller_pid_file(&child_path).await;
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after git shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while controller_process_alive(leader_pid) || controller_process_alive(child_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "factory-owned git process survived shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        controller_process_alive(unrelated_pid),
+        "unrelated git process was terminated by worker shutdown"
+    );
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(
+        interrupted.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec![task.id.as_str()]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_workspace_mutation_is_recoverable_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "GitRecover", "# Spec\nWork.\n").await;
+    let expected_ws =
+        factory::orchestrator::TaskWorkspace::new(&case.project_id, &task.id, "GitRecover").unwrap();
+    let expected_branch = expected_ws.branch.clone();
+    let leader_path = case._tmp.path().join("git-recover-leader.pid");
+    let child_path = case._tmp.path().join("git-recover-child.pid");
+    let script_path = case._tmp.path().join("fake-git-recover.sh");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  rev-parse)\n    if [ \"$2\" = \"--verify\" ]; then exit 1; fi\n    if [ \"$2\" = \"--show-toplevel\" ]; then pwd; exit 0; fi\n    git rev-parse \"$2\"; exit $? ;;\n  branch)\n    git branch \"$2\" \"$3\" || exit 1\n    echo $$ > {leader}\n    (sleep 30) & echo $! > {child}\n    wait\n    ;;\n  *) exit 0 ;;\nesac\n",
+        leader = factory::executor::shell_quote(&leader_path.to_string_lossy()),
+        child = factory::executor::shell_quote(&child_path.to_string_lossy()),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(script_path.to_string_lossy().to_string()),
+        executor,
+    );
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    let leader_pid = wait_for_controller_pid_file(&leader_path).await;
+    let child_pid = wait_for_controller_pid_file(&child_path).await;
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after interrupted mutation")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while controller_process_alive(leader_pid) || controller_process_alive(child_pid) {
+        assert!(std::time::Instant::now() < deadline, "git descendants survived shutdown");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The branch mutation already committed before interruption; the row has
+    // no branch evidence yet, so recovery must detect the derived branch.
+    let branch_ref = format!("refs/heads/{expected_branch}");
+    git(&case.repo, &["rev-parse", "--verify", branch_ref.as_str()]);
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(interrupted.len(), 1);
+    let recovered = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(recovered.outcome.as_deref(), Some("interrupted"));
+    lifecycle::retry(&case.store, &task.id).await.unwrap();
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    wait_for_state(&case.store, &task.id, TaskState::Terminal).await;
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
     tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }

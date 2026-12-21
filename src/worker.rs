@@ -17,6 +17,59 @@ pub struct Worker {
     pub max_concurrent_tasks: u32,
 }
 
+/// Persistent shutdown observation over a broadcast channel (R1).
+/// Treats already-observed state, lagged receivers and closed senders as
+/// shutdown so multiple signals arriving before consumption are never
+/// mistaken for an empty channel.
+struct Shutdown {
+    rx: tokio::sync::broadcast::Receiver<()>,
+    observed: bool,
+}
+
+impl Shutdown {
+    fn new(rx: tokio::sync::broadcast::Receiver<()>) -> Self {
+        Self {
+            rx,
+            observed: false,
+        }
+    }
+
+    fn observe_now(&mut self) -> bool {
+        if self.observed {
+            return true;
+        }
+        match self.rx.try_recv() {
+            Ok(())
+            | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                self.observed = true;
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
+        }
+        self.observed
+    }
+
+    async fn wait(&mut self) {
+        if self.observed {
+            return;
+        }
+        match self.rx.recv().await {
+            Ok(())
+            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+            | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                self.observed = true;
+            }
+        }
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 impl Worker {
     pub fn new(orchestrator: Orchestrator) -> Self {
         Self {
@@ -32,7 +85,7 @@ impl Worker {
     /// validation, repairs) finishes.
     pub async fn run(
         self,
-        mut shutdown: tokio::sync::broadcast::Receiver<()>,
+        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> anyhow::Result<()> {
         let store = self.orchestrator.store.clone();
         let interrupted = store.reconcile_interrupted().await?;
@@ -42,9 +95,6 @@ impl Worker {
                 t.id
             );
         }
-        // Runtime consumer: the startup-only [worker] section was validated
-        // by the CLI before constructing this worker; the dispatcher must
-        // not fail on a concurrency value edited later (R10).
         let notification_config = match crate::secrets::MachineConfig::load_runtime() {
             Ok(config) => config,
             Err(e) => {
@@ -52,8 +102,9 @@ impl Worker {
                 crate::secrets::MachineConfig::default()
             }
         };
+        let mut shutdown = Shutdown::new(shutdown_rx);
         if notification_config.notifications.telegram.enabled {
-            let dispatch_shutdown = shutdown.resubscribe();
+            let dispatch_shutdown = shutdown.rx.resubscribe();
             let dispatcher = crate::notifications::Dispatcher::new(store.clone());
             tokio::spawn(async move {
                 if let Err(e) = dispatcher.run(dispatch_shutdown).await {
@@ -69,33 +120,39 @@ impl Worker {
         );
         let poll_interval = self.poll_interval;
         let orchestrator = Arc::new(self.orchestrator);
-        let mut active: JoinSet<(String, crate::error::Result<()>)> = JoinSet::new();
-        // Slots are held by the JoinSet itself: `len()` is the exact number of
-        // pipelines still occupying a slot.
+        let mut active: JoinSet<(String, i64, crate::error::Result<()>)> = JoinSet::new();
         // Panic identity: `JoinError` only carries the tokio task id, so map
-        // it to the factory task id at spawn time (R22).
-        let mut pipeline_ids: HashMap<TokioTaskId, String> = HashMap::new();
+        // it to the factory task id and execution generation at spawn time
+        // (R9/R8).
+        let mut pipeline_ids: HashMap<TokioTaskId, (String, i64)> = HashMap::new();
         let mut shutting_down = false;
         let mut claim_backoff = Duration::from_millis(100);
+        let mut next_claim_at: Option<tokio::time::Instant> = None;
         loop {
-            // Fill free slots with the oldest queued tasks (R21): claiming
+            // Fill free slots with the oldest queued tasks (R17): claiming
             // stays atomic (`UPDATE ... WHERE state='queued'`), so a task
             // never runs twice even with several free slots. Once shutdown
-            // has been observed no further claim starts (R6).
+            // has been observed no further claim starts (R1/R2).
             while !shutting_down && active.len() < limit {
-                if shutdown.try_recv().is_ok() {
+                if shutdown.observe_now() {
                     shutting_down = true;
                     break;
+                }
+                if let Some(deadline) = next_claim_at {
+                    if tokio::time::Instant::now() < deadline {
+                        break;
+                    }
                 }
                 match store.claim_next_task().await {
                     Ok(Some(task)) => {
                         claim_backoff = Duration::from_millis(100);
+                        next_claim_at = None;
                         // A shutdown signal that arrived while the claim was
                         // in flight must not start a new pipeline. The claim
                         // already committed, so the row stays `running` and
                         // the next worker start reconciles it as interrupted
-                        // instead of it being silently stranded.
-                        if shutdown.try_recv().is_ok() {
+                        // instead of it being silently requeued (R2/R6).
+                        if shutdown.observe_now() {
                             shutting_down = true;
                             tracing::info!(
                                 "task {} claimed during shutdown; leaving it for interrupted reconciliation",
@@ -110,18 +167,24 @@ impl Worker {
                         );
                         let orchestrator = orchestrator.clone();
                         let id = task.id.clone();
-                        let mapped_id = id.clone();
+                        let generation = task.claim_generation;
+                        let mapped = (id.clone(), generation);
                         let handle = active.spawn(async move {
                             let result = orchestrator.run_task(task).await;
-                            (id, result)
+                            (id, generation, result)
                         });
-                        pipeline_ids.insert(handle.id(), mapped_id);
+                        pipeline_ids.insert(handle.id(), mapped);
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        claim_backoff = Duration::from_millis(100);
+                        next_claim_at = None;
+                        break;
+                    }
                     // A transient storage failure while claiming must not
-                    // terminate the worker or abort active pipelines: log it,
-                    // back off (bounded by the poll interval) and re-check
-                    // the queue on the next loop pass (R9).
+                    // terminate the worker or abort active pipelines: log it
+                    // and schedule a bounded backoff retry (R11/R12). The
+                    // main select below keeps processing completions and
+                    // panics while the retry deadline is pending (R13).
                     Err(e) => {
                         tracing::warn!(
                             "task claim failed: {e}; retrying in {} ms",
@@ -129,81 +192,97 @@ impl Worker {
                         );
                         let delay = claim_backoff;
                         claim_backoff = (claim_backoff * 2).min(poll_interval);
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = shutdown.recv() => shutting_down = true,
-                        }
+                        next_claim_at = Some(tokio::time::Instant::now() + delay);
                         break;
                     }
                 }
             }
-            if active.is_empty() {
-                if shutting_down {
+            if !shutting_down && shutdown.observe_now() {
+                shutting_down = true;
+            }
+            if shutting_down {
+                if active.is_empty() {
                     tracing::info!("worker shutting down");
                     return Ok(());
                 }
-                // Idle: wait for the next interval or shutdown.
-                tokio::select! {
-                    _ = tokio::time::sleep(poll_interval) => {}
-                    _ = shutdown.recv() => shutting_down = true,
-                }
-                continue;
-            }
-            if shutting_down {
                 tracing::info!(
                     "worker shutting down; stopping {} active executor(s)",
                     active.len()
                 );
                 // Abandon every running pipeline *before* signalling its
                 // process: dropping a future at its current await point
-                // (executor `child.wait()` or validation output collection)
                 // cancels the task without finalizing it, so the row stays
                 // running/validating and the next worker start reconciles it
-                // as interrupted (R6). Signalling first would let the
-                // pipeline observe the exit and record a terminal failure.
-                // The drops themselves tear down the managed process groups:
-                // `ExecutorGroup::Drop` and the validation
-                // `ProcessGroupGuard` SIGKILL each group and its descendants,
-                // `kill_on_drop` reaps the leaders, so no executor outlives
-                // shutdown.
+                // as interrupted (R4/R6). The drops tear down managed
+                // process groups: `ExecutorGroup::Drop`, the validation
+                // `ProcessGroupGuard` and the Git `GitProcessGuard` SIGKILL
+                // each group and its descendants.
                 active.abort_all();
-                while let Some(completed) = active.join_next().await {
-                    if let Err(join_err) = completed {
-                        // Cancellation is the expected outcome; a pipeline
-                        // that panicked concurrently still gets recorded.
-                        if !join_err.is_cancelled() {
-                            record_panic(&store, &mut pipeline_ids, &join_err).await;
+                while let Some(completed) = active.join_next_with_id().await {
+                    match completed {
+                        Ok((tokio_id, _)) => {
+                            pipeline_ids.remove(&tokio_id);
+                        }
+                        Err(join_err) => {
+                            if join_err.is_cancelled() {
+                                pipeline_ids.remove(&join_err.id());
+                            } else {
+                                record_panic(&store, &mut pipeline_ids, &join_err).await;
+                            }
                         }
                     }
                 }
                 return Ok(());
             }
+            if active.is_empty() {
+                if let Some(deadline) = next_claim_at {
+                    tokio::select! {
+                        _ = shutdown.wait() => { shutting_down = true; }
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
+                } else {
+                    // Idle: wait for the next interval or shutdown.
+                    tokio::select! {
+                        _ = shutdown.wait() => { shutting_down = true; }
+                        _ = tokio::time::sleep(poll_interval) => {}
+                    }
+                }
+                continue;
+            }
+            let retry_deadline = next_claim_at;
+            let can_retry_claim = active.len() < limit && retry_deadline.is_some();
             tokio::select! {
                 biased;
-                _ = shutdown.recv() => shutting_down = true,
+                _ = shutdown.wait() => shutting_down = true,
                 Some(completed) = active.join_next_with_id() => {
                     match completed {
-                        Ok((tokio_id, (_, Ok(())))) => {
+                        Ok((tokio_id, (_, _, Ok(())))) => {
                             pipeline_ids.remove(&tokio_id);
                         }
-                        Ok((tokio_id, (id, Err(e)))) => {
+                        Ok((tokio_id, (id, generation, Err(e)))) => {
                             pipeline_ids.remove(&tokio_id);
                             tracing::error!("task {} storage error: {e}", id);
                             // Defensive: force a terminal record so the task
                             // cannot be silently re-claimed. Failures never
-                            // break the loop (R34).
+                            // break the loop (R11).
                             let detail = format!("worker error: {e}");
-                            let _ = store
-                                .finish(
+                            if let Err(finish_err) = store
+                                .finish_owned(
                                     &id,
+                                    generation,
                                     TaskState::Failed,
                                     Some("failed"),
                                     Some((crate::task::Stage::Execution, &detail)),
                                     None,
                                 )
-                                .await;
+                                .await
+                            {
+                                tracing::error!(
+                                    "cannot record worker error for task {id}: {finish_err}"
+                                );
+                            }
                         }
-                        // A pipeline panicked: isolate it (R3). Record the
+                        // A pipeline panicked: isolate it (R9). Record the
                         // panicked task with the existing failure semantics
                         // and keep processing siblings — never return, which
                         // would drop the JoinSet and abort every sibling.
@@ -212,8 +291,9 @@ impl Worker {
                         }
                     }
                 }
+                _ = sleep_until_optional(retry_deadline), if can_retry_claim => {}
                 // Capacity may exist while tasks run: re-check the queue on
-                // the poll interval so new submissions start immediately.
+                // the poll interval so new submissions start promptly.
                 _ = tokio::time::sleep(poll_interval) => {}
             }
         }
@@ -222,29 +302,35 @@ impl Worker {
 
 /// Record a panicked pipeline as failed with the existing lifecycle
 /// semantics (`ERROR` outcome at the execution stage) and forget its
-/// identity mapping. Cancelled pipelines (shutdown) are ignored.
+/// identity mapping. Cancelled pipelines (shutdown) are ignored. Panic
+/// payloads are never persisted or logged (R10).
 async fn record_panic(
     store: &crate::storage::Store,
-    pipeline_ids: &mut HashMap<TokioTaskId, String>,
+    pipeline_ids: &mut HashMap<TokioTaskId, (String, i64)>,
     join_err: &tokio::task::JoinError,
 ) {
-    let Some(id) = pipeline_ids.remove(&join_err.id()) else {
-        tracing::error!("pipeline {join_err} has no task identity");
+    let Some((id, generation)) = pipeline_ids.remove(&join_err.id()) else {
+        tracing::error!("pipeline join error has no task identity");
         return;
     };
     if join_err.is_cancelled() {
         return;
     }
-    tracing::error!("task {} pipeline panicked: {join_err}", id);
-    let detail = format!("pipeline panicked: {join_err}");
+    let detail = if join_err.is_panic() {
+        "pipeline panicked"
+    } else {
+        "pipeline terminated unexpectedly"
+    };
+    tracing::error!("task {} {detail}", id);
     // Best-effort: if finalization itself fails (storage outage), the row
     // stays running and the next worker start reconciles it as interrupted.
     if let Err(e) = store
-        .finish(
+        .finish_owned(
             &id,
+            generation,
             TaskState::Failed,
             Some("ERROR"),
-            Some((crate::task::Stage::Execution, &detail)),
+            Some((crate::task::Stage::Execution, detail)),
             None,
         )
         .await

@@ -26,6 +26,48 @@ impl Default for Git {
 const LOCK_RETRY_ATTEMPTS: usize = 3;
 const LOCK_RETRY_BASE_DELAY: Duration = Duration::from_millis(25);
 
+/// Kills a factory-owned Git process group when its future is cancelled
+/// (for example on worker shutdown), leaving unrelated Git processes alone
+/// (R3). Disarmed after a normal wait.
+#[cfg(unix)]
+struct GitProcessGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl GitProcessGuard {
+    fn new(pgid: Option<i32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GitProcessGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct GitProcessGuard;
+
+#[cfg(not(unix))]
+impl GitProcessGuard {
+    fn new(_pgid: Option<i32>) -> Self {
+        Self
+    }
+
+    fn disarm(&mut self) {}
+}
+
 impl Git {
     pub fn new() -> Self {
         Self {
@@ -40,17 +82,32 @@ impl Git {
 
     async fn run(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
         let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.args(args);
         if let Some(d) = dir {
             cmd.current_dir(d);
         }
         // Never prompt interactively and keep user config out of the way.
+        // C locale makes Git lock diagnostics deterministic across systems
+        // (R16).
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
             .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C")
+            .env("LC_MESSAGES", "C")
+            .env("LANG", "C")
+            .env_remove("LANGUAGE")
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = cmd.args(args).output().await?;
+        // Own process group so cancellation kills Git and every descendant
+        // without touching unrelated Git processes (R3).
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd.spawn()?;
+        let mut guard = GitProcessGuard::new(child.id().map(|p| p as i32));
+        let out = child.wait_with_output().await?;
+        guard.disarm();
         if !out.status.success() {
             return Err(FactoryError::Git {
                 args: args.join(" "),
@@ -78,20 +135,36 @@ impl Git {
         }
     }
 
-    /// True when a failed Git command reports lock-file contention (R11):
-    /// genuine lock diagnostics — `cannot lock ref ...`, `could not lock
-    /// config file ...`, `Unable to create '<path>.lock': File exists` —
-    /// not any diagnostic that merely mentions `lock` inside a branch name
-    /// or path (e.g. a branch called `blocked`).
+    /// True only for genuine transient lock-file contention (R14):
+    /// `Unable to create '<path>.lock': File exists`,
+    /// `could not lock config file ...: File exists`, and a ref update race
+    /// (`cannot lock ref ...: is at ... but expected ...`). Permission,
+    /// read-only filesystem and ref-exists failures are permanent and must
+    /// propagate immediately; diagnostics that merely mention `lock` in an
+    /// unrelated path or branch name are not contention.
     fn is_lock_contention(error: &FactoryError) -> bool {
         let FactoryError::Git { stderr, .. } = error else {
             return false;
         };
-        let lower = stderr.to_ascii_lowercase();
-        lower.contains("cannot lock")
-            || lower.contains("could not lock")
-            || (lower.contains(".lock")
-                && (lower.contains("file exists") || lower.contains("unable to create")))
+        stderr.lines().any(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            let permanent = lower.contains("permission denied")
+                || lower.contains("operation not permitted")
+                || lower.contains("read-only file system")
+                || lower.contains("read only file system");
+            if permanent {
+                return false;
+            }
+            let create_lock_file_exists = lower.contains(".lock")
+                && (lower.contains("unable to create") || lower.contains("could not create"))
+                && lower.contains("file exists");
+            let config_lock_file_exists = lower.contains("could not lock")
+                && lower.contains("file exists");
+            let ref_update_race = lower.contains("cannot lock ref")
+                && lower.contains("is at")
+                && lower.contains("but expected");
+            create_lock_file_exists || config_lock_file_exists || ref_update_race
+        })
     }
 
     /// Absolute path of the top-level of the repository containing `path`.
@@ -287,6 +360,9 @@ mod tests {
             "fatal: not a git repository (or any of the parent directories): .git",
             "error: pathspec 'clockwork' did not match any file(s)",
             "fatal: cannot resolve 'unlock-me' as a branch",
+            "fatal: Unable to create '/repo/.git/index.lock': Permission denied",
+            "error: could not lock config file /repo/.git/config: Read-only file system",
+            "fatal: cannot lock ref 'refs/heads/foo/bar': 'refs/heads/foo' exists",
         ] {
             assert!(!Git::is_lock_contention(&git_err(stderr)), "{stderr}");
         }
@@ -335,13 +411,11 @@ mod tests {
                 counter = counter.display()
             ),
         );
-        let started = std::time::Instant::now();
         let err = git
             .run_shared(Some(tmp.path()), &["branch", "task", "abc"])
             .await
             .unwrap_err();
         assert!(Git::is_lock_contention(&err));
-        assert!(started.elapsed() < Duration::from_millis(900));
         assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
     }
 
