@@ -1,17 +1,36 @@
 # Installation
 
-Code Factory runs on macOS. The binary is a single Rust executable that
-provides the CLI, the MCP server, and the background worker.
+Code Factory (HCF) runs natively on **macOS** and **Linux**. The binary is a
+single Rust executable that provides the CLI, the MCP server, and the
+background worker. Both platforms use the same commands, project
+configuration and permission semantics.
 
-## Prerequisites
+## Choose your platform
+
+| Platform | Guide | Background manager | Sandbox | Credentials |
+| --- | --- | --- | --- | --- |
+| macOS | [macOS installation guide](installation-macos.md) | launchd LaunchAgent (`com.codefactory.worker`) | Seatbelt (`/usr/bin/sandbox-exec`) | macOS Keychain |
+| Linux | [Linux installation guide](installation-linux.md) | systemd user service (`factory-worker.service`) | Bubblewrap + seccomp (mandatory) | Kernel Keyring + Secret Service |
+
+Follow the platform guide from a fresh machine through a working background
+worker. Each guide includes dependency installation, verification,
+building, project setup, storage, credentials, service management and
+troubleshooting.
+
+## Prerequisites at a glance
 
 On the machine (the app itself needs these):
 
-- macOS with `/usr/bin/sandbox-exec` (present on all supported versions;
-  required to enforce executor permissions — restricted execution fails
-  with a diagnostic rather than running unsandboxed if unavailable).
-- `git` on `PATH` (the factory drives Git through the command-line tool).
-- A compatible executor command for the executor role. The default
+- **macOS:** `/usr/bin/sandbox-exec` (present on supported macOS versions;
+  required to enforce executor permissions), `git`, and Rust/Cargo to build.
+  The [macOS guide](installation-macos.md) covers Xcode command-line tools,
+  toolchain and sandbox verification.
+- **Linux:** `git`, Bubblewrap (`bwrap`), a kernel with seccomp filters and
+  unprivileged user namespaces, the systemd user manager (`systemctl --user`)
+  for background operation, and the Secret Service + kernel keyring for
+  credentials. The [Linux guide](installation-linux.md) provides verified
+  Ubuntu and Fedora build-time and runtime dependency commands.
+- Both platforms require a compatible executor command. The default
   `factory init` template uses OMP with Jevstice, but neither is a mandatory
   runtime dependency: point `[executor] command` at any harness that reads
   instructions from stdin, works in the assigned directory, and exits with a
@@ -21,8 +40,9 @@ For the executor (configured per project, not by the factory):
 
 - Whatever tooling your `[executor] command` and `[validation] commands`
   need. Validation commands default to an empty list (skipped); Factory
-  never discovers tests or assumes a programming language. Credentials stay
-  in the environment; nothing is stored in plaintext in the config.
+  never discovers tests or assumes a programming language. Machine
+  credentials are stored in the OS credential store and injected only when
+  allowlisted; nothing secret is stored in plaintext configuration.
 
 ## Install the binary
 
@@ -34,6 +54,7 @@ cargo install --path .
 Verify:
 
 ```sh
+command -v factory
 factory --help
 ```
 
@@ -46,21 +67,33 @@ $EDITOR .factory/config.toml
 factory projects        # confirm registration
 ```
 
-`factory init` never overwrites an existing `.factory/config.toml`.
+`factory init` never overwrites an existing `.factory/config.toml`. See
+[project setup](project-setup.md) for executor, validation and permission
+configuration. Platform-specific first-run and verification details are in
+the [macOS guide](installation-macos.md) and [Linux guide](installation-linux.md).
 
 ## Storage layout
 
-All persistent state lives under `~/Library/Application Support/factory/`:
+All persistent state lives under a single root:
+
+- **macOS:** `~/Library/Application Support/factory/`
+- **Linux:** `$XDG_DATA_HOME/factory/` when `XDG_DATA_HOME` is nonempty,
+  otherwise `~/.local/share/factory/`
+- **Both platforms:** a nonempty `FACTORY_HOME` overrides the platform
+  default. The CLI and background worker resolve the same root.
 
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox and authoritative structured task logs: projects, tasks, attempts, events, `task_log_events`, notifications |
+| `config.toml` | Machine-local configuration: secret allowlist and Telegram notifications |
 | `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
-| `logs/worker.log`, `logs/worker.err.log` | launchd worker logs |
-| `logs/tasks/<task>.log` | legacy per-task logs (migrated idempotently into SQLite as generic legacy output; original files preserved) |
+| `logs/lifecycle.log` | Append-only owner lifecycle transition log (pause/resume/retry/discard) |
+| `logs/tasks/<task>.log` | Legacy per-task logs (migrated idempotently into SQLite as generic legacy output; original files preserved) |
+| `logs/worker.log`, `logs/worker.err.log` | macOS launchd worker logs (Linux worker output goes to journald) |
 
 Set `FACTORY_HOME=/some/dir` to relocate everything (tests, non-standard
-installs).
+installs). The macOS and Linux guides describe storage verification and
+worker access in detail.
 
 ## Machine-wide secrets
 
@@ -79,6 +112,22 @@ Store values with `factory secrets set <NAME>` (secure, no-echo prompt) and
 check them with `factory secrets list`. Any environment variable name is
 supported; none are injected unless listed in this machine-local file.
 Projects cannot grant themselves access to machine credentials.
+
+- **macOS:** entries live in the login Keychain; see the
+  [macOS credential section](installation-macos.md#machine-wide-secrets-and-keychain).
+- **Linux:** entries use the kernel keyring persistent cache backed by
+  Secret Service; see the
+  [Linux credential section](installation-linux.md#machine-wide-secrets-and-credentials)
+  for headless and systemd worker details.
+
+Secrets are read from native storage immediately before each executor
+spawn, so rotating one with `factory secrets set` affects the next task
+without reinstalling or restarting the service. The worker's own
+environment is not modified. If a configured secret is missing or the
+native store is unavailable, the task fails at `executor_startup` with a
+diagnostic naming the secret; there is no environment or plaintext
+fallback. Secret values are never written to TOML, SQLite, generated
+service units, or logs.
 
 ## Telegram notifications
 
@@ -105,29 +154,42 @@ The token is never written to TOML, SQLite, or logs and is not injected into
 executors. Notification delivery runs asynchronously inside the background
 worker from the transactional SQLite outbox.
 
-Secrets are read from native storage immediately before each executor
-spawn, so rotating one with `factory secrets set` affects the next task
-without reinstalling or restarting the service. The worker's own
-environment is not modified. If a configured secret is missing or the
-native store is unavailable, the task fails at `executor_startup` with a
-diagnostic naming the secret; there is no environment or plaintext
-fallback.
+## Background service
 
-## Install the background service
+Both platforms manage the worker through the same CLI commands, using the
+native service manager exclusively:
 
 ```sh
-factory service install   # writes ~/Library/LaunchAgents/com.codefactory.worker.plist and loads it
-factory service status    # launchctl print output
-factory service logs      # tail worker logs
+factory service install   # writes and loads/starts the platform service
+factory service status    # platform service status
+factory service logs      # recent worker logs (journald on Linux)
 ```
 
-The LaunchAgent starts at login and keeps the worker running; if the worker
-exits with an error, launchd restarts it. To run in the foreground instead
-(useful while learning), skip the service and run:
+- **macOS:** installs `~/Library/LaunchAgents/com.codefactory.worker.plist`
+  and loads it with `launchctl`. See the
+  [macOS service instructions](installation-macos.md#install-the-background-service).
+- **Linux:** installs `~/.config/systemd/user/factory-worker.service` and
+  enables/starts it with `systemctl --user`. See the
+  [Linux service instructions](installation-linux.md#install-the-background-service).
+
+The service starts at login and restarts the worker on unexpected failure.
+To run in the foreground instead (useful while learning, or on Linux when
+no systemd user manager is available), skip the service and run:
 
 ```sh
 factory worker --poll-seconds 5
 ```
 
 Only one worker should claim tasks at a time; the claim itself is atomic in
-SQLite, so accidental overlap still cannot double-run a task.
+SQLite, so accidental overlap still cannot double-run a task. Platform
+guides cover service logs, foreground behavior, optional lingering on Linux
+and troubleshooting.
+
+## Documentation map
+
+- [macOS installation guide](installation-macos.md)
+- [Linux installation guide](installation-linux.md)
+- [Project setup](project-setup.md)
+- [CLI reference](cli.md)
+- [Updating](updating.md)
+- [Troubleshooting](troubleshooting.md)

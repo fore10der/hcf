@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -328,162 +327,9 @@ impl Default for CommandExecutor {
     }
 }
 
-/// Build the seatbelt sandbox profile enforcing permitted operations (R29).
-///
-/// Everything is allowed by default; the profile denies what the project
-/// configuration does not permit, so unsupported operations fail immediately
-/// with "Operation not permitted" instead of prompting.
-pub fn sandbox_profile(config: &ProjectConfig, worktree: &std::path::Path) -> String {
-    let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
-    if !config.permissions.is_allowed("network") {
-        lines.push("(deny network*)".to_string());
-    }
-    if !config.permissions.is_allowed("subprocess") {
-        // sandbox-exec and the shell must exec in place to start the agent.
-        // Block new processes instead; exec retains the sandbox.
-        lines.push("(deny process-fork)".to_string());
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        for cred in [".ssh", ".aws", ".gnupg", ".netrc"] {
-            lines.push(format!("(deny file-read* (subpath \"{home}/{cred}\"))"));
-        }
-    }
-    if !config.permissions.is_allowed("file_write") {
-        lines.push("(deny file-write*)".to_string());
-    }
-    // Git metadata is always read-only for executors, regardless of the
-    // configured permissions or command filtering. Protect the worktree
-    // `.git` indirection, the worktree-specific Git directory and the
-    // shared repository Git directory (refs, objects, config, hooks).
-    for path in git_metadata_paths(worktree) {
-        let escaped = sbpl_escape(&path.to_string_lossy());
-        lines.push(format!("(deny file-write* (literal \"{escaped}\"))"));
-        lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
-    }
-    // Factory configuration is never writable by executors. Protect both the
-    // worktree copy (if tracked) and the primary repository's `.factory`.
-    let mut factory_dirs = vec![worktree.join(".factory")];
-    if let Some(repo) = main_repo_root(worktree) {
-        factory_dirs.push(repo.join(".factory"));
-    }
-    for dir in factory_dirs {
-        let mut candidates = vec![dir.clone()];
-        if let Ok(canonical) = dir.canonicalize() {
-            candidates.push(canonical);
-        }
-        for candidate in candidates {
-            let escaped = sbpl_escape(&candidate.to_string_lossy());
-            lines.push(format!("(deny file-write* (literal \"{escaped}\"))"));
-            lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
-        }
-    }
-    lines.join("\n")
-}
-
-/// Filesystem locations holding Git metadata for a worktree.
-///
-/// Includes both the raw worktree paths and canonicalized paths so macOS
-/// symlinks (for example `/var` -> `/private/var`) cannot bypass the denies.
-fn git_metadata_paths(worktree: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let git_entry = worktree.join(".git");
-    paths.push(git_entry.clone());
-    if let Ok(canonical) = git_entry.canonicalize() {
-        paths.push(canonical);
-    }
-
-    let git_dir = if git_entry.is_file() {
-        std::fs::read_to_string(&git_entry)
-            .ok()
-            .and_then(|text| {
-                text.trim()
-                    .strip_prefix("gitdir:")
-                    .map(|rest| rest.trim().to_string())
-            })
-            .map(|raw| {
-                let path = PathBuf::from(raw);
-                if path.is_absolute() {
-                    path
-                } else {
-                    worktree.join(path)
-                }
-            })
-    } else if git_entry.is_dir() {
-        Some(git_entry)
-    } else {
-        None
-    };
-
-    if let Some(git_dir) = git_dir {
-        paths.push(git_dir.clone());
-        if let Ok(canonical) = git_dir.canonicalize() {
-            paths.push(canonical);
-        }
-        if let Ok(commondir) = std::fs::read_to_string(git_dir.join("commondir")) {
-            let raw = commondir.trim();
-            if !raw.is_empty() {
-                let common = PathBuf::from(raw);
-                let common = if common.is_absolute() {
-                    common
-                } else {
-                    git_dir.join(common)
-                };
-                paths.push(common.clone());
-                if let Ok(canonical) = common.canonicalize() {
-                    paths.push(canonical);
-                }
-            }
-        }
-    }
-
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-/// Resolve the primary repository root for a linked Git worktree.
-fn main_repo_root(worktree: &Path) -> Option<PathBuf> {
-    let git_entry = worktree.join(".git");
-    if !git_entry.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&git_entry).ok()?;
-    let raw = text.trim().strip_prefix("gitdir:")?.trim();
-    let git_dir = PathBuf::from(raw);
-    let git_dir = if git_dir.is_absolute() {
-        git_dir
-    } else {
-        worktree.join(git_dir)
-    };
-    let common = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .map(|raw| {
-            let p = PathBuf::from(raw.trim());
-            if p.is_absolute() {
-                p
-            } else {
-                git_dir.join(p)
-            }
-        })
-        .unwrap_or(git_dir);
-    let common = common.canonicalize().unwrap_or(common);
-    if common.file_name() == Some(OsStr::new(".git")) {
-        common.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
-}
-
-fn sbpl_escape(path: &str) -> String {
-    path.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn sandbox_available() -> bool {
-    std::env::var("FACTORY_SANDBOX")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-        && std::path::Path::new("/usr/bin/sandbox-exec").exists()
-}
+/// macOS Seatbelt profile builder, preserved at its existing public path.
+#[cfg(target_os = "macos")]
+pub use crate::sandbox::sandbox_profile;
 
 fn discover_session_file(dir: &Path) -> Result<String> {
     let mut files = Vec::new();
@@ -579,15 +425,38 @@ impl CommandExecutor {
             }
         }
 
-        let sandbox_ok = self.sandbox_override.unwrap_or_else(sandbox_available);
-        if !sandbox_ok {
+        if self.sandbox_override == Some(false) {
             return Err(FactoryError::SandboxUnavailable {
-                message: "restricted execution requires OS sandbox enforcement, but /usr/bin/sandbox-exec is unavailable or FACTORY_SANDBOX=0".to_string(),
+                message: crate::sandbox::unavailable_message(),
             });
         }
 
         let persistent = session.mode == SessionMode::Persistent;
         let restoring = persistent && session.session_id.is_some();
+
+        // Multiline TOML commands (for example the `factory init` template)
+        // end with a newline; appending session arguments after trailing
+        // whitespace would make /bin/sh run them as a separate command
+        // (exit 127). Trailing whitespace is shell-insignificant, so trim
+        // before appending for both start and resume.
+        let mut effective_command = config.executor.command.trim_end().to_owned();
+        if persistent {
+            let args = if restoring {
+                config.executor.session.resume_args()
+            } else {
+                config.executor.session.start_args()
+            };
+            if !args.is_empty() {
+                effective_command.push(' ');
+                effective_command.push_str(args);
+            }
+        }
+
+        // Mandatory platform sandbox: refuse startup before any session or
+        // process side effects when it cannot be constructed or enforced.
+        let skip_probe = self.sandbox_override == Some(true);
+        let mut launch =
+            crate::sandbox::prepare(&config, &worktree, &effective_command, skip_probe)?;
         if let Some(existing) = session.session_id.as_deref() {
             if !Path::new(existing).exists() {
                 return Err(FactoryError::Session(format!(
@@ -609,32 +478,9 @@ impl CommandExecutor {
             })?;
         }
 
-        // Multiline TOML commands (for example the `factory init` template)
-        // end with a newline; appending session arguments after trailing
-        // whitespace would make /bin/sh run them as a separate command
-        // (exit 127). Trailing whitespace is shell-insignificant, so trim
-        // before appending for both start and resume.
-        let mut effective_command = config.executor.command.trim_end().to_owned();
-        if persistent {
-            let args = if restoring {
-                config.executor.session.resume_args()
-            } else {
-                config.executor.session.start_args()
-            };
-            if !args.is_empty() {
-                effective_command.push(' ');
-                effective_command.push_str(args);
-            }
-        }
-
-        let profile = sandbox_profile(&config, &worktree);
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg(format!(
-            "exec /usr/bin/sandbox-exec -p {} /bin/sh -c {}",
-            shell_quote(&profile),
-            shell_quote(&effective_command)
-        ));
+        let mut cmd = launch.command();
         cmd.current_dir(&worktree)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -694,6 +540,7 @@ impl CommandExecutor {
             command: config.executor.command.clone(),
             message: e.to_string(),
         })?;
+        launch.close_inherited_fds();
         // Publish the child pid (process-group leader, R30) so lifecycle
         // commands can gracefully stop active execution; removed on exit.
         let _pid_file = child.id().and_then(|pid| {
@@ -942,6 +789,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_denies_unlisted() {
         let mut config = base_config("true");
@@ -1946,7 +1794,12 @@ inject = ["TYPESAFE_API_KEY"]
     fn factory_sandbox_zero_disables_sandbox_availability() {
         if std::env::var_os("FACTORY_SANDBOX_ZERO_CHILD").is_some() {
             std::env::set_var("FACTORY_SANDBOX", "0");
-            assert!(!sandbox_available());
+            let worktree = tempfile::tempdir().unwrap();
+            let config = test_executor_config("true");
+            assert!(matches!(
+                crate::sandbox::prepare(&config, worktree.path(), "true", false),
+                Err(FactoryError::SandboxUnavailable { .. })
+            ));
             return;
         }
         let exe = std::env::current_exe().unwrap();

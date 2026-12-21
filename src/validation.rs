@@ -197,6 +197,7 @@ async fn run_command(
     cmd.arg("-c")
         .arg(command)
         .current_dir(worktree)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -226,6 +227,7 @@ async fn run_command(
         }
     };
     let pid = child.id();
+    let mut group_guard = ProcessGroupGuard::new(pid.map(|p| p as i32));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut stdout_task = tokio::spawn(read_stream(
@@ -243,7 +245,10 @@ async fn run_command(
 
     let wait = tokio::time::timeout(timeout, child.wait()).await;
     let (status, timed_out) = match wait {
-        Ok(Ok(status)) => (Some(status), false),
+        Ok(Ok(status)) => {
+            group_guard.disarm();
+            (Some(status), false)
+        }
         Ok(Err(e)) => {
             let message = format!("validation command '{command}' failed while waiting: {e}");
             if let Some(reporter) = event_log {
@@ -272,6 +277,7 @@ async fn run_command(
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            group_guard.disarm();
             (None, true)
         }
     };
@@ -353,6 +359,30 @@ async fn run_command(
 /// Retained validation text is bounded independently of total output; the
 /// complete stream still reaches SQLite as ordered events.
 const VALIDATION_CAPTURE_MAX_BYTES: usize = 256 * 1024;
+
+/// Kills a validation command's process group if the future is cancelled
+/// (for example on worker shutdown) before the command is reaped.
+struct ProcessGroupGuard(Option<i32>);
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<i32>) -> Self {
+        Self(pid)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 async fn read_stream<R>(
     reader: Option<R>,

@@ -193,21 +193,35 @@ pub fn stop_executor(task_id: &str) {
         let _ = std::fs::remove_file(&pid_path);
         return;
     };
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        // Stale pid file: the process is already gone.
+    let leader_exists = || unsafe { libc::kill(pid, 0) == 0 };
+    let group_exists = || unsafe { libc::kill(-pid, 0) == 0 };
+    if !leader_exists() && !group_exists() {
+        // Stale pid file: the process and its group are already gone.
         let _ = std::fs::remove_file(&pid_path);
         return;
     }
-    // The executor runs as its own process group leader (R30).
-    unsafe { libc::kill(-pid, libc::SIGTERM) };
-    for _ in 0..100 {
-        if unsafe { libc::kill(pid, 0) } != 0 {
+    // The executor runs as its own process group leader (R30). Signal the
+    // whole group, and escalate to SIGKILL if any group member survives even
+    // when the leader itself has already exited and been reaped.
+    if group_exists() {
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+    } else {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    let mut remaining = true;
+    for _ in 0..20 {
+        if !leader_exists() && !group_exists() {
+            remaining = false;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    if remaining {
+        if group_exists() {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        } else {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
     let _ = std::fs::remove_file(&pid_path);
 }

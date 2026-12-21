@@ -135,7 +135,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
-    /// Manage the launchd background service
+    #[cfg_attr(target_os = "macos", doc = "Manage the launchd background service")]
+    #[cfg_attr(target_os = "linux", doc = "Manage the systemd user background service")]
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -176,17 +177,22 @@ pub enum SecretsAction {
 
 #[derive(Subcommand)]
 pub enum ServiceAction {
-    /// Install and start the LaunchAgent
+    #[cfg_attr(target_os = "macos", doc = "Install and start the LaunchAgent")]
+    #[cfg_attr(target_os = "linux", doc = "Install and start the systemd user service")]
     Install,
-    /// Start (kickstart) the service
+    #[cfg_attr(target_os = "macos", doc = "Start (kickstart) the service")]
+    #[cfg_attr(target_os = "linux", doc = "Start the systemd user service")]
     Start,
-    /// Stop (bootout) the service
+    #[cfg_attr(target_os = "macos", doc = "Stop (bootout) the service")]
+    #[cfg_attr(target_os = "linux", doc = "Stop the systemd user service")]
     Stop,
     /// Restart the service
     Restart,
-    /// Print launchd service status
+    #[cfg_attr(target_os = "macos", doc = "Print launchd service status")]
+    #[cfg_attr(target_os = "linux", doc = "Show systemd user service status")]
     Status,
-    /// Tail worker logs
+    #[cfg_attr(target_os = "macos", doc = "Tail worker logs")]
+    #[cfg_attr(target_os = "linux", doc = "Show recent worker journal entries")]
     Logs {
         #[arg(long, default_value_t = 40)]
         lines: usize,
@@ -920,7 +926,7 @@ async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {
     let worker = Worker::new(orchestrator);
     let mut worker = worker;
     worker.poll_interval = std::time::Duration::from_secs(poll_seconds.max(1));
-    // Graceful shutdown on SIGTERM/SIGINT (launchd bootout sends SIGTERM).
+    // Graceful shutdown on SIGTERM/SIGINT (service stop sends SIGTERM).
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let term_tx = tx.clone();
     tokio::spawn(async move {
@@ -955,41 +961,61 @@ async fn cmd_mcp() -> Result<std::process::ExitCode> {
 fn cmd_service(action: ServiceAction) -> Result<std::process::ExitCode> {
     match action {
         ServiceAction::Install => {
-            let plist = service::install()?;
-            println!("installed LaunchAgent: {}", plist.display());
-            println!("worker logs: {}", paths::logs_dir()?.display());
+            let path = service::install()?;
+            #[cfg(target_os = "linux")]
+            {
+                println!("installed systemd user service: {}", path.display());
+                println!(
+                    "worker logs: journalctl --user -u {} (or `factory service logs`)",
+                    paths::SYSTEMD_UNIT
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("installed LaunchAgent: {}", path.display());
+                println!("worker logs: {}", paths::logs_dir()?.display());
+            }
         }
         ServiceAction::Start => {
             service::start()?;
+            #[cfg(target_os = "linux")]
+            println!("systemd user service started");
+            #[cfg(not(target_os = "linux"))]
             println!("service started");
         }
         ServiceAction::Stop => {
             service::stop()?;
+            #[cfg(target_os = "linux")]
+            println!("systemd user service stopped");
+            #[cfg(not(target_os = "linux"))]
             println!("service stopped");
         }
         ServiceAction::Restart => {
             service::restart()?;
+            #[cfg(target_os = "linux")]
+            println!("systemd user service restarted");
+            #[cfg(not(target_os = "linux"))]
             println!("service restarted");
         }
         ServiceAction::Status => match service::status() {
-            Ok(out) => print!("{out}"),
+            Ok(out) => {
+                if out.ends_with('\n') || out.is_empty() {
+                    print!("{out}");
+                } else {
+                    println!("{out}");
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Err(e) => return Err(e),
+            #[cfg(not(target_os = "linux"))]
             Err(e) => println!("service not running: {e}"),
         },
         ServiceAction::Logs { lines } => {
-            let log = paths::logs_dir()?.join("worker.log");
-            let err_log = paths::logs_dir()?.join("worker.err.log");
-            for path in [log, err_log] {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        println!("==> {} <==", path.display());
-                        let all: Vec<&str> = content.lines().collect();
-                        let start = all.len().saturating_sub(lines);
-                        for line in &all[start..] {
-                            println!("{line}");
-                        }
-                    }
-                    Err(_) => println!("==> {} <== (no log yet)", path.display()),
-                }
+            let out = service::logs(lines)?;
+            if out.ends_with('\n') || out.is_empty() {
+                print!("{out}");
+            } else {
+                println!("{out}");
             }
         }
     }

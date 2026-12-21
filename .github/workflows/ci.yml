@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify macOS sandbox prerequisite
+        run: test -x /usr/bin/sandbox-exec
+      - name: Test on macOS
+        run: cargo test --all-targets
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev bubblewrap curl
+      - name: Permit unprivileged user namespaces for Bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Verify Bubblewrap namespaces prerequisite
+        run: bwrap --ro-bind / / --dev /dev --unshare-net /bin/true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test on Linux
+        run: cargo test --all-targets
+
+  systemd-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev bubblewrap dbus-user-session gnome-keyring keyutils
+      - name: Permit unprivileged user namespaces for Bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Linux binary
+        run: cargo build --locked
+      - name: Run deterministic Linux service tests
+        run: |
+          cargo test --locked --test linux_service
+          cargo test --locked --test linux_sandbox
+      - name: Probe native Linux credentials
+        run: cargo test --locked --test linux_credentials -- --nocapture
+      - name: Run real systemd user service integration
+        run: cargo test --locked --test linux_systemd_real -- --ignored --nocapture

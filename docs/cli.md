@@ -136,8 +136,11 @@ legacy output without fabricating timestamps or attempts.
 
 Run the background worker in the foreground (default poll 5s). Claims the
 oldest queued task, executes it end to end, repeats. Idle polls are a
-single DB query. `Ctrl-C` or SIGTERM stops it between tasks; a task killed
-mid-run is reconciled to `interrupted` by the next worker start.
+single DB query. `Ctrl-C` or SIGTERM stops it; an active executor process
+group and its descendants are terminated on shutdown. A task interrupted
+mid-run is reconciled to `interrupted` by the next worker start. Foreground
+operation does not require a service manager (on Linux it works without a
+systemd user manager).
 
 ### `factory mcp`
 
@@ -145,7 +148,26 @@ Serve the MCP interface over stdio (see agent-integration.md).
 
 ### `factory service install|start|stop|restart|status|logs [--lines <n>]`
 
-Manage the launchd LaunchAgent `com.codefactory.worker`.
+Manage the background worker with the platform's native service manager.
+Platform implementations are selected at compile time; there is no
+fallback daemon manager.
+
+- **macOS:** launchd LaunchAgent `com.codefactory.worker` at
+  `~/Library/LaunchAgents/com.codefactory.worker.plist` (`launchctl`).
+  `factory service logs` tails `logs/worker.log` and `logs/worker.err.log`.
+- **Linux:** systemd user service `factory-worker.service` at
+  `~/.config/systemd/user/factory-worker.service` (`systemctl --user`).
+  `install` writes the unit, runs `daemon-reload`, enables the unit for
+  login startup and restarts it without root; reinstall applies changed
+  definitions without duplicate services/workers. `status` reports
+  `systemctl --user status`; `logs` runs
+  `journalctl --user -u factory-worker.service -n <lines> --no-pager`
+  (default 40 lines). Explicit `stop` keeps the worker stopped. If
+  `systemctl`, the user manager or user session is unavailable, commands
+  return actionable diagnostics suggesting `factory worker`; no
+  alternative daemon is launched. See
+  [Linux installation](installation-linux.md) and
+  [macOS installation](installation-macos.md).
 
 ### `factory secrets set <NAME>`
 

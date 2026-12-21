@@ -36,10 +36,13 @@ never fetches from remotes. Create/rename the branch or point
 ### 7. Task fails at `executor_startup`
 
 The `[executor] command` could not be launched (missing binary, bad shell
-syntax). The failure detail includes the command and OS error. For the
-launchd service, remember the PATH launchd sees is the one written into the
-plist at `factory service install` time — reinstall after changing your
-PATH expectations.
+syntax). The failure detail includes the command and OS error. Background
+services run with the `PATH` captured at `factory service install` time
+(launchd plist on macOS, systemd user unit on Linux) — reinstall after
+changing your `PATH` expectations, or use an absolute executor path. See
+[troubleshooting on macOS](installation-macos.md#troubleshooting-on-macos)
+and
+[troubleshooting on Linux](installation-linux.md#troubleshooting-on-linux).
 
 ### 8. Task fails at `execution` (exit N)
 
@@ -50,12 +53,12 @@ do not trigger automatic repair.
 
 ### 9. Task fails at `permission_enforcement`
 
-`permission_enforcement` now indicates an explicit sandbox setup or startup
-failure: OS sandbox enforcement is unavailable (missing
-`/usr/bin/sandbox-exec` or `FACTORY_SANDBOX=0`), initialization failed, or
-the configured permission set contains an unsupported operation. Restricted
-execution always requires the sandbox; Factory refuses to run restricted
-executors unsandboxed.
+`permission_enforcement` indicates a sandbox setup or startup failure.
+Check for unsupported operations in `[permissions] allow` and ensure
+`FACTORY_SANDBOX=0` is absent from the worker environment. On macOS, verify
+that `/usr/bin/sandbox-exec` is available. On Linux, check the diagnostic
+for missing Bubblewrap, restricted namespaces or seccomp initialization
+failures. Factory refuses to run restricted executors unsandboxed.
 
 Factory does not scan executor output for permission-denial phrases. A
 prohibited operation is denied by the OS sandbox, but an executor that
@@ -135,16 +138,24 @@ the OS native credential store, or the store is unavailable/locked. Run
 `factory secrets list` to see which names are `missing` or `unavailable`,
 then `factory secrets set <NAME>` to register or rotate the value. Factory
 never falls back to environment variables or files; if the native store is
-unavailable, unlock or start the OS credential service and retry. The
-diagnostic names the secret but never prints its value.
+unavailable, unlock or start the OS credential service and retry.
+- macOS: unlock the login Keychain (Keychain Access); the LaunchAgent
+  worker runs as your user and reads the same Keychain entries.
+- Linux: ensure a Secret Service provider (for example `gnome-keyring`) is
+  installed and unlocked, and the user session bus is at
+  `unix:path=/run/user/$(id -u)/bus`. See
+  [Linux credential troubleshooting](installation-linux.md#credential-errors-and-headless-limitations).
+
+The diagnostic names the secret but never prints its value.
 
 ## Useful one-liners
 
 ```sh
 factory history TASK-001              # full event timeline + attempt table
-factory service logs --lines 200      # worker log tail
-sqlite3 ~/Library/Application\ Support/factory/factory.db \
-  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"
-sqlite3 ~/Library/Application\ Support/factory/factory.db \
-  "SELECT task_id,attempt_number,validation_verdict,outcome FROM task_attempts ORDER BY id DESC LIMIT 10"
+factory service logs --lines 200      # worker log tail (journald on Linux)
+journalctl --user -u factory-worker.service -n 200 --no-pager   # Linux worker logs
+sqlite3 "$HOME/Library/Application Support/factory/factory.db" \
+  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"   # macOS
+sqlite3 "${FACTORY_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/factory}/factory.db" \
+  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"   # Linux
 ```

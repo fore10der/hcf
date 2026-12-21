@@ -81,7 +81,8 @@ compatible command can replace it without touching Factory.
   base branch).
 - `CI=1` set; it must not prompt for input. `$FACTORY_ATTEMPT` and
   `$FACTORY_MAX_ATTEMPTS` expose attempt progress.
-- Permissions enforced by the seatbelt sandbox. Prohibited operations are
+- Seatbelt (`/usr/bin/sandbox-exec`) on macOS and Bubblewrap + seccomp on
+  Linux enforce project permissions. Prohibited operations are
   denied by the OS rather than hanging on a prompt; the executor may handle
   a denial and still exit successfully. Factory does not infer runtime
   permission violations from executor output, and permission-related text

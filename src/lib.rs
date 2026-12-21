@@ -18,6 +18,7 @@ pub mod notifications;
 pub mod orchestrator;
 pub mod paths;
 pub mod projects;
+pub mod sandbox;
 pub mod secrets;
 pub mod service;
 pub mod storage;

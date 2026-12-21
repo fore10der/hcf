@@ -122,6 +122,61 @@ async fn pause_accepts_running_tasks() {
     assert_eq!(record.state, TaskState::Paused);
 }
 
+#[cfg(unix)]
+#[test]
+fn stop_executor_terminates_descendants_after_leader_exits() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let _ = &*FACTORY_HOME;
+    let task_id = format!("TASK-STOP-{}", std::process::id());
+    let logs = factory::paths::task_logs_dir().unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    let pid_path = factory::paths::task_pid_path(&task_id).unwrap();
+    let child_pid_path = logs.join(format!("{task_id}.child.pid"));
+    let script = format!(
+        "trap 'exit 0' TERM; (trap '' TERM; sleep 30) & echo $! > {}; wait",
+        factory::executor::shell_quote(&child_pid_path.to_string_lossy())
+    );
+    let mut leader = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_path, leader.id().to_string()).unwrap();
+
+    let started = Instant::now();
+    let descendant_pid: i32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&child_pid_path) {
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "descendant pid file was not created"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let waiter = std::thread::spawn(move || {
+        let _ = leader.wait();
+    });
+    lifecycle::stop_executor(&task_id);
+    waiter.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(descendant_pid, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "descendant {descendant_pid} survived executor cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!pid_path.exists());
+    let _ = std::fs::remove_file(&child_pid_path);
+}
+
 #[tokio::test]
 async fn lifecycle_actions_reject_wrong_states() {
     let tmp = tempfile::tempdir().unwrap();

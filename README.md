@@ -4,6 +4,8 @@ HCF automates the work of turning a task into a code change. **The goal is a ful
 
 Today, HCF handles the middle of that workflow. Submit a Markdown specification and a background worker runs your coding agent in a separate Git worktree. HCF runs the checks you configure, sends failures back for repair, and commits the result on a local branch. You can keep working in your own checkout.
 
+HCF runs natively on **macOS** and **Linux** with the same CLI, project configuration and permission semantics.
+
 [Quick start](#quick-start) · [How it works today](#how-it-works-today) · [Task outcomes](#task-outcomes) · [Documentation](#documentation) · [Roadmap](#roadmap)
 
 ## From task intake to merge
@@ -13,10 +15,10 @@ The two remaining manual steps are getting work into the queue and merging the r
 | Stage | Available today | Planned |
 | --- | --- | --- |
 | Task intake | Submit a standalone specification through the CLI or an MCP client. | Automatically queue work from connected issue trackers and project tools. |
-| Implementation | Run a project’s chosen coding agent in an isolated worktree. | Split complex tasks and distribute work across workers. |
+| Implementation | Run a project’s chosen coding agent in an isolated worktree on macOS or Linux. | Split complex tasks and distribute work across workers. |
 | Validation and review | Run configured commands and retry failed checks within an attempt limit. | Add independent review and use CI failures to trigger repairs. |
 | Merge | HCF commits to a local branch. You review and merge it. | Merge eligible changes automatically. Projects can still require human approval where needed. |
-| Device support | Run the worker on macOS. | Extend support to Linux, Windows, and WSL, with remote execution across devices. |
+| Device support | Run the worker natively on macOS and Linux. | Extend support to Windows and WSL, with remote execution across devices. |
 
 For example, the goal is for a checkout bug filed in an issue tracker to enter the queue automatically. HCF would prepare a patch, run the project’s checks, repair failures, and merge the change once it meets the project’s criteria. The [roadmap](#roadmap) tracks which parts are available.
 
@@ -41,11 +43,39 @@ Suppose the checkout button should say **Review order** instead of **Continue**.
 
 The last case is where HCF saves you a round of supervision. You can review the resulting branch and the validation history together. The checks still need to cover the behavior you care about.
 
+## Platform support
+
+| Capability | macOS | Linux |
+| --- | --- | --- |
+| Native execution | Yes | Yes |
+| Foreground worker (`factory worker`) | Yes | Yes |
+| Background manager | launchd LaunchAgent (`com.codefactory.worker`) | systemd user service (`factory-worker.service`) |
+| Sandbox | Seatbelt (`/usr/bin/sandbox-exec`) | Bubblewrap + seccomp (mandatory) |
+| Credentials | macOS Keychain | Kernel Keyring + Secret Service |
+| Git worktrees | Yes | Yes |
+| Independent validation and repair | Yes | Yes |
+| Persistent and stateless sessions | Yes | Yes |
+| Default storage | `~/Library/Application Support/factory/` | `$XDG_DATA_HOME/factory/` or `~/.local/share/factory/` |
+| Background worker logs | Files under `logs/` | journald (`journalctl --user -u factory-worker.service`) |
+
+`FACTORY_HOME` overrides storage on both platforms. Platform implementations are selected automatically at compile time; there are no new CLI flags, configuration keys or runtime backend switches.
+
+### Prerequisites and limitations
+
+- **macOS:** `/usr/bin/sandbox-exec`, `git`, Rust/Cargo to build, and a compatible executor command. See the [macOS installation guide](docs/installation-macos.md).
+- **Linux:** `git`, Bubblewrap (`bwrap`), a kernel with seccomp filters and unprivileged user namespaces, the systemd user manager (`systemctl --user`) for background operation, and the Secret Service + kernel keyring for credentials. See the [Linux installation guide](docs/installation-linux.md) for Ubuntu and Fedora commands.
+- Both sandboxes are required. If the platform sandbox or a required capability is unavailable, or `FACTORY_SANDBOX=0`, HCF refuses to start the executor instead of running unsandboxed.
+- The worker runs one task at a time across registered repositories on both platforms.
+- The MCP server uses local stdio. There is no remote MCP transport.
+- The worker cannot ask for clarification during execution.
+- HCF does not automatically push, open pull requests, merge, or deploy.
+- Existing project configuration files do not automatically pick up changes to the `factory init` template. Review them when upgrading.
+
 ## How it works today
 
 1. **Submit a task.** Use the CLI or an MCP client. Both write to the same SQLite queue across projects. Include the requirements and acceptance criteria in the specification because the worker cannot ask follow-up questions.
 2. **Isolate the work.** The worker claims the oldest queued task and creates a branch and worktree from the project's configured local base branch. The executor gets a dedicated session directory and a read-only copy of the original specification at `$FACTORY_SPEC_PATH`.
-3. **Run the agent.** HCF passes instructions on standard input. The macOS sandbox protects Git metadata and Factory configuration from executor writes.
+3. **Run the agent.** HCF passes instructions on standard input. Seatbelt on macOS and Bubblewrap + seccomp on Linux enforce project permissions and protect Git metadata and Factory configuration from executor writes. Both sandboxes deny reads of `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.netrc`.
 4. **Validate and repair.** HCF runs the configured checks after each implementation or repair attempt. When validation commands are configured, HCF's prompt tells the executor that HCF owns verification and validation, so the executor focuses on implementation, tests, and review instead of running builds or tests itself. Projects without configured commands retain the executor's existing autonomy. On validation failure, HCF sends a structured report to the executor in the same worktree. The project can reuse the conversation or start a fresh one. The default budget is **10 attempts total**, including the first.
 5. **Hand back the branch.** After validation passes or HCF skips it because no commands are configured, HCF handles the implementation commit. You decide whether to merge, push, or open a pull request.
 
@@ -66,7 +96,10 @@ The default prompt tells the agent to use Jevstice throughout the task and to co
 
 ## Quick start
 
-On macOS, install the Rust binary from the HCF repository. See [installation](docs/installation.md) for prerequisites and executor setup.
+HCF is a single Rust executable that provides the CLI, the MCP server, and the worker. Install it natively on macOS or Linux:
+
+- **macOS:** follow the [macOS installation guide](docs/installation-macos.md) for Xcode command-line tools, sandbox verification, Keychain setup and LaunchAgent service.
+- **Linux:** follow the [Linux installation guide](docs/installation-linux.md) for Ubuntu/Fedora build and runtime packages, Bubblewrap and seccomp verification, credential setup and systemd user service.
 
 ```sh
 cargo install --path .
@@ -104,7 +137,14 @@ factory show TASK-001
 factory logs TASK-001 --follow
 ```
 
-For background operation, follow the [macOS LaunchAgent instructions](docs/installation.md).
+For background operation:
+
+- **macOS:** [LaunchAgent instructions](docs/installation-macos.md#install-the-background-service) (`launchctl`, `com.codefactory.worker` plist, logs under the Application Support `logs/` directory).
+- **Linux:** [systemd user service instructions](docs/installation-linux.md#install-the-background-service) (`factory service install`, `~/.config/systemd/user/factory-worker.service`, `factory service logs`, `journalctl --user -u factory-worker.service`).
+
+The same `factory service install|start|stop|restart|status|logs` commands work on both platforms and use the platform's native manager exclusively. On Linux, no automatic daemon fallback exists: if the systemd user manager is unavailable, use `factory worker` in the foreground.
+
+See the [installation entry point](docs/installation.md) for shared configuration such as machine-wide secrets and Telegram notifications.
 
 ## Task outcomes
 
@@ -116,24 +156,18 @@ For background operation, follow the [macOS LaunchAgent instructions](docs/insta
 
 You can pause and resume work. A manual `factory task retry` starts a fresh session and attempt budget while preserving the working copy. Optional Telegram notifications report task status changes.
 
-## Current limits
-
-- The macOS worker runs one task at a time across registered repositories.
-- The MCP server uses local stdio. There is no remote MCP transport.
-- The worker cannot ask for clarification during execution.
-- HCF does not automatically push, open pull requests, merge, or deploy.
-- Existing project configuration files do not automatically pick up changes to the `factory init` template. Review them when upgrading.
-
 ## Documentation
 
-The `factory` binary provides the CLI, stdio MCP server, and worker. They share the queue at `~/Library/Application Support/factory/factory.db`.
+The `factory` binary provides the CLI, stdio MCP server, and worker. On macOS the queue lives at `~/Library/Application Support/factory/factory.db`; on Linux it lives at `$XDG_DATA_HOME/factory/factory.db` or `~/.local/share/factory/factory.db`. `FACTORY_HOME` overrides both.
 
 | Guide | Contents |
 | --- | --- |
-| [Installation](docs/installation.md) | Prerequisites, installation, first run, and launchd service |
-| [Updating](docs/updating.md) | Updating the binary and LaunchAgent |
-| [Project setup](docs/project-setup.md) | Project configuration, permissions, and validation commands |
-| [CLI](docs/cli.md) | Commands, flags, and exit codes |
+| [Installation](docs/installation.md) | Platform selection, supported OS, shared configuration, secrets and notifications |
+| [macOS installation](docs/installation-macos.md) | Fresh macOS setup, sandbox verification, Keychain and LaunchAgent |
+| [Linux installation](docs/installation-linux.md) | Fresh Ubuntu/Fedora setup, Bubblewrap + seccomp, systemd user service and diagnostics |
+| [Updating](docs/updating.md) | Updating the binary and background service |
+| [Project setup](docs/project-setup.md) | Project configuration, permissions, validation and executor sessions |
+| [CLI](docs/cli.md) | Commands, flags, service management, logs and exit codes |
 | [Agent integration](docs/agent-integration.md) | MCP server and executor integration |
 | [Workflows](docs/workflows.md) | End-to-end walkthroughs |
 | [Troubleshooting](docs/troubleshooting.md) | Common failures and recovery |
@@ -194,7 +228,7 @@ The goal is to let projects automate the entire path from an incoming task to a 
 - [x] Native OS credential storage
 - [x] Automatic secret injection and log redaction
 - [x] Configurable executor environment variables
-- [x] Execution sandbox and permission controls
+- [x] Execution sandbox and permission controls (Seatbelt on macOS, Bubblewrap + seccomp on Linux)
 - [x] Git metadata protection
 - [x] Custom system prompts through executor arguments
 - [ ] Global executor and validation defaults with project-level overrides
@@ -250,9 +284,11 @@ The goal is to let projects automate the entire path from an incoming task to a 
 
 - [x] Native macOS execution
 - [x] macOS LaunchAgent
+- [x] Native Linux execution
+- [x] Linux systemd user service
+- [x] Full Linux support with systemd
 - [x] Credential storage backends configured for macOS, Linux, and Windows
+- [x] Cross-platform CI testing
 - [ ] Support for using HCF across all devices
-- [ ] Full Linux support with systemd
 - [ ] Full native Windows support
 - [ ] WSL compatibility
-- [ ] Cross-platform CI testing

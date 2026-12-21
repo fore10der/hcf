@@ -62,7 +62,24 @@ impl Worker {
                     // One task at a time: the loop body is sequential, so
                     // subsequent tasks stay queued until this one finishes
                     // (R21). Failures never break the loop (R34).
-                    if let Err(e) = self.orchestrator.run_task(task.clone()).await {
+                    let task_future = self.orchestrator.run_task(task.clone());
+                    tokio::pin!(task_future);
+                    let result = tokio::select! {
+                        biased;
+                        result = &mut task_future => result,
+                        _ = shutdown.recv() => {
+                            tracing::info!(
+                                "worker shutting down; stopping active executor for task {}",
+                                task.id
+                            );
+                            // Terminate the managed executor process group
+                            // (and its descendants); the task stays running
+                            // and is reconciled as interrupted on next start.
+                            crate::lifecycle::stop_executor(&task.id);
+                            return Ok(());
+                        }
+                    };
+                    if let Err(e) = result {
                         tracing::error!("task {} storage error: {e}", task.id);
                         // Defensive: force a terminal record so the task
                         // cannot be silently re-claimed.

@@ -196,7 +196,7 @@ impl fmt::Display for SecretError {
             ),
             SecretError::Unavailable { name, message } => write!(
                 f,
-                "native credential storage is unavailable while accessing secret '{name}': {message}; unlock or start the OS credential store and retry"
+                "native credential storage is unavailable while accessing secret '{name}': {message}; unlock or start the OS credential store and retry (on Linux ensure the Secret Service/keyring daemon is running and DBUS_SESSION_BUS_ADDRESS is set)"
             ),
             SecretError::Failure { name, message } => {
                 write!(f, "native credential store failed for secret '{name}': {message}")
@@ -224,7 +224,25 @@ pub struct NativeCredentialStore;
 
 impl NativeCredentialStore {
     fn entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
-        keyring::Entry::new(KEYRING_SERVICE, name).map_err(|e| map_error(name, e))
+        #[cfg(target_os = "linux")]
+        {
+            // Use the explicit persistent kernel-keyring cache + Secret
+            // Service credential from the existing keyring configuration
+            // (`linux-native-sync-persistent` + `crypto-rust`). Keyutils
+            // serves headless/systemd workers; Secret Service backs
+            // persistence across reboots.
+            let credential = keyring::keyutils_persistent::KeyutilsPersistentCredential::new_with_target(
+                None,
+                KEYRING_SERVICE,
+                name,
+            )
+            .map_err(|e| map_error(name, e))?;
+            return Ok(keyring::Entry::new_with_credential(Box::new(credential)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            keyring::Entry::new(KEYRING_SERVICE, name).map_err(|e| map_error(name, e))
+        }
     }
 }
 

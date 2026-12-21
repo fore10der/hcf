@@ -10,20 +10,24 @@ cargo install --path .
 
 ## Update a running service
 
-The LaunchAgent points at the executable path captured at install time. If
-`cargo install` replaced the binary in place (same path), restart to pick it
-up:
+The background service points at the executable path captured at install
+time: the macOS LaunchAgent plist (`com.codefactory.worker`) or the Linux
+systemd user unit (`factory-worker.service`). If `cargo install` replaced
+the binary in place (same path), restart to pick it up:
 
 ```sh
 factory service restart
 ```
 
-If the binary moved (different install prefix), re-install the service so
-the plist is rewritten:
+If the binary moved (different install prefix), reinstall the service so
+the definition is rewritten and reloaded without duplicate units/workers:
 
 ```sh
-factory service install    # rewrites the plist and reloads the agent
+factory service install    # rewrites the plist/unit and reloads it
 ```
+
+Platform guides: [macOS installation](installation-macos.md) and
+[Linux installation](installation-linux.md).
 
 ## What happens to in-flight work
 

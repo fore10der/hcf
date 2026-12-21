@@ -203,24 +203,52 @@ diagnostics.
 when absent: `["file_write", "network"]`. An unrecognised name is a
 configuration error.
 
-On macOS the executor runs under `/usr/bin/sandbox-exec` with a profile
-denying what is not allowed (for example no `network` denies `network*`;
-no `subprocess` denies `process-fork`; no `file_write` denies all file
-writes). Harness-specific tool allowlists (such as OMP `--tools`) belong in
-`[executor] command`. Git metadata writes and `.factory` writes are always
-denied regardless of `allow`: the executor may edit working-tree files and
-run read-only Git commands, but Factory owns all refs, objects, commits,
-and validation configuration.
+The platform sandbox is selected at compile time and enforces the same
+permission semantics on both platforms:
 
-The OS sandbox is required. If it is unavailable (for example a non-macOS
-host without `/usr/bin/sandbox-exec`, or `FACTORY_SANDBOX=0`), restricted
-execution fails with a `permission_enforcement` diagnostic instead of
-running unsandboxed. Factory does not infer runtime permission violations
-from executor output: prohibited operations are denied by the OS sandbox,
-any permission-related messages remain in the execution logs, and an
-executor that handles a denial and exits successfully proceeds to normal
-validation. `permission_enforcement` is reserved for explicit sandbox
-setup/startup failures (and historical task records).
+- **macOS:** the executor runs under `/usr/bin/sandbox-exec` (Seatbelt) with
+  a profile denying what is not allowed (for example no `network` denies
+  `network*`; no `subprocess` denies `process-fork`; no `file_write` denies
+  all file writes).
+- **Linux:** the executor runs under mandatory Bubblewrap (`bwrap`) with a
+  seccomp filter. No `network` uses a separate network namespace; no
+  `subprocess` denies process-creating `clone`/`fork`/`vfork`/`clone3`
+  calls while allowing the executor to start and use threads; no
+  `file_write` binds the filesystem read-only. Bubblewrap, required
+  namespaces and seccomp filter installation are probed before startup and
+  any failure refuses execution.
+
+With `file_write` enabled, ordinary files inside and outside the worktree,
+home configuration, caches, temporary directories and sessions are
+writable on both platforms, subject to OS permissions and the protected
+paths below. There is no additional worktree-only write restriction.
+Harness-specific tool allowlists (such as OMP `--tools`) belong in
+`[executor] command`.
+
+Git metadata writes and `.factory` writes are always denied regardless of
+`allow`: the worktree `.git` indirection, the worktree-specific Git
+directory and the shared repository Git directory (refs, objects, config,
+hooks), plus `.factory` in both the worktree and primary repository, are
+read-only (including linked worktrees, relative Git metadata paths,
+canonical paths, symbolic links and absent `.factory` paths). The executor
+may edit working-tree files and run read-only Git commands, but Factory
+owns all refs, objects, commits and validation configuration. Reads of
+`~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.netrc` are denied on both
+platforms regardless of permissions.
+
+The OS sandbox is required. If it is unavailable or initialization fails
+(for example missing `/usr/bin/sandbox-exec` on macOS, missing Bubblewrap,
+restricted namespaces or seccomp on Linux, or `FACTORY_SANDBOX=0`),
+restricted execution fails with a `permission_enforcement` diagnostic
+instead of running unsandboxed. Linux prerequisites and diagnostics are in
+the [Linux installation guide](installation-linux.md); macOS prerequisites
+are in the [macOS installation guide](installation-macos.md).
+
+Factory does not infer runtime permission violations from executor output.
+The OS sandbox denies prohibited operations, and permission-related messages
+remain in the execution logs. An executor that handles a denial and exits
+successfully proceeds to normal validation. Older task records may still
+show `permission_enforcement` failures inferred from output.
 
 ## Alternative executor example
 
