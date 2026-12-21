@@ -81,10 +81,6 @@ jobs:
           mkdir -p "$HOME/.local/share/keyrings"
           printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --login --components=secrets --replace >/dev/null 2>&1 || true
           printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null 2>&1 || true
-          if ! pgrep -u "$(id -u)" -x gnome-keyring-daemon >/dev/null; then
-            echo "gnome-keyring-daemon is not running; start a D-Bus session bus and an unlocked gnome-keyring Secret Service" >&2
-            exit 1
-          fi
           probe="factory-ci-probe-$$"
           value=""
           for _ in $(seq 1 20); do
