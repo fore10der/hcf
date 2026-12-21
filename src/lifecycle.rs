@@ -204,25 +204,30 @@ pub(crate) fn parse_pid_file(text: &str) -> Option<i32> {
 /// lock owner, and escalation also requires the original metadata inode.
 pub fn stop_executor(task_id: &str) {
     use crate::executor_group::{same_file, verified};
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let (Ok(pid_path), Ok(meta)) = (paths::task_pid_path(task_id), paths::task_pid_meta_path(task_id)) else {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let (Ok(pid_path), Ok(meta)) = (
+        paths::task_pid_path(task_id),
+        paths::task_pid_meta_path(task_id),
+    ) else {
         return;
     };
-    let Ok(file) = std::fs::File::options().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&pid_path) else {
+    let Ok(file) = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&pid_path)
+    else {
         return;
     };
     let current = || {
-        let mut text = String::new();
-        if !same_file(&file, &pid_path) || file.metadata().ok()?.len() > 32 {
+        if !same_file(&file, &pid_path) {
             return None;
         }
-        use std::os::unix::fs::FileExt;
         let mut bytes = [0; 33];
         let n = file.read_at(&mut bytes, 0).ok()?;
-        (&bytes[..n]).read_to_string(&mut text).ok()?;
-        let pid = parse_pid_file(&text)?;
+        if n == bytes.len() {
+            return None;
+        }
+        let pid = parse_pid_file(std::str::from_utf8(&bytes[..n]).ok()?)?;
         if pid == std::process::id() as i32 || pid == unsafe { libc::getpgrp() } {
             return None;
         }
@@ -232,8 +237,8 @@ pub fn stop_executor(task_id: &str) {
         unsafe { libc::kill(-pid, libc::SIGTERM) };
         for _ in 0..20 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if !same_file(&identity, &meta) {
-                return;
+            if !same_file(&identity, &meta) || !same_file(&file, &pid_path) {
+                break;
             }
         }
         if matches!(current(), Some((p, _)) if p == pid) && same_file(&identity, &meta) {

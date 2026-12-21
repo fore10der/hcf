@@ -17,6 +17,7 @@ fn record_lock() -> libc::flock {
 }
 
 pub(crate) struct ExecutorGroup {
+    pgid: i32,
     witness: Child,
     pid_path: PathBuf,
     meta_path: PathBuf,
@@ -24,7 +25,8 @@ pub(crate) struct ExecutorGroup {
 }
 
 impl ExecutorGroup {
-    pub(crate) fn new(pid_path: PathBuf, meta_path: PathBuf) -> io::Result<Self> {
+    /// Call while the original group leader is still an unreaped child.
+    pub(crate) fn publish(pgid: i32, pid_path: PathBuf, meta_path: PathBuf) -> io::Result<Self> {
         // Always use a new inode, including when recovering from a crash.
         for path in [&pid_path, &meta_path] {
             if let Err(e) = fs::remove_file(path) {
@@ -44,7 +46,7 @@ impl ExecutorGroup {
         // or input. It blocks on a private pipe until the worker closes it.
         let mut cmd = Command::new("/bin/cat");
         cmd.env_clear()
-            .process_group(0)
+            .process_group(pgid)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -62,34 +64,36 @@ impl ExecutorGroup {
         let witness = cmd.spawn().inspect_err(|_| {
             let _ = fs::remove_file(&meta_path);
         })?;
-        Ok(Self {
+        let mut group = Self {
+            pgid,
             witness,
             pid_path,
             meta_path,
             metadata,
-        })
-    }
-
-    pub(crate) fn id(&self) -> i32 {
-        self.witness.id() as i32
-    }
-
-    pub(crate) fn publish(&mut self) -> io::Result<()> {
-        let pid = self.id();
-        writeln!(self.metadata, "group {pid}")?;
+        };
+        let owner = group.witness.id();
+        writeln!(group.metadata, "group {pgid} witness {owner}")?;
+        let temp = group.pid_path.with_extension(format!("pid.{owner}.tmp"));
         let mut file = File::options()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&self.pid_path)?;
-        write!(file, "{pid}")
+            .open(&temp)?;
+        write!(file, "{pgid}")
+            .and_then(|_| fs::rename(&temp, &group.pid_path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temp);
+            })?;
+        Ok(group)
     }
 
     pub(crate) fn terminate(&self) {
-        // We keep our own child unreaped until Drop, pinning the PGID even
-        // when the sandbox process and every descendant have exited.
+        // The worker owns this unreaped child directly. Check its membership
+        // even if the executor has exited while the streams were draining.
         unsafe {
-            libc::kill(-self.id(), libc::SIGKILL);
+            if libc::getpgid(self.witness.id() as i32) == self.pgid {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
         }
     }
 }
@@ -121,15 +125,13 @@ pub(crate) fn verified(pid: i32, path: &Path) -> Option<File> {
     }
     let mut text = String::new();
     (&mut file).take(64).read_to_string(&mut text).ok()?;
-    if text != format!("group {pid}\n") {
-        return None;
-    }
     let mut lock = record_lock();
     let owned = unsafe {
         libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0
             && lock.l_type == libc::F_WRLCK as libc::c_short
-            && lock.l_pid == pid
-            && libc::getpgid(pid) == pid
+            && lock.l_pid > 1
+            && text == format!("group {pid} witness {}\n", lock.l_pid)
+            && libc::getpgid(lock.l_pid) == pid
     };
     owned.then_some(file)
 }

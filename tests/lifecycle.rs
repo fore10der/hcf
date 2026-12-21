@@ -142,15 +142,16 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
         factory::executor::shell_quote(&child_pid_path.to_string_lossy())
     );
     let meta = factory::paths::task_pid_meta_path(&task_id).unwrap();
-    let mut group = executor_group::ExecutorGroup::new(pid_path.clone(), meta.clone()).unwrap();
     let mut leader = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
-        .process_group(group.id())
+        .process_group(0)
         .spawn()
         .unwrap();
-    group.publish().unwrap();
-    assert!(executor_group::verified(group.id(), &meta).is_some());
+    let pgid = leader.id() as i32;
+    let _group =
+        executor_group::ExecutorGroup::publish(pgid, pid_path.clone(), meta.clone()).unwrap();
+    assert!(executor_group::verified(pgid, &meta).is_some());
 
     let started = Instant::now();
     let descendant_pid: i32 = loop {
@@ -166,7 +167,10 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
         std::thread::sleep(Duration::from_millis(20));
     };
     let waiter = std::thread::spawn(move || {
-        let _ = leader.wait();
+        assert!(
+            leader.wait().unwrap().success(),
+            "leader did not handle SIGTERM"
+        );
     });
     lifecycle::stop_executor(&task_id);
     waiter.join().unwrap();
@@ -182,6 +186,70 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
     assert!(!pid_path.exists());
     assert!(!meta.exists());
     let _ = std::fs::remove_file(&child_pid_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_executor_verifies_group_after_leader_already_reaped() {
+    use std::os::unix::process::CommandExt;
+    let _ = &*FACTORY_HOME;
+    let task = "TASK-REAPED";
+    let pid = factory::paths::task_pid_path(task).unwrap();
+    let meta = factory::paths::task_pid_meta_path(task).unwrap();
+    std::fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    let mut leader = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = leader.id() as i32;
+    let _group = executor_group::ExecutorGroup::publish(pgid, pid.clone(), meta.clone()).unwrap();
+    let mut survivor = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(pgid)
+        .spawn()
+        .unwrap();
+    assert!(leader.wait().unwrap().success());
+    assert!(survivor.try_wait().unwrap().is_none());
+    lifecycle::stop_executor(task);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(survivor.wait().unwrap().signal(), Some(libc::SIGTERM));
+    assert!(!pid.exists() && !meta.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_executor_rechecks_identity_before_escalating() {
+    use std::os::unix::process::CommandExt;
+    let _ = &*FACTORY_HOME;
+    let task = "TASK-REVOKED";
+    let pid = factory::paths::task_pid_path(task).unwrap();
+    let meta = factory::paths::task_pid_meta_path(task).unwrap();
+    std::fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    let mut leader = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap 'echo revoked > \"$1\"' TERM; echo ready; while :; do :; done",
+            "sh",
+        ])
+        .arg(&meta)
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = leader.id() as i32;
+    let group = executor_group::ExecutorGroup::publish(pgid, pid.clone(), meta.clone()).unwrap();
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::BufReader::new(leader.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    lifecycle::stop_executor(task);
+    assert!(leader.try_wait().unwrap().is_none());
+    assert!(!pid.exists() && !meta.exists());
+    drop(group);
+    leader.wait().unwrap();
 }
 
 #[cfg(unix)]
@@ -242,6 +310,16 @@ fn stop_executor_rejects_invalid_pid_files_without_signalling() {
     );
     assert!(!pid_path.exists());
     assert!(!meta_path.exists());
+    // Even a syntactically current record needs the kernel lock.
+    std::fs::write(&pid_path, leader_pid.to_string()).unwrap();
+    std::fs::write(
+        &meta_path,
+        format!("group {leader_pid} witness {leader_pid}\n"),
+    )
+    .unwrap();
+    lifecycle::stop_executor(&task_id);
+    assert!(leader.try_wait().unwrap().is_none());
+    assert!(!pid_path.exists() && !meta_path.exists());
     let _ = leader.kill();
     let _ = leader.wait();
     let _ = unrelated.kill();

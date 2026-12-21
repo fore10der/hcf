@@ -541,17 +541,23 @@ impl CommandExecutor {
         if let Some(parent) = pid_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut group = crate::executor_group::ExecutorGroup::new(
-            pid_path,
-            self.task_pid_meta_path(&task_id)?,
-        )?;
-        cmd.process_group(group.id());
+        let meta_path = self.task_pid_meta_path(&task_id)?;
+        cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
             command: config.executor.command.clone(),
             message: e.to_string(),
         })?;
         launch.close_inherited_fds();
-        group.publish()?;
+        let pgid = child.id().expect("newly spawned executor") as i32;
+        let group = crate::executor_group::ExecutorGroup::publish(pgid, pid_path, meta_path)
+            .map_err(|e| {
+                // Still our unreaped child; do not leave an untracked tree.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                FactoryError::ExecutorStartup {
+                    command: config.executor.command.clone(),
+                    message: format!("cannot register executor group: {e}"),
+                }
+            })?;
 
         // Feed the full prompt (ownership rules always prepended) on stdin,
         // then close it.
@@ -1193,6 +1199,37 @@ mod tests {
             tmp.join("absent-machine-config.toml"),
         )
         .with_task_logs_dir(tmp.join("task-logs"))
+    }
+
+    #[tokio::test]
+    async fn publishes_live_group_until_completion_or_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = isolated_executor(tmp.path());
+        let pid = executor.task_pid_path("TASK-001").unwrap();
+        let meta = executor.task_pid_meta_path("TASK-001").unwrap();
+        let work = tmp.path().join("worktree");
+        std::fs::create_dir(&work).unwrap();
+        {
+            let run = execute_with(&executor, &work, test_executor_config("/bin/sleep 30"));
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("executor exited early: {result:?}"),
+                _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !pid.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }) => {
+                    let pgid = std::fs::read_to_string(&pid).unwrap().parse().unwrap();
+                    assert!(crate::executor_group::verified(pgid, &meta).is_some());
+                }
+            }
+        }
+        assert!(!pid.exists() && !meta.exists());
+        let result = execute_with(&executor, &work, test_executor_config("printf done"))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(!pid.exists() && !meta.exists());
     }
 
     #[tokio::test]
