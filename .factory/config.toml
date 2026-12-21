@@ -5,7 +5,7 @@ base_branch = "main"
 [executor]
 command = """
 omp --print --mode=json \
-  --model=local-llm/qfn3.8 \
+  --model=deepseek/deepseek-v4-flash \
   --no-extensions \
   -e "$HOME/.omp/jevstice" \
   --no-lsp \
