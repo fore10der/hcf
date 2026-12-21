@@ -12,6 +12,13 @@ pub struct Git {
     bin: String,
 }
 
+struct CommandOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
 impl Default for Git {
     fn default() -> Self {
         Self::new()
@@ -81,6 +88,17 @@ impl Git {
     }
 
     async fn run(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
+        let out = self.run_output(dir, args).await?;
+        if !out.success {
+            return Err(FactoryError::Git {
+                args: args.join(" "),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout.trim().to_string())
+    }
+
+    async fn run_output(&self, dir: Option<&Path>, args: &[&str]) -> Result<CommandOutput> {
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.args(args);
         if let Some(d) = dir {
@@ -108,13 +126,12 @@ impl Git {
         let mut guard = GitProcessGuard::new(child.id().map(|p| p as i32));
         let out = child.wait_with_output().await?;
         guard.disarm();
-        if !out.status.success() {
-            return Err(FactoryError::Git {
-                args: args.join(" "),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(CommandOutput {
+            success: out.status.success(),
+            exit_code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
     }
 
     /// Run a repository-level mutation, retrying briefly when it fails on a
@@ -177,24 +194,45 @@ impl Git {
         self.toplevel(path).await.is_ok()
     }
 
-    /// True when the local branch exists.
+    /// True when the local branch exists, false only when Git confirms its
+    /// absence. Permission, corruption, invalid-repository and other Git or
+    /// infrastructure failures propagate instead of being mistaken for an
+    /// absent branch.
     pub async fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
-        let r = self
-            .run(
-                Some(repo),
-                &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")],
-            )
-            .await;
-        match r {
-            Ok(_) => Ok(true),
-            Err(FactoryError::Git { .. }) => Ok(false),
-            Err(e) => Err(e),
+        let target = format!("refs/heads/{branch}");
+        let out = self
+            .run_output(Some(repo), &["rev-parse", "--verify", "--quiet", &target])
+            .await?;
+        if out.success {
+            return Ok(true);
         }
+        if out.exit_code == Some(1) && out.stderr.trim().is_empty() {
+            return Ok(false);
+        }
+        Err(FactoryError::Git {
+            args: format!("rev-parse --verify --quiet {target}"),
+            stderr: out.stderr.trim().to_string(),
+        })
     }
 
     /// Resolve a revision (used to verify worktree base revision).
     pub async fn rev_parse(&self, repo: &Path, rev: &str) -> Result<String> {
         self.run(Some(repo), &["rev-parse", rev]).await
+    }
+
+    /// Absolute path of the shared Git directory for `path` (repository or
+    /// linked worktree), used to verify a registered worktree still belongs
+    /// to the expected repository.
+    pub async fn common_git_dir(&self, path: &Path) -> Result<PathBuf> {
+        let out = self
+            .run(Some(path), &["rev-parse", "--git-common-dir"])
+            .await?;
+        let dir = PathBuf::from(out);
+        Ok(if dir.is_absolute() {
+            dir
+        } else {
+            path.join(dir)
+        })
     }
 
     /// Create `branch` pointing at the configured local base branch revision.

@@ -2420,3 +2420,788 @@ async fn interrupted_workspace_mutation_is_recoverable_after_restart() {
     tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+async fn wait_for_path(path: &Path, what: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        if path.exists() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timed out waiting for {what}: {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+fn write_gated_commit_git(dir: &Path, started: &Path, release: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("gated-commit-git.sh");
+    let content = format!(
+        "#!/bin/sh\nargs=\" $* \"\ncase \"$args\" in\n  *\" commit \"*)\n    : > {started}\n    i=0\n    while [ ! -f {release} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n    [ -f {release} ] || exit 111\n    ;;\nesac\nexec git \"$@\"\n",
+        started = factory::executor::shell_quote(&started.to_string_lossy()),
+        release = factory::executor::shell_quote(&release.to_string_lossy()),
+    );
+    std::fs::write(&script, content).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+struct TwoPhaseExecutor {
+    calls: AtomicUsize,
+    first_started: Notify,
+    first_release: Notify,
+    second_started: Notify,
+    second_release: Notify,
+}
+
+impl TwoPhaseExecutor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            first_started: Notify::new(),
+            first_release: Notify::new(),
+            second_started: Notify::new(),
+            second_release: Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Executor for TwoPhaseExecutor {
+    async fn execute(&self, req: ExecutionRequest) -> FactoryResult<ExecutionOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            std::fs::write(req.worktree.join("stale.txt"), "stale\n").unwrap();
+            self.first_started.notify_one();
+            self.first_release.notified().await;
+            Ok(ok(None))
+        } else {
+            std::fs::write(req.worktree.join("newer-sentinel.txt"), "newer-sentinel\n").unwrap();
+            self.second_started.notify_one();
+            self.second_release.notified().await;
+            Ok(ok(None))
+        }
+    }
+}
+
+#[tokio::test]
+async fn d1_t4_rejected_success_path_preserves_newer_workspace_branch_head_and_logs() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "StaleSuccess", "# Spec\nStale success.\n").await;
+    let executor = TwoPhaseExecutor::new();
+    let first = case.store.claim_next_task().await.unwrap().unwrap();
+    let first_generation = first.claim_generation;
+    let old_orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let old_handle = tokio::spawn(async move { old_orchestrator.run_task(first).await });
+    executor.first_started.notified().await;
+    lifecycle::pause(&case.store, &task.id).await.unwrap();
+    lifecycle::resume(&case.store, &task.id).await.unwrap();
+    let second = case.store.claim_next_task().await.unwrap().unwrap();
+    assert!(second.claim_generation > first_generation);
+    let second_generation = second.claim_generation;
+    let new_orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    let new_handle = tokio::spawn(async move { new_orchestrator.run_task(second).await });
+    executor.second_started.notified().await;
+
+    let newer = case.store.get_task(&task.id).await.unwrap().unwrap();
+    let branch = newer.branch.clone().expect("newer branch evidence");
+    let worktree = worktree_of(&newer);
+    let sentinel = worktree.join("newer-sentinel.txt");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "newer-sentinel\n");
+    let head_before = git(&case.repo, &["rev-parse", &branch]);
+
+    // Old generation resumes its success path after ownership was
+    // transferred to generation N+1: it must not commit, deliver, remove
+    // or recreate the newer workspace.
+    executor.first_release.notify_one();
+    old_handle.await.unwrap().unwrap();
+
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "newer-sentinel\n");
+    assert!(worktree.is_dir(), "newer workspace was removed by stale success");
+    assert_eq!(git(&case.repo, &["rev-parse", &branch]), head_before);
+    let current = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(current.state, TaskState::Running);
+    assert_eq!(current.claim_generation, second_generation);
+    assert_eq!(current.outcome, None);
+    let events = case.store.task_events(&task.id).await.unwrap();
+    assert!(!events.iter().any(|e| e.kind == "delivered"));
+    assert!(!events.iter().any(|e| e.kind == "result_completed"));
+    assert!(!events.iter().any(|e| e.kind == "state_terminal"));
+    let logs = case
+        .store
+        .query_task_logs(&task.id, &LogQuery::default())
+        .await
+        .unwrap();
+    assert!(
+        !logs
+            .iter()
+            .any(|e| e.kind == LogKind::TaskFinished && e.payload["outcome"] == "SUCCEEDED"),
+        "stale success log was recorded"
+    );
+    assert!(!case
+        .store
+        .list_notifications()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.task_id == task.id && n.event == "completed"));
+
+    executor.second_release.notify_one();
+    new_handle.await.unwrap().unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(
+        git(&case.repo, &["show", &format!("{branch}:newer-sentinel.txt")]),
+        "newer-sentinel"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d1_t4_orchestrator_finalization_gate_serializes_owner_transfer() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "FinalGate", "# Spec\nFinalization gate.\n").await;
+    let started = case._tmp.path().join("final-commit.started");
+    let release = case._tmp.path().join("final-commit.release");
+    let wrapper = write_gated_commit_git(case._tmp.path(), &started, &release);
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(wrapper.to_string_lossy().to_string()),
+        executor,
+    );
+    let handle = tokio::spawn(async move { orchestrator.run_task(claimed).await });
+    wait_for_path(&started, "commit gate immediately before finalization").await;
+
+    let pause_store = case.store.clone();
+    let pause_id = task.id.clone();
+    let mut pause_handle = tokio::spawn(async move { lifecycle::pause(&pause_store, &pause_id).await });
+    let blocked = tokio::time::timeout(Duration::from_millis(250), &mut pause_handle).await;
+    assert!(
+        blocked.is_err(),
+        "owner pause transferred ownership during the protected Git mutation"
+    );
+    let during = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(during.state, TaskState::Running);
+    assert!(!case
+        .store
+        .task_events(&task.id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "state_paused"));
+
+    std::fs::write(&release, "go").unwrap();
+    handle.await.unwrap().unwrap();
+    let pause_result = pause_handle.await.unwrap();
+    assert!(
+        matches!(
+            &pause_result,
+            Err(FactoryError::TaskActionRejected { .. })
+        ),
+        "unexpected pause result after serialized completion: {pause_result:?}"
+    );
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    let branch = done.branch.clone().unwrap();
+    assert_eq!(git(&case.repo, &["show", &format!("{branch}:work.txt")]), "work");
+    assert!(!worktree_of(&done).exists());
+    let events = case.store.task_events(&task.id).await.unwrap();
+    assert!(!events.iter().any(|e| e.kind == "state_paused"));
+    assert_eq!(events.iter().filter(|e| e.kind == "delivered").count(), 1);
+    let logs = case
+        .store
+        .query_task_logs(&task.id, &LogQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|e| e.kind == LogKind::TaskFinished && e.payload["outcome"] == "SUCCEEDED")
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d1_t6_cancel_during_locked_git_releases_lock_and_recovers_after_restart() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "CancelLocked", "# Spec\nCancel locked Git.\n").await;
+    let started = case._tmp.path().join("t6-commit.started");
+    let release = case._tmp.path().join("t6-commit.release");
+    let wrapper = write_gated_commit_git(case._tmp.path(), &started, &release);
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(wrapper.to_string_lossy().to_string()),
+        executor,
+    );
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 1;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    wait_for_path(&started, "locked commit before cancellation").await;
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after cancelling locked Git")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    let guard = tokio::time::timeout(
+        Duration::from_secs(1),
+        factory::task_lock::TaskLock::acquire(&task.id),
+    )
+    .await
+    .expect("task lock remained stranded after cancellation")
+    .unwrap();
+    drop(guard);
+
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(
+        interrupted.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec![task.id.as_str()]
+    );
+    let failed = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&failed), "failed");
+    assert_eq!(failed.outcome.as_deref(), Some("interrupted"));
+
+    lifecycle::retry(&case.store, &task.id).await.unwrap();
+    let paused = lifecycle::pause(&case.store, &task.id).await.unwrap();
+    assert_eq!(paused.state, TaskState::Paused);
+    lifecycle::resume(&case.store, &task.id).await.unwrap();
+
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("work.txt"), "work\n").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 1;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    wait_for_state(&case.store, &task.id, TaskState::Terminal).await;
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn d4_t1_unregistered_nonempty_workspace_is_preserved() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "D4T1", "# Spec\nPreserve.\n").await;
+    let ws = factory::orchestrator::TaskWorkspace::new(&case.project_id, &task.id, "D4T1").unwrap();
+    std::fs::create_dir_all(&ws.worktree).unwrap();
+    let sentinel = ws.worktree.join("sentinel.txt");
+    std::fs::write(&sentinel, "keep-me\n").unwrap();
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("unexpected.txt"), "x").unwrap();
+        Ok(ok(None))
+    });
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    orchestrator.run_task(claimed).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&done), "failed");
+    assert_eq!(done.failure_stage, Some(Stage::WorkspaceCreation));
+    let detail = done.failure_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("unregistered non-empty workspace"), "{detail}");
+    assert!(
+        detail.contains(ws.worktree.display().to_string().as_str()),
+        "{detail}"
+    );
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep-me\n");
+    assert!(executor.calls().is_empty());
+    let branch_ref = format!("refs/heads/{}", ws.branch);
+    assert!(git_fails(&case.repo, &["rev-parse", "--verify", &branch_ref]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d4_t2_registered_worktree_with_damaged_head_is_preserved() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "D4T2", "# Spec\nPreserve registered.\n").await;
+    let ws = factory::orchestrator::TaskWorkspace::new(&case.project_id, &task.id, "D4T2").unwrap();
+    git(&case.repo, &["branch", &ws.branch, "main"]);
+    std::fs::create_dir_all(ws.worktree.parent().unwrap()).unwrap();
+    git(
+        &case.repo,
+        &["worktree", "add", &ws.worktree.to_string_lossy(), &ws.branch],
+    );
+    let sentinel = ws.worktree.join("dirty.txt");
+    std::fs::write(&sentinel, "preserve-dirty\n").unwrap();
+    // Real linked worktree + sentinel; the wrapper makes only HEAD
+    // inspection fail (damaged/unreadable HEAD) while registration remains
+    // readable.
+    let script = case._tmp.path().join("damaged-head-git.sh");
+    let content = "#!/bin/sh\nif [ \"$1\" = \"rev-parse\" ] && [ \"$2\" = \"HEAD\" ]; then\n  echo \"fatal: bad HEAD object\" >&2\n  exit 128\nfi\nexec git \"$@\"\n";
+    std::fs::write(&script, content).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("unexpected.txt"), "x").unwrap();
+        Ok(ok(None))
+    });
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(script.to_string_lossy().to_string()),
+        executor.clone(),
+    );
+    orchestrator.run_task(claimed).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&done), "failed");
+    assert_eq!(done.failure_stage, Some(Stage::WorkspaceCreation));
+    let detail = done.failure_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("HEAD inspection failed"), "{detail}");
+    assert!(detail.contains("preserving"), "{detail}");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve-dirty\n");
+    assert!(executor.calls().is_empty());
+    assert_eq!(git(&case.repo, &["rev-parse", &ws.branch]), git(&case.repo, &["rev-parse", "main"]));
+}
+
+#[tokio::test]
+async fn d4_t3_existing_branch_without_db_evidence_recreates_workspace() {
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "D4T3", "# Spec\nRecreate.\n").await;
+    let ws = factory::orchestrator::TaskWorkspace::new(&case.project_id, &task.id, "D4T3").unwrap();
+    git(&case.repo, &["branch", &ws.branch, "main"]);
+    let executor = ScriptedExecutor::new(|req| {
+        assert!(req.worktree.is_dir());
+        std::fs::write(req.worktree.join("recreated.txt"), "ok\n").unwrap();
+        Ok(ok(None))
+    });
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(claimed.branch, None);
+    assert!(!ws.worktree.exists());
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+    orchestrator.run_task(claimed).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.branch.as_deref(), Some(ws.branch.as_str()));
+    assert_eq!(
+        git(&case.repo, &["rev-list", "--count", &format!("main..{}", ws.branch)]),
+        "1"
+    );
+    assert_eq!(
+        git(&case.repo, &["show", &format!("{}:recreated.txt", ws.branch)]),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn d4_t4_dirty_worktree_tracked_and_untracked_survive_retry() {
+    let config = build_config(1, &["test -f fixed.txt"], 10, None, "", "unused-agent");
+    let case = setup_with_config(&config, &[("tracked.txt", "base\n")]).await;
+    let task = submit(&case, "D4T4", "# Spec\nDirty retry.\n").await;
+    let dirty = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("tracked.txt"), "modified\n").unwrap();
+        std::fs::write(req.worktree.join("untracked.txt"), "untracked\n").unwrap();
+        Ok(ok(None))
+    });
+    let first = case.store.claim_next_task().await.unwrap().unwrap();
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), dirty);
+    orchestrator.run_task(first).await.unwrap();
+    let failed = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(failed.outcome.as_deref(), Some("EXHAUSTED"));
+    let worktree = worktree_of(&failed);
+    assert_eq!(std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(), "modified\n");
+    assert_eq!(std::fs::read_to_string(worktree.join("untracked.txt")).unwrap(), "untracked\n");
+
+    lifecycle::retry(&case.store, &task.id).await.unwrap();
+    let reuse = ScriptedExecutor::new(|req| {
+        assert_eq!(
+            std::fs::read_to_string(req.worktree.join("tracked.txt")).unwrap(),
+            "modified\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(req.worktree.join("untracked.txt")).unwrap(),
+            "untracked\n"
+        );
+        std::fs::write(req.worktree.join("fixed.txt"), "fixed\n").unwrap();
+        Ok(ok(None))
+    });
+    let second = case.store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(second.id, task.id);
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), reuse);
+    orchestrator.run_task(second).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    let branch = done.branch.clone().unwrap();
+    assert_eq!(
+        git(&case.repo, &["show", &format!("{branch}:tracked.txt")]),
+        "modified"
+    );
+    assert_eq!(
+        git(&case.repo, &["show", &format!("{branch}:untracked.txt")]),
+        "untracked"
+    );
+    assert_eq!(
+        git(&case.repo, &["show", &format!("{branch}:fixed.txt")]),
+        "fixed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d4_t5_git_inspection_failure_propagates_without_recovery_side_effects() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = setup(1, &[], "").await;
+    let task = submit(&case, "D4T5", "# Spec\nInspect failure.\n").await;
+    let ws = factory::orchestrator::TaskWorkspace::new(&case.project_id, &task.id, "D4T5").unwrap();
+    std::fs::create_dir_all(&ws.worktree).unwrap();
+    let sentinel = ws.worktree.join("sentinel.txt");
+    std::fs::write(&sentinel, "preserve\n").unwrap();
+    // An unrelated branch with sentinel evidence must not be lost.
+    git(&case.repo, &["branch", "keep-me", "main"]);
+    let unrelated = git(&case.repo, &["rev-parse", "keep-me"]);
+    let log = case._tmp.path().join("git-inspect.log");
+    let script = case._tmp.path().join("inspect-fail-git.sh");
+    let content = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nif [ \"$1\" = \"rev-parse\" ] && [ \"$2\" = \"--verify\" ] && [ \"$3\" = \"--quiet\" ]; then\n  echo \"fatal: cannot access repository: Permission denied\" >&2\n  exit 1\nfi\nexec git \"$@\"\n",
+        log = factory::executor::shell_quote(&log.to_string_lossy()),
+    );
+    std::fs::write(&script, content).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("unexpected.txt"), "x").unwrap();
+        Ok(ok(None))
+    });
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::with_bin(script.to_string_lossy().to_string()),
+        executor.clone(),
+    );
+    orchestrator.run_task(claimed).await.unwrap();
+    let done = case.store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&done), "failed");
+    assert_eq!(done.failure_stage, Some(Stage::WorkspaceCreation));
+    let detail = done.failure_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("Permission denied"), "{detail}");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve\n");
+    assert!(executor.calls().is_empty());
+    let branch_ref = format!("refs/heads/{}", ws.branch);
+    assert!(git_fails(&case.repo, &["rev-parse", "--verify", &branch_ref]));
+    assert_eq!(git(&case.repo, &["rev-parse", "keep-me"]), unrelated);
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log_text.lines().any(|line| line.starts_with("branch ")),
+        "branch creation ran after failed inspection: {log_text}"
+    );
+}
+
+async fn d2_setup_case() -> Case {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("FACTORY_HOME", &home);
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let config = build_config(1, &[], 10, None, "", "unused-agent").replace("{NAME}", "d2-child");
+    std::fs::create_dir_all(repo.join(".factory")).unwrap();
+    std::fs::write(repo.join(".factory/config.toml"), config).unwrap();
+    let machine = home.join("machine.toml");
+    std::fs::write(
+        &machine,
+        "[notifications.telegram]\nenabled = true\nchat_id = \"123\"\n",
+    )
+    .unwrap();
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(machine);
+    let projects = Projects::new(&store);
+    let (parsed, created) = projects.init(&repo).await.unwrap();
+    assert!(!created);
+    let project_id = slug::slugify(&parsed.project.name);
+    Case {
+        _tmp: tmp,
+        repo,
+        store,
+        project_id,
+    }
+}
+
+#[test]
+fn d2_panic_subprocess_child() {
+    if std::env::var("FACTORY_D2_CHILD").is_err() {
+        return;
+    }
+    let scenario = std::env::var("FACTORY_D2_SCENARIO").unwrap_or_else(|_| "single".to_string());
+    let secret = std::env::var("FACTORY_D2_SECRET").unwrap_or_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let case = d2_setup_case().await;
+        match scenario.as_str() {
+            "single" | "backtrace" | "inspect" => {
+                let panicking = submit(&case, "Panic", "# Spec\nPanic.\n").await;
+                let normal = submit(&case, "Normal", "# Spec\nWork.\n").await;
+                let secret_for_task = secret.clone();
+                let panicking_id = panicking.id.clone();
+                let executor = ScriptedExecutor::new(move |req| {
+                    if req.task_id == panicking_id {
+                        panic!("sensitive panic payload {secret_for_task}");
+                    }
+                    succeed(req)
+                });
+                let orchestrator =
+                    Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
+                let mut worker = Worker::new(orchestrator);
+                worker.poll_interval = Duration::from_millis(20);
+                worker.max_concurrent_tasks = 1;
+                let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+                let handle = tokio::spawn(async move { worker.run(rx).await });
+                wait_for_state(&case.store, &panicking.id, TaskState::Terminal).await;
+                wait_for_state(&case.store, &normal.id, TaskState::Terminal).await;
+
+                let dead = case.store.get_task(&panicking.id).await.unwrap().unwrap();
+                assert_eq!(dead.outcome.as_deref(), Some("ERROR"));
+                assert_eq!(dead.failure_stage, Some(Stage::Execution));
+                let detail = dead.failure_detail.as_deref().unwrap_or("");
+                assert!(detail.contains("pipeline panicked"), "{detail}");
+                assert!(!detail.contains(secret.as_str()));
+                let normal_done = case.store.get_task(&normal.id).await.unwrap().unwrap();
+                assert_eq!(normal_done.outcome.as_deref(), Some("SUCCEEDED"));
+                assert_eq!(executor.calls().len(), 2);
+                assert!(!handle.is_finished());
+
+                let secret_text = secret.as_str();
+                for event in case.store.task_events(&panicking.id).await.unwrap() {
+                    assert!(
+                        !event.detail.as_deref().unwrap_or("").contains(secret_text),
+                        "secret leaked into task event: {event:?}"
+                    );
+                }
+                for attempt in case.store.task_attempts(&panicking.id).await.unwrap() {
+                    assert!(!attempt
+                        .error_detail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(secret_text));
+                    assert!(!attempt
+                        .output_tail
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(secret_text));
+                }
+                let logs = case
+                    .store
+                    .query_task_logs(&panicking.id, &LogQuery::default())
+                    .await
+                    .unwrap();
+                for event in &logs {
+                    assert!(
+                        !serde_json::to_string(&event.payload).unwrap().contains(secret_text),
+                        "secret leaked into structured log: {event:?}"
+                    );
+                }
+                let notes = case.store.list_notifications().await.unwrap();
+                assert!(notes
+                    .iter()
+                    .any(|n| n.task_id == panicking.id && n.event == "failed"));
+                for note in &notes {
+                    assert!(!note.message.contains(secret_text));
+                }
+
+                if scenario == "inspect" {
+                    let home = std::env::var("FACTORY_HOME").unwrap();
+                    let show = std::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+                        .env("FACTORY_HOME", &home)
+                        .args(["show", &panicking.id, "--json"])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        show.status.success(),
+                        "show failed: {}",
+                        String::from_utf8_lossy(&show.stderr)
+                    );
+                    let show_stdout = String::from_utf8_lossy(&show.stdout);
+                    let show_stderr = String::from_utf8_lossy(&show.stderr);
+                    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+                    assert_eq!(shown["outcome"], "ERROR");
+                    assert!(shown["failure_detail"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("pipeline panicked"));
+                    assert!(!show_stdout.contains(secret.as_str()), "{show_stdout}");
+                    assert!(!show_stderr.contains(secret.as_str()), "{show_stderr}");
+
+                    let logs_out = std::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+                        .env("FACTORY_HOME", &home)
+                        .args(["logs", &panicking.id, "--json"])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        logs_out.status.success(),
+                        "logs failed: {}",
+                        String::from_utf8_lossy(&logs_out.stderr)
+                    );
+                    let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
+                    let logs_stderr = String::from_utf8_lossy(&logs_out.stderr);
+                    assert!(!logs_stdout.contains(secret.as_str()), "{logs_stdout}");
+                    assert!(!logs_stderr.contains(secret.as_str()), "{logs_stderr}");
+
+                    let history = std::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+                        .env("FACTORY_HOME", &home)
+                        .args(["history", &panicking.id])
+                        .output()
+                        .unwrap();
+                    assert!(history.status.success());
+                    let history_text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&history.stdout),
+                        String::from_utf8_lossy(&history.stderr)
+                    );
+                    assert!(!history_text.contains(secret.as_str()), "{history_text}");
+                }
+
+                tx.send(()).unwrap();
+                handle.await.unwrap().unwrap();
+            }
+            "concurrent" => {
+                let first = submit(&case, "Panic1", "# Spec\nPanic one.\n").await;
+                let second = submit(&case, "Panic2", "# Spec\nPanic two.\n").await;
+                let secret1 = format!("{secret}-one");
+                let secret2 = format!("{secret}-two");
+                let mut secrets = std::collections::HashMap::new();
+                secrets.insert(first.id.clone(), secret1.clone());
+                secrets.insert(second.id.clone(), secret2.clone());
+                let executor = ProbeExecutor::new(move |_| true, move |req| {
+                    if let Some(found) = secrets.get(&req.task_id) {
+                        panic!("concurrent sensitive panic {found}");
+                    }
+                    succeed(req)
+                });
+                let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+                executor.wait_for_calls(2).await;
+                executor.release_all();
+                wait_for_state(&case.store, &first.id, TaskState::Terminal).await;
+                wait_for_state(&case.store, &second.id, TaskState::Terminal).await;
+                for (id, secret_value) in [(&first.id, &secret1), (&second.id, &secret2)] {
+                    let dead = case.store.get_task(id).await.unwrap().unwrap();
+                    assert_eq!(dead.outcome.as_deref(), Some("ERROR"));
+                    let detail = dead.failure_detail.as_deref().unwrap_or("");
+                    assert!(detail.contains("pipeline panicked"), "{detail}");
+                    assert!(!detail.contains(secret_value.as_str()));
+                }
+                // Slot refill after both panics: a normal task still runs.
+                let third = submit(&case, "Normal3", "# Spec\nWork.\n").await;
+                wait_for_state(&case.store, &third.id, TaskState::Terminal).await;
+                let done = case.store.get_task(&third.id).await.unwrap().unwrap();
+                assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+                assert_eq!(executor.calls().len(), 3);
+                tx.send(()).unwrap();
+                handle.await.unwrap().unwrap();
+            }
+            other => panic!("unknown D2 scenario: {other}"),
+        }
+    });
+}
+
+fn run_d2_subprocess(scenario: &str, secret: &str, backtrace: bool) -> std::process::Output {
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "d2_panic_subprocess_child",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("FACTORY_D2_CHILD", "1")
+    .env("FACTORY_D2_SCENARIO", scenario)
+    .env("FACTORY_D2_SECRET", secret);
+    if backtrace {
+        cmd.env("RUST_BACKTRACE", "1");
+    } else {
+        cmd.env_remove("RUST_BACKTRACE");
+    }
+    cmd.output().unwrap()
+}
+
+fn assert_sanitized_panic_output(output: &std::process::Output, secret: &str, task_ids: &[&str]) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for task_id in task_ids {
+        let expected = format!("task {task_id} pipeline panicked");
+        assert!(
+            stderr.contains(expected.as_str()),
+            "missing {expected:?} in stderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains(secret),
+        "secret leaked on stdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "secret leaked on stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked at"),
+        "default panic hook output leaked to stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("stack backtrace"),
+        "backtrace leaked to stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn d2_t1_isolated_subprocess_worker_panic_emits_only_sanitized_diagnostics() {
+    let secret = "FACTORY-PANIC-SECRET-4db17a39";
+    let output = run_d2_subprocess("single", secret, false);
+    assert_sanitized_panic_output(&output, secret, &["TASK-001"]);
+}
+
+#[test]
+fn d2_t2_isolated_subprocess_panic_with_backtrace_enabled_is_sanitized() {
+    let secret = "FACTORY-PANIC-SECRET-4db17a39";
+    let output = run_d2_subprocess("backtrace", secret, true);
+    assert_sanitized_panic_output(&output, secret, &["TASK-001"]);
+}
+
+#[test]
+fn d2_t3_concurrent_pipelines_report_independent_sanitized_attribution() {
+    let secret = "FACTORY-PANIC-SECRET-4db17a39";
+    let output = run_d2_subprocess("concurrent", secret, false);
+    assert_sanitized_panic_output(&output, secret, &["TASK-001", "TASK-002"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(format!("{secret}-one").as_str()));
+    assert!(!stderr.contains(format!("{secret}-two").as_str()));
+}
+
+#[test]
+fn d2_t4_panic_failure_surfaces_and_cli_never_expose_secret() {
+    let secret = "FACTORY-PANIC-SECRET-4db17a39";
+    let output = run_d2_subprocess("inspect", secret, false);
+    assert_sanitized_panic_output(&output, secret, &["TASK-001"]);
+}

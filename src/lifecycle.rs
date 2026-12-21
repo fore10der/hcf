@@ -17,6 +17,7 @@ use crate::orchestrator::TaskWorkspace;
 use crate::paths;
 use crate::storage::{now_iso, Store, TaskRecord};
 use crate::task::TaskState;
+use crate::task_lock::TaskLock;
 
 /// Append one line to the durable lifecycle log (`$FACTORY_HOME/logs/
 /// lifecycle.log`). The file lives outside the database, so discard
@@ -45,6 +46,7 @@ pub fn log_transition(task_id: &str, transition: &str, detail: &str) -> Result<(
 /// persisted, so the scheduler keeps skipping the task across factory or
 /// machine restarts.
 pub async fn pause(store: &Store, id: &str) -> Result<TaskRecord> {
+    let _lock = TaskLock::acquire(id).await?;
     let task = store
         .get_task(id)
         .await?
@@ -60,7 +62,11 @@ pub async fn pause(store: &Store, id: &str) -> Result<TaskRecord> {
     };
     if was_running {
         // The DB flip happened first, so the worker skips its failure
-        // finalization for this task and simply releases capacity.
+        // finalization for this task and simply releases capacity. Holding
+        // the per-task lock until the process group is gone keeps resume or
+        // a new claim from transferring the workspace while the old
+        // executor may still be exiting; the executor itself never holds
+        // this lock, so this cannot deadlock its cancellation.
         stop_executor(id);
     }
     log_transition(id, "paused", &format!("{} -> paused", from.as_str()))?;
@@ -69,6 +75,7 @@ pub async fn pause(store: &Store, id: &str) -> Result<TaskRecord> {
 
 /// Resume a paused task: back to queued on the same workspace.
 pub async fn resume(store: &Store, id: &str) -> Result<TaskRecord> {
+    let _lock = TaskLock::acquire(id).await?;
     let task = store
         .get_task(id)
         .await?
@@ -89,6 +96,7 @@ pub async fn resume(store: &Store, id: &str) -> Result<TaskRecord> {
 /// recreation from the branch, or fresh initialization) is shared with
 /// resume through the orchestrator.
 pub async fn retry(store: &Store, id: &str) -> Result<TaskRecord> {
+    let _lock = TaskLock::acquire(id).await?;
     let task = store
         .get_task(id)
         .await?
@@ -119,6 +127,7 @@ pub async fn retry(store: &Store, id: &str) -> Result<TaskRecord> {
 ///
 /// Never sends Telegram notifications, including failures.
 pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
+    let _lock = TaskLock::acquire(id).await?;
     let task = store
         .get_task(id)
         .await?
@@ -133,7 +142,9 @@ pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
         });
     }
     // Claim the task so a concurrent worker completion fails the discard
-    // instead of deleting a freshly finished task's resources.
+    // instead of deleting a freshly finished task's resources. The per-task
+    // lock is held through Git teardown and deletion so a stale execution
+    // cannot recreate the workspace after discard.
     store.begin_discard(id, from).await?;
 
     if let Err(e) = discard_cleanup(store, &task).await {

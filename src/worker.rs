@@ -87,6 +87,9 @@ impl Worker {
         self,
         shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> anyhow::Result<()> {
+        // Install the sanitized panic hook before any protected pipeline can
+        // execute; Once keeps concurrent workers/tests safe.
+        crate::panic_guard::init();
         let store = self.orchestrator.store.clone();
         let interrupted = store.reconcile_interrupted().await?;
         for t in interrupted {
@@ -169,10 +172,14 @@ impl Worker {
                         let id = task.id.clone();
                         let generation = task.claim_generation;
                         let mapped = (id.clone(), generation);
-                        let handle = active.spawn(async move {
-                            let result = orchestrator.run_task(task).await;
-                            (id, generation, result)
-                        });
+                        let guard_id = id.clone();
+                        let handle = active.spawn(crate::panic_guard::protect_pipeline(
+                            &guard_id,
+                            async move {
+                                let result = orchestrator.run_task(task).await;
+                                (id, generation, result)
+                            },
+                        ));
                         pipeline_ids.insert(handle.id(), mapped);
                     }
                     Ok(None) => {
@@ -266,7 +273,7 @@ impl Worker {
                             // cannot be silently re-claimed. Failures never
                             // break the loop (R11).
                             let detail = format!("worker error: {e}");
-                            if let Err(finish_err) = store
+                            match store
                                 .finish_owned(
                                     &id,
                                     generation,
@@ -277,9 +284,17 @@ impl Worker {
                                 )
                                 .await
                             {
-                                tracing::error!(
-                                    "cannot record worker error for task {id}: {finish_err}"
-                                );
+                                Ok(crate::storage::FinalizationOutcome::Committed) => {}
+                                Ok(crate::storage::FinalizationOutcome::Rejected) => {
+                                    tracing::info!(
+                                        "task {id} worker error finalization rejected; task no longer owned"
+                                    );
+                                }
+                                Err(finish_err) => {
+                                    tracing::error!(
+                                        "cannot record worker error for task {id}: {finish_err}"
+                                    );
+                                }
                             }
                         }
                         // A pipeline panicked: isolate it (R9). Record the
@@ -324,7 +339,7 @@ async fn record_panic(
     tracing::error!("task {} {detail}", id);
     // Best-effort: if finalization itself fails (storage outage), the row
     // stays running and the next worker start reconciles it as interrupted.
-    if let Err(e) = store
+    match store
         .finish_owned(
             &id,
             generation,
@@ -335,7 +350,13 @@ async fn record_panic(
         )
         .await
     {
-        tracing::error!("cannot record panic failure for task {id}: {e}");
+        Ok(crate::storage::FinalizationOutcome::Committed) => {}
+        Ok(crate::storage::FinalizationOutcome::Rejected) => {
+            tracing::info!("task {id} panic finalization rejected; task no longer owned");
+        }
+        Err(e) => {
+            tracing::error!("cannot record panic failure for task {id}: {e}");
+        }
     }
 }
 

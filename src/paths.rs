@@ -115,6 +115,21 @@ pub fn task_pid_meta_path(task_id: &str) -> Result<PathBuf> {
     Ok(task_logs_dir()?.join(format!("{task_id}.pid.meta")))
 }
 
+/// Stable cross-process lock file for one task's ownership handoff and
+/// workspace/Git mutations. Lives outside the removable task workspace.
+pub fn task_lock_path(task_id: &str) -> Result<PathBuf> {
+    let mut name = String::with_capacity(task_id.len() * 2 + 5);
+    for byte in task_id.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            name.push(byte as char);
+        } else {
+            name.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    name.push_str(".lock");
+    Ok(factory_home()?.join("locks").join("tasks").join(name))
+}
+
 /// Ensure the persistent storage layout exists (idempotent).
 pub fn ensure_storage() -> Result<()> {
     std::fs::create_dir_all(factory_home()?)?;

@@ -10,8 +10,11 @@ use crate::executor::{
 use crate::git::Git;
 use crate::log_event::LogKind;
 use crate::log_reporter::LogReporter;
-use crate::storage::{now_iso, NewAttempt, Store, TaskEvidence, TaskRecord};
+use crate::storage::{
+    now_iso, FinalizationOutcome, NewAttempt, Store, TaskEvidence, TaskRecord,
+};
 use crate::task::{Stage, TaskState};
+use crate::task_lock::TaskLock;
 use crate::validation::{
     run_validation_with_log, FailureReport, ValidationReport, ValidationVerdict,
 };
@@ -63,6 +66,34 @@ impl TaskWorkspace {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspacePathKind {
+    Missing,
+    Directory,
+    Symlink,
+    Other,
+}
+
+fn inspect_workspace_path(path: &Path) -> std::result::Result<WorkspacePathKind, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(WorkspacePathKind::Symlink),
+        Ok(meta) if meta.is_dir() => Ok(WorkspacePathKind::Directory),
+        Ok(_) => Ok(WorkspacePathKind::Other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WorkspacePathKind::Missing),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+fn is_directory_empty(path: &Path) -> std::result::Result<bool, String> {
+    let mut entries = std::fs::read_dir(path)
+        .map_err(|e| format!("cannot read directory {}: {e}", path.display()))?;
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(e)) => Err(format!("cannot read directory {}: {e}", path.display())),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FailureOutcome {
     Exhausted,
@@ -108,7 +139,9 @@ impl Orchestrator {
                 evidence,
                 outcome,
             }) => {
+                let _lock = TaskLock::acquire(&task.id).await?;
                 if self.task_stopped(&task).await? {
+                    let _ = reporter.finish().await;
                     return Ok(());
                 }
                 let detail = self
@@ -120,7 +153,8 @@ impl Orchestrator {
                     outcome.as_str(),
                     stage.as_str()
                 );
-                self.store
+                let finalized = self
+                    .store
                     .finish_owned(
                         &task.id,
                         task.claim_generation,
@@ -129,17 +163,27 @@ impl Orchestrator {
                         Some((stage, &detail)),
                         evidence.as_ref(),
                     )
-                    .await
+                    .await?;
+                if finalized == FinalizationOutcome::Rejected {
+                    tracing::info!(
+                        "task {} failure finalization rejected; no evidence or notification recorded",
+                        task.id
+                    );
+                }
+                Ok(())
             }
             Err(PipelineFailure::Setup { stage, detail }) => {
+                let _lock = TaskLock::acquire(&task.id).await?;
                 if self.task_stopped(&task).await? {
+                    let _ = reporter.finish().await;
                     return Ok(());
                 }
                 let detail = self
                     .finalize_failure_log(&task.id, &reporter, "ERROR", stage, &detail)
                     .await;
                 tracing::warn!("task {} error at {}: {detail}", task.id, stage.as_str());
-                self.store
+                let finalized = self
+                    .store
                     .finish_owned(
                         &task.id,
                         task.claim_generation,
@@ -148,7 +192,14 @@ impl Orchestrator {
                         Some((stage, &detail)),
                         None,
                     )
-                    .await
+                    .await?;
+                if finalized == FinalizationOutcome::Rejected {
+                    tracing::info!(
+                        "task {} error finalization rejected; no evidence or notification recorded",
+                        task.id
+                    );
+                }
+                Ok(())
             }
         }
     }
@@ -211,89 +262,314 @@ impl Orchestrator {
             .map_err(|e| setup(Stage::WorkspaceCreation, e.to_string()))?;
         let repo = Path::new(&project.repo_path);
 
-        // Workspace recovery shared by resume, retry, and repair attempts:
-        // reuse the existing dirty worktree, recreate it from the existing
-        // branch, or initialize normally when the failure preceded creation.
-        // Also recovers an interrupted branch/worktree mutation even when
-        // the row was not yet updated with branch evidence (R3/R6).
+        // Workspace recovery shared by resume, retry, and repair attempts.
+        // Serialized with owner lifecycle handoffs and stale execution
+        // cleanup through the per-task lock; never removes ambiguous,
+        // unregistered, wrong-branch or unreadable workspaces.
+        let prep_lock = TaskLock::acquire(&task.id)
+            .await
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+        if self.task_stopped(task).await? {
+            return Ok(());
+        }
         if let Some(branch) = task.branch.as_deref() {
             ws.branch = branch.to_string();
         }
+        if let Some(project_dir) = ws.dir.parent() {
+            match inspect_workspace_path(project_dir)
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e, &ws))?
+            {
+                WorkspacePathKind::Missing | WorkspacePathKind::Directory => {}
+                WorkspacePathKind::Symlink => {
+                    return Err(stage_fail(
+                        Stage::WorkspaceCreation,
+                        format!(
+                            "unexpected symlink at project workspace root {}; preserving all contents and refusing recovery",
+                            project_dir.display()
+                        ),
+                        &ws,
+                    ));
+                }
+                WorkspacePathKind::Other => {
+                    return Err(stage_fail(
+                        Stage::WorkspaceCreation,
+                        format!(
+                            "project workspace root {} is not a directory; preserving all contents and refusing recovery",
+                            project_dir.display()
+                        ),
+                        &ws,
+                    ));
+                }
+            }
+        }
+        match inspect_workspace_path(&ws.dir)
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e, &ws))?
+        {
+            WorkspacePathKind::Missing | WorkspacePathKind::Directory => {}
+            WorkspacePathKind::Symlink => {
+                return Err(stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "unexpected symlink at task workspace {}; preserving all contents and refusing recovery",
+                        ws.dir.display()
+                    ),
+                    &ws,
+                ));
+            }
+            WorkspacePathKind::Other => {
+                return Err(stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "task workspace {} is not a directory; preserving all contents and refusing recovery",
+                        ws.dir.display()
+                    ),
+                    &ws,
+                ));
+            }
+        }
+        let worktree_kind = inspect_workspace_path(&ws.worktree)
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e, &ws))?;
+        match worktree_kind {
+            WorkspacePathKind::Missing | WorkspacePathKind::Directory => {}
+            WorkspacePathKind::Symlink => {
+                return Err(stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "unexpected symlink at workspace {}; preserving all contents and refusing recovery",
+                        ws.worktree.display()
+                    ),
+                    &ws,
+                ));
+            }
+            WorkspacePathKind::Other => {
+                return Err(stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "workspace path {} is not a directory; preserving all contents and refusing recovery",
+                        ws.worktree.display()
+                    ),
+                    &ws,
+                ));
+            }
+        }
+
         let branch_exists = self
             .git
             .branch_exists(repo, &ws.branch)
             .await
-            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-        let recovery = if !branch_exists {
-            None
-        } else {
-            let registered = self
-                .git
-                .worktree_registered(repo, &ws.worktree)
-                .await
-                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-            let usable = registered
-                && self.git.rev_parse(&ws.worktree, "HEAD").await.is_ok();
-            if usable {
-                Some("reusing existing worktree on branch")
-            } else {
-                if registered {
-                    if ws.worktree.exists() {
-                        self.git
-                            .remove_worktree(repo, &ws.worktree)
-                            .await
-                            .map_err(|e| {
-                                stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
-                            })?;
-                    } else {
-                        self.git.prune_worktrees(repo).await.map_err(|e| {
-                            stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
-                        })?;
+            .map_err(|e| {
+                stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "branch inspection failed for expected branch '{}' ({e}); preserving workspace and refusing recovery",
+                        ws.branch
+                    ),
+                    &ws,
+                )
+            })?;
+        let registered = self
+            .git
+            .worktree_registered(repo, &ws.worktree)
+            .await
+            .map_err(|e| {
+                stage_fail(
+                    Stage::WorkspaceCreation,
+                    format!(
+                        "worktree registration inspection failed for {} ({e}); preserving all contents and refusing destructive recovery",
+                        ws.worktree.display()
+                    ),
+                    &ws,
+                )
+            })?;
+        let mut fresh_branch = false;
+        let recovery_note: &str;
+        if registered {
+            match worktree_kind {
+                WorkspacePathKind::Missing => {
+                    if !branch_exists {
+                        return Err(stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "worktree {} is registered but its directory is missing and expected branch '{}' does not exist; preserving registration and refusing destructive recovery",
+                                ws.worktree.display(),
+                                ws.branch
+                            ),
+                            &ws,
+                        ));
                     }
-                } else if ws.worktree.exists() {
-                    std::fs::remove_dir_all(&ws.worktree).map_err(|e| {
+                    // Ownership is established: expected path is absent and
+                    // the registration is this task's expected worktree.
+                    self.git.prune_worktrees(repo).await.map_err(|e| {
                         stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
                     })?;
+                    self.git
+                        .add_worktree(repo, &ws.worktree, &ws.branch)
+                        .await
+                        .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                    ws.base_rev = self
+                        .git
+                        .rev_parse(repo, &ws.branch)
+                        .await
+                        .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                    recovery_note = "recreated worktree from branch";
                 }
+                WorkspacePathKind::Directory => {
+                    if !branch_exists {
+                        return Err(stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "registered worktree {} exists but expected branch '{}' does not exist; preserving workspace and refusing recovery",
+                                ws.worktree.display(),
+                                ws.branch
+                            ),
+                            &ws,
+                        ));
+                    }
+                    let repo_common = self.git.common_git_dir(repo).await.map_err(|e| {
+                        stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "cannot inspect repository Git directory for {}: {e}",
+                                repo.display()
+                            ),
+                            &ws,
+                        )
+                    })?;
+                    let worktree_common =
+                        self.git.common_git_dir(&ws.worktree).await.map_err(|e| {
+                            stage_fail(
+                                Stage::WorkspaceCreation,
+                                format!(
+                                    "registered worktree {} repository inspection failed ({e}); preserving workspace and refusing recovery",
+                                    ws.worktree.display()
+                                ),
+                                &ws,
+                            )
+                        })?;
+                    let same_repo = match (
+                        repo_common.canonicalize(),
+                        worktree_common.canonicalize(),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    };
+                    if !same_repo {
+                        return Err(stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "registered worktree {} does not belong to repository {} (Git common directory mismatch); preserving workspace and refusing recovery",
+                                ws.worktree.display(),
+                                repo.display()
+                            ),
+                            &ws,
+                        ));
+                    }
+                    self.git
+                        .rev_parse(&ws.worktree, "HEAD")
+                        .await
+                        .map_err(|e| {
+                            stage_fail(
+                                Stage::WorkspaceCreation,
+                                format!(
+                                    "registered worktree {} HEAD inspection failed ({e}); preserving workspace and refusing destructive recovery",
+                                    ws.worktree.display()
+                                ),
+                                &ws,
+                            )
+                        })?;
+                    let branch_now = self
+                        .git
+                        .current_branch(&ws.worktree)
+                        .await
+                        .map_err(|e| {
+                            stage_fail(
+                                Stage::WorkspaceCreation,
+                                format!(
+                                    "registered worktree {} branch inspection failed ({e}); preserving workspace and refusing recovery",
+                                    ws.worktree.display()
+                                ),
+                                &ws,
+                            )
+                        })?;
+                    if branch_now != ws.branch {
+                        return Err(stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "registered worktree {} is on branch '{}' instead of expected '{}'; preserving workspace and refusing recovery",
+                                ws.worktree.display(),
+                                branch_now,
+                                ws.branch
+                            ),
+                            &ws,
+                        ));
+                    }
+                    ws.base_rev = self
+                        .git
+                        .rev_parse(repo, &ws.branch)
+                        .await
+                        .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                    recovery_note = "reusing existing worktree on branch";
+                }
+                WorkspacePathKind::Symlink | WorkspacePathKind::Other => {
+                    unreachable!("path kind validated above");
+                }
+            }
+        } else {
+            let initialize = match worktree_kind {
+                WorkspacePathKind::Missing => true,
+                WorkspacePathKind::Directory => {
+                    let empty = is_directory_empty(&ws.worktree).map_err(|e| {
+                        stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "cannot inspect unregistered workspace {} ({e}); preserving contents and refusing recovery",
+                                ws.worktree.display()
+                            ),
+                            &ws,
+                        )
+                    })?;
+                    if !empty {
+                        return Err(stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "unregistered non-empty workspace {} is preserved; refusing destructive recovery. Inspect or remove it manually if it is safe to discard.",
+                                ws.worktree.display()
+                            ),
+                            &ws,
+                        ));
+                    }
+                    std::fs::remove_dir(&ws.worktree).map_err(|e| {
+                        stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "cannot initialize empty unregistered workspace {} ({e})",
+                                ws.worktree.display()
+                            ),
+                            &ws,
+                        )
+                    })?;
+                    true
+                }
+                WorkspacePathKind::Symlink | WorkspacePathKind::Other => {
+                    unreachable!("path kind validated above");
+                }
+            };
+            debug_assert!(initialize);
+            if branch_exists {
+                // Expected branch exists (including incomplete DB branch
+                // evidence): recreate the workspace from it without creating
+                // a duplicate branch.
                 self.git
                     .add_worktree(repo, &ws.worktree, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                Some("recreated worktree from branch")
-            }
-        };
-        match recovery {
-            Some(note) => {
                 ws.base_rev = self
                     .git
                     .rev_parse(repo, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                if !self
-                    .store
-                    .set_workspace_owned(
-                        &task.id,
-                        task.claim_generation,
-                        &ws.dir.display().to_string(),
-                        &ws.branch,
-                    )
-                    .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
-                {
-                    return Ok(());
-                }
-                let _ = self
-                    .store
-                    .record_event_owned(
-                        &task.id,
-                        task.claim_generation,
-                        "workspace_reused",
-                        &format!("{note} {}", ws.branch),
-                    )
-                    .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-            }
-            None => {
+                recovery_note = "recreated worktree from branch";
+            } else {
                 let base_rev = self
                     .git
                     .create_branch(repo, &ws.branch, &config.project.base_branch)
@@ -304,33 +580,48 @@ impl Orchestrator {
                     .add_worktree(repo, &ws.worktree, &ws.branch)
                     .await
                     .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                if !self
-                    .store
-                    .set_workspace_owned(
-                        &task.id,
-                        task.claim_generation,
-                        &ws.dir.display().to_string(),
-                        &ws.branch,
-                    )
-                    .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
-                {
-                    return Ok(());
-                }
-                let _ = self
-                    .store
-                    .record_event_owned(
-                        &task.id,
-                        task.claim_generation,
-                        "workspace_created",
-                        &format!(
-                            "branch {} from {} ({})",
-                            ws.branch, config.project.base_branch, ws.base_rev
-                        ),
-                    )
-                    .await
-                    .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+                fresh_branch = true;
+                recovery_note = "initialized worktree on branch";
             }
+        }
+        if !self
+            .store
+            .set_workspace_owned(
+                &task.id,
+                task.claim_generation,
+                &ws.dir.display().to_string(),
+                &ws.branch,
+            )
+            .await
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?
+        {
+            return Ok(());
+        }
+        if fresh_branch {
+            let _ = self
+                .store
+                .record_event_owned(
+                    &task.id,
+                    task.claim_generation,
+                    "workspace_created",
+                    &format!(
+                        "branch {} from {} ({})",
+                        ws.branch, config.project.base_branch, ws.base_rev
+                    ),
+                )
+                .await
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+        } else {
+            let _ = self
+                .store
+                .record_event_owned(
+                    &task.id,
+                    task.claim_generation,
+                    "workspace_reused",
+                    &format!("{recovery_note} {}", ws.branch),
+                )
+                .await
+                .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
         }
 
         if self.task_stopped(task).await? {
@@ -342,10 +633,11 @@ impl Orchestrator {
         let spec_path = ws.dir.join("specification.md");
         let has_validation = !config.validation.commands.is_empty();
         let initial_prompt = build_executor_prompt(&task.specification, has_validation);
-        if !spec_path.exists() {
+        if matches!(inspect_workspace_path(&spec_path), Ok(WorkspacePathKind::Missing)) {
             std::fs::write(&spec_path, &initial_prompt)
                 .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;
         }
+        drop(prep_lock);
 
         let max_attempts = config.executor.max_attempts.max(1);
         let mut attempts_used = task.attempts_used;
@@ -1059,6 +1351,10 @@ impl Orchestrator {
         validation_verdict: Option<&str>,
         session_id: Option<String>,
     ) -> std::result::Result<(), PipelineFailure> {
+        // Hold the per-task lock across the ownership check, commit, final
+        // evidence and worktree cleanup so owner pause/resume/discard and a
+        // newer execution serialize with this destructive workspace path.
+        let _lock = TaskLock::acquire(&task.id).await?;
         if self.task_stopped(task).await? {
             return Ok(());
         }
@@ -1123,6 +1419,46 @@ impl Orchestrator {
             validation_json,
             executor_output_tail: evidence_tail,
         };
+        let finalized = self
+            .store
+            .finish_owned(
+                &task.id,
+                task.claim_generation,
+                TaskState::Completed,
+                Some("SUCCEEDED"),
+                None,
+                Some(&evidence),
+            )
+            .await?;
+        if finalized == FinalizationOutcome::Rejected {
+            // Ownership was lost before finalization: no delivered event,
+            // TaskFinished success log, worktree removal, branch mutation,
+            // success message or notification.
+            tracing::info!(
+                "task {} success finalization rejected; skipping delivery effects",
+                task.id
+            );
+            return Ok(());
+        }
+        let delivered = self
+            .store
+            .record_event_owned(
+                &task.id,
+                task.claim_generation,
+                "delivered",
+                &format!("branch {} commit {}", ws.branch, commit),
+            )
+            .await?;
+        if !delivered {
+            tracing::warn!(
+                "task {} delivered event rejected after finalization; skipping workspace cleanup",
+                task.id
+            );
+            return Ok(());
+        }
+        // Only a committed finalization emits the success log event and
+        // drains the reporter. Log persistence for the committed execution is
+        // allowed in the terminal state for the same claim generation.
         reporter
             .emit(
                 LogKind::TaskFinished,
@@ -1143,30 +1479,11 @@ impl Orchestrator {
             stage: Stage::Execution,
             detail: format!("task log persistence failed: {e}"),
         })?;
-        self.store
-            .finish_owned(
-                &task.id,
-                task.claim_generation,
-                TaskState::Completed,
-                Some("SUCCEEDED"),
-                None,
-                Some(&evidence),
-            )
-            .await?;
-        let _ = self
-            .store
-            .record_event_owned(
-                &task.id,
-                task.claim_generation,
-                "delivered",
-                &format!("branch {} commit {}", ws.branch, commit),
-            )
-            .await?;
         // Remove the worktree only after ownership-confirmed finalization so
         // a stale pipeline cannot delete a newer execution's workspace (R8).
         if let Err(e) = self.git.remove_worktree(repo, &ws.worktree).await {
             tracing::warn!("worktree removal failed for {}: {e}", task.id);
-            let _ = self
+            let recorded = self
                 .store
                 .record_event_owned(
                     &task.id,
@@ -1179,6 +1496,12 @@ impl Orchestrator {
                     stage: Stage::WorkspaceCreation,
                     detail: e.to_string(),
                 })?;
+            if !recorded {
+                tracing::warn!(
+                    "task {} worktree removal failure event rejected",
+                    task.id
+                );
+            }
         }
         tracing::info!(
             "task {} SUCCEEDED on branch {} ({})",

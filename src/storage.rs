@@ -76,6 +76,17 @@ pub struct TaskRecord {
     pub claim_generation: i64,
 }
 
+/// Outcome of an ownership-checked finalization.
+///
+/// `Committed` is returned only after the transaction that records the result
+/// evidence and terminal state has committed. `Rejected` means the claiming
+/// execution no longer owns a running/validating row; nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalizationOutcome {
+    Committed,
+    Rejected,
+}
+
 /// One completed attempt (implementation or repair) and its validation outcome.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskAttempt {
@@ -263,7 +274,11 @@ ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
 const SCHEMA_VERSION: i64 = 5;
 
 /// Complete the result-state -> Terminal transition inside an open
-/// transaction, inserting the terminal event at most once (R5).
+/// transaction, inserting the terminal event at most once for the current
+/// result (R5). Event order scopes idempotency per execution: a terminal
+/// event recorded after the latest result event belongs to this result,
+/// while a terminal event from an earlier generation precedes the newer
+/// result event and never suppresses its terminal transition.
 async fn terminalize_result(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: &str,
@@ -279,13 +294,28 @@ async fn terminalize_result(
     if updated.rows_affected() == 0 {
         return Ok(());
     }
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'state_terminal' LIMIT 1",
+    let latest_result: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(id) FROM task_events
+         WHERE task_id = ?
+           AND kind IN ('result_completed', 'result_failed', 'result_withdrawn')",
     )
     .bind(id)
-    .fetch_optional(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
-    if existing.is_none() {
+    let already_terminalized: i64 = match latest_result {
+        Some(result_event_id) => sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_events
+                WHERE task_id = ? AND kind = 'state_terminal' AND id > ?
+            )",
+        )
+        .bind(id)
+        .bind(result_event_id)
+        .fetch_one(&mut **tx)
+        .await?,
+        None => 0,
+    };
+    if already_terminalized == 0 {
         sqlx::query(
             "INSERT INTO task_events (task_id, at, kind, detail)
              VALUES (?, ?, 'state_terminal', NULL)",
@@ -1020,12 +1050,15 @@ impl Store {
     ) -> Result<()> {
         self.finish_inner(id, None, result, outcome, failure, evidence)
             .await
+            .map(|_| ())
     }
 
     /// Finalize a task only while the execution identified by
     /// `claim_generation` still owns it in a running/validating state.
-    /// Rejected stale or concurrent owner transitions write nothing: no
-    /// failure events and no notifications (R7/R8).
+    /// Missing/deleted tasks, generation mismatches and any state other than
+    /// running/validating return `Rejected` and write nothing: no failure
+    /// events and no notifications (R7/R8). `Committed` is returned only
+    /// after the result/terminal transaction has committed.
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_owned(
         &self,
@@ -1035,7 +1068,7 @@ impl Store {
         outcome: Option<&str>,
         failure: Option<(Stage, &str)>,
         evidence: Option<&TaskEvidence>,
-    ) -> Result<()> {
+    ) -> Result<FinalizationOutcome> {
         self.finish_inner(id, Some(claim_generation), result, outcome, failure, evidence)
             .await
     }
@@ -1049,7 +1082,7 @@ impl Store {
         outcome: Option<&str>,
         failure: Option<(Stage, &str)>,
         evidence: Option<&TaskEvidence>,
-    ) -> Result<()> {
+    ) -> Result<FinalizationOutcome> {
         if !result.is_result() {
             return Err(FactoryError::user(format!(
                 "{:?} is not a result state",
@@ -1066,8 +1099,8 @@ impl Store {
         .await?;
         let Some((state_str, generation)) = current else {
             tx.commit().await?;
-            tracing::info!("task {} {} skipped: task deleted", id, result.as_str());
-            return Ok(());
+            tracing::info!("task {} {} rejected: task deleted", id, result.as_str());
+            return Ok(FinalizationOutcome::Rejected);
         };
         let state = TaskState::parse(&state_str)?;
         if let Some(expected) = expected_generation {
@@ -1083,7 +1116,7 @@ impl Store {
                     generation,
                     expected
                 );
-                return Ok(());
+                return Ok(FinalizationOutcome::Rejected);
             }
         } else {
             if matches!(state, TaskState::Paused | TaskState::Discarding) {
@@ -1094,18 +1127,18 @@ impl Store {
                     result.as_str(),
                     state.as_str()
                 );
-                return Ok(());
+                return Ok(FinalizationOutcome::Rejected);
             }
             if state == TaskState::Terminal {
                 tx.commit().await?;
-                return Ok(());
+                return Ok(FinalizationOutcome::Rejected);
             }
             if state.is_result() {
                 // Recover an interrupted prior finalization without
                 // duplicating its result event or notification (R5).
                 terminalize_result(&mut tx, id, &at).await?;
                 tx.commit().await?;
-                return Ok(());
+                return Ok(FinalizationOutcome::Committed);
             }
             if result == TaskState::Withdrawn && state != TaskState::Queued {
                 tx.commit().await?;
@@ -1115,7 +1148,7 @@ impl Store {
                     result.as_str(),
                     state.as_str()
                 );
-                return Ok(());
+                return Ok(FinalizationOutcome::Rejected);
             }
         }
         let updated = sqlx::query(
@@ -1145,7 +1178,7 @@ impl Store {
         .await?;
         if updated.rows_affected() == 0 {
             tx.commit().await?;
-            return Ok(());
+            return Ok(FinalizationOutcome::Rejected);
         }
         sqlx::query(
             "INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, ?, ?)",
@@ -1165,7 +1198,7 @@ impl Store {
         // state (R5).
         terminalize_result(&mut tx, id, &at).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(FinalizationOutcome::Committed)
     }
 
     /// Append an execution evidence event without changing state.
@@ -1271,21 +1304,25 @@ impl Store {
         let mut interrupted = Vec::new();
         for row in rows {
             let rec = row.into_record();
-            self.finish_owned(
-                &rec.id,
-                rec.claim_generation,
-                TaskState::Failed,
-                Some("interrupted"),
-                Some((Stage::Execution, "worker interrupted during execution")),
-                None,
-            )
-            .await?;
-            if let Some(mut t) = self.get_task(&rec.id).await? {
-                if t.state == TaskState::Terminal
-                    && t.outcome.as_deref() == Some("interrupted")
-                {
-                    t.state = TaskState::Failed; // report pre-terminal view
-                    interrupted.push(t);
+            let _lock = crate::task_lock::TaskLock::acquire(&rec.id).await?;
+            let outcome = self
+                .finish_owned(
+                    &rec.id,
+                    rec.claim_generation,
+                    TaskState::Failed,
+                    Some("interrupted"),
+                    Some((Stage::Execution, "worker interrupted during execution")),
+                    None,
+                )
+                .await?;
+            if outcome == FinalizationOutcome::Committed {
+                if let Some(mut t) = self.get_task(&rec.id).await? {
+                    if t.state == TaskState::Terminal
+                        && t.outcome.as_deref() == Some("interrupted")
+                    {
+                        t.state = TaskState::Failed; // report pre-terminal view
+                        interrupted.push(t);
+                    }
                 }
             }
         }
@@ -1623,7 +1660,7 @@ impl Store {
                      WHERE EXISTS (
                          SELECT 1 FROM tasks
                          WHERE id = ? AND claim_generation = ?
-                           AND state IN ('running', 'validating')
+                           AND state IN ('running', 'validating', 'terminal')
                      )",
                 )
                 .bind(&event.task_id)

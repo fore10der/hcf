@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use factory::error::FactoryError;
 use factory::lifecycle;
-use factory::storage::{NewTask, Store, TaskEvidence};
+use factory::storage::{FinalizationOutcome, NewTask, Store, TaskEvidence};
 use factory::task::{Stage, TaskState};
 
 #[path = "../src/executor_group.rs"]
@@ -900,4 +900,483 @@ async fn interrupted_result_finalization_recovers_without_duplicates() {
         1
     );
     assert_eq!(completed_notes(store.list_notifications().await.unwrap()), 1);
+}
+
+fn event_snapshot(events: &[factory::storage::TaskEvent]) -> Vec<(String, Option<String>, String)> {
+    events
+        .iter()
+        .map(|e| (e.kind.clone(), e.detail.clone(), e.at.clone()))
+        .collect()
+}
+
+fn notification_snapshot(
+    notes: &[factory::storage::NotificationRecord],
+) -> Vec<(i64, String, String)> {
+    notes
+        .iter()
+        .map(|n| (n.id, n.task_id.clone(), n.event.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn d1_t1_paused_task_finish_owned_rejected_without_result_or_notification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd1t1", "TASK-D1T1").await;
+    let claimed = store.claim_next_task().await.unwrap().unwrap();
+    lifecycle::pause(&store, &claimed.id).await.unwrap();
+    let events_before = event_snapshot(&store.task_events(&claimed.id).await.unwrap());
+    let notes_before = notification_snapshot(&store.list_notifications().await.unwrap());
+
+    let outcome = store
+        .finish_owned(
+            &claimed.id,
+            claimed.claim_generation,
+            TaskState::Failed,
+            Some("ERROR"),
+            Some((Stage::Execution, "stale original execution")),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, FinalizationOutcome::Rejected);
+
+    let after = store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(after.state, TaskState::Paused);
+    assert_eq!(after.outcome, None);
+    assert_eq!(after.failure_detail, None);
+    assert_eq!(
+        event_snapshot(&store.task_events(&claimed.id).await.unwrap()),
+        events_before
+    );
+    assert_eq!(
+        notification_snapshot(&store.list_notifications().await.unwrap()),
+        notes_before
+    );
+}
+
+#[tokio::test]
+async fn d1_t2_pause_resume_before_reclaim_same_generation_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd1t2", "TASK-D1T2").await;
+    let claimed = store.claim_next_task().await.unwrap().unwrap();
+    lifecycle::pause(&store, &claimed.id).await.unwrap();
+    lifecycle::resume(&store, &claimed.id).await.unwrap();
+    let queued = store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(queued.state, TaskState::Queued);
+    assert_eq!(queued.claim_generation, claimed.claim_generation);
+    let events_before = event_snapshot(&store.task_events(&claimed.id).await.unwrap());
+    let notes_before = notification_snapshot(&store.list_notifications().await.unwrap());
+
+    let outcome = store
+        .finish_owned(
+            &claimed.id,
+            claimed.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, FinalizationOutcome::Rejected);
+
+    let after = store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(after.state, TaskState::Queued);
+    assert_eq!(after.claim_generation, claimed.claim_generation);
+    assert_eq!(after.outcome, None);
+    assert_eq!(
+        event_snapshot(&store.task_events(&claimed.id).await.unwrap()),
+        events_before
+    );
+    assert_eq!(
+        notification_snapshot(&store.list_notifications().await.unwrap()),
+        notes_before
+    );
+}
+
+#[tokio::test]
+async fn d1_t3_stale_finish_owned_does_not_touch_newer_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd1t3", "TASK-D1T3").await;
+    let first = store.claim_next_task().await.unwrap().unwrap();
+    lifecycle::pause(&store, &first.id).await.unwrap();
+    lifecycle::resume(&store, &first.id).await.unwrap();
+    let second = store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(second.id, first.id);
+    assert!(second.claim_generation > first.claim_generation);
+    assert!(store
+        .set_workspace_owned(
+            &second.id,
+            second.claim_generation,
+            "/tmp/newer-workspace",
+            "factory/newer-branch",
+        )
+        .await
+        .unwrap());
+    assert!(store
+        .record_event_owned(
+            &second.id,
+            second.claim_generation,
+            "newer_marker",
+            "sentinel",
+        )
+        .await
+        .unwrap());
+    let task_before = store.get_task(&second.id).await.unwrap().unwrap();
+    let events_before = event_snapshot(&store.task_events(&second.id).await.unwrap());
+    let notes_before = notification_snapshot(&store.list_notifications().await.unwrap());
+
+    let stale_evidence = TaskEvidence {
+        branch: Some("factory/stale-branch".to_string()),
+        commit: Some("stalecommit".to_string()),
+        workspace_path: Some("/tmp/stale-workspace".to_string()),
+        validation_json: Some("{\"verdict\":\"PASS\"}".to_string()),
+        executor_output_tail: Some("stale-tail".to_string()),
+    };
+    let outcome = store
+        .finish_owned(
+            &first.id,
+            first.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&stale_evidence),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, FinalizationOutcome::Rejected);
+
+    let after = store.get_task(&second.id).await.unwrap().unwrap();
+    assert_eq!(after.state, TaskState::Running);
+    assert_eq!(after.claim_generation, second.claim_generation);
+    assert_eq!(after.branch, task_before.branch);
+    assert_eq!(after.workspace_path, task_before.workspace_path);
+    assert_eq!(after.commit, task_before.commit);
+    assert_eq!(after.outcome, task_before.outcome);
+    assert_eq!(after.validation_json, task_before.validation_json);
+    assert_eq!(after.executor_output_tail, task_before.executor_output_tail);
+    assert_eq!(
+        event_snapshot(&store.task_events(&second.id).await.unwrap()),
+        events_before
+    );
+    assert_eq!(
+        notification_snapshot(&store.list_notifications().await.unwrap()),
+        notes_before
+    );
+}
+
+#[tokio::test]
+async fn d3_t1_failed_then_retry_completed_has_two_scoped_terminals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd3t1", "TASK-D3T1").await;
+    let first = store.claim_next_task().await.unwrap().unwrap();
+    let failed = store
+        .finish_owned(
+            &first.id,
+            first.claim_generation,
+            TaskState::Failed,
+            Some("EXHAUSTED"),
+            Some((Stage::Validation, "boom")),
+            Some(&TaskEvidence {
+                branch: Some("factory/d3t1".to_string()),
+                commit: None,
+                workspace_path: Some("/tmp/d3t1".to_string()),
+                validation_json: None,
+                executor_output_tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed, FinalizationOutcome::Committed);
+    lifecycle::retry(&store, &first.id).await.unwrap();
+    let second = store.claim_next_task().await.unwrap().unwrap();
+    assert!(second.claim_generation > first.claim_generation);
+    let completed = store
+        .finish_owned(
+            &second.id,
+            second.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&TaskEvidence {
+                branch: Some("factory/d3t1".to_string()),
+                commit: Some("newcommit".to_string()),
+                workspace_path: Some("/tmp/d3t1".to_string()),
+                validation_json: Some("{\"verdict\":\"PASS\"}".to_string()),
+                executor_output_tail: Some("done".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed, FinalizationOutcome::Committed);
+
+    let events = store.task_events(&first.id).await.unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "result_failed").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.kind == "result_completed").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.kind == "state_terminal").count(), 2);
+    assert_eq!(events.iter().filter(|e| e.kind == "manual_retry").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.kind == "claimed").count(), 2);
+
+    let failed_idx = events.iter().position(|e| e.kind == "result_failed").unwrap();
+    let completed_idx = events.iter().position(|e| e.kind == "result_completed").unwrap();
+    let retry_idx = events.iter().position(|e| e.kind == "manual_retry").unwrap();
+    let second_claim_idx = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "claimed")
+        .nth(1)
+        .unwrap()
+        .0;
+    let terminals: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "state_terminal")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(failed_idx < terminals[0]);
+    assert!(terminals[0] < retry_idx);
+    assert!(retry_idx < second_claim_idx);
+    assert!(second_claim_idx < completed_idx);
+    assert!(completed_idx < terminals[1]);
+
+    let done = store.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.commit.as_deref(), Some("newcommit"));
+    let notes = store.list_notifications().await.unwrap();
+    assert_eq!(notes.iter().filter(|n| n.task_id == first.id && n.event == "failed").count(), 1);
+    assert_eq!(notes.iter().filter(|n| n.task_id == first.id && n.event == "completed").count(), 1);
+    assert_eq!(notes.iter().filter(|n| n.task_id == first.id && n.event == "retried").count(), 1);
+}
+
+#[tokio::test]
+async fn d3_t2_three_failed_generations_record_three_terminals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd3t2", "TASK-D3T2").await;
+    let mut last_generation = 0;
+    for round in 0..3 {
+        let claimed = store.claim_next_task().await.unwrap().unwrap();
+        assert!(claimed.claim_generation > last_generation);
+        last_generation = claimed.claim_generation;
+        let outcome = store
+            .finish_owned(
+                &claimed.id,
+                claimed.claim_generation,
+                TaskState::Failed,
+                Some("EXHAUSTED"),
+                Some((Stage::Validation, "boom")),
+                Some(&TaskEvidence {
+                    branch: Some("factory/d3t2".to_string()),
+                    commit: None,
+                    workspace_path: Some("/tmp/d3t2".to_string()),
+                    validation_json: None,
+                    executor_output_tail: Some(format!("round-{round}")),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, FinalizationOutcome::Committed);
+        if round < 2 {
+            lifecycle::retry(&store, &claimed.id).await.unwrap();
+        }
+    }
+    let events = store.task_events("TASK-D3T2").await.unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "result_failed").count(), 3);
+    assert_eq!(events.iter().filter(|e| e.kind == "state_terminal").count(), 3);
+    assert_eq!(events.iter().filter(|e| e.kind == "manual_retry").count(), 2);
+    assert_eq!(events.iter().filter(|e| e.kind == "claimed").count(), 3);
+    let result_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "result_failed")
+        .map(|(i, _)| i)
+        .collect();
+    let terminal_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "state_terminal")
+        .map(|(i, _)| i)
+        .collect();
+    let retry_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "manual_retry")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(result_positions[0] < terminal_positions[0]);
+    assert!(terminal_positions[0] < retry_positions[0]);
+    assert!(retry_positions[0] < result_positions[1]);
+    assert!(result_positions[1] < terminal_positions[1]);
+    assert!(terminal_positions[1] < retry_positions[1]);
+    assert!(retry_positions[1] < result_positions[2]);
+    assert!(result_positions[2] < terminal_positions[2]);
+    let notes = store.list_notifications().await.unwrap();
+    assert_eq!(notes.iter().filter(|n| n.task_id == "TASK-D3T2" && n.event == "failed").count(), 3);
+    assert_eq!(notes.iter().filter(|n| n.task_id == "TASK-D3T2" && n.event == "retried").count(), 2);
+    assert_eq!(notes.iter().filter(|n| n.task_id == "TASK-D3T2" && n.event == "running").count(), 3);
+    assert_eq!(notes.iter().filter(|n| n.task_id == "TASK-D3T2" && n.event == "completed").count(), 0);
+}
+
+#[tokio::test]
+async fn d3_t3_stranded_result_reconciled_twice_has_one_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd3t3", "TASK-D3T3").await;
+    let claimed = store.claim_next_task().await.unwrap().unwrap();
+    let evidence = TaskEvidence {
+        branch: Some("factory/d3t3".to_string()),
+        commit: Some("sentinelcommit".to_string()),
+        workspace_path: Some("/tmp/d3t3".to_string()),
+        validation_json: Some("{\"verdict\":\"PASS\"}".to_string()),
+        executor_output_tail: Some("tail".to_string()),
+    };
+    let outcome = store
+        .finish_owned(
+            &claimed.id,
+            claimed.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&evidence),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, FinalizationOutcome::Committed);
+    sqlx::query("UPDATE tasks SET state = 'completed' WHERE id = ?")
+        .bind(&claimed.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM task_events WHERE task_id = ? AND kind = 'state_terminal'")
+        .bind(&claimed.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let before = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(before.iter().filter(|e| e.kind == "result_completed").count(), 1);
+    assert_eq!(before.iter().filter(|e| e.kind == "state_terminal").count(), 0);
+
+    let recovered = store.reconcile_interrupted().await.unwrap();
+    assert!(recovered.is_empty());
+    let done = store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.commit.as_deref(), Some("sentinelcommit"));
+    assert_eq!(done.validation_json, evidence.validation_json);
+    let after_first = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(after_first.iter().filter(|e| e.kind == "result_completed").count(), 1);
+    assert_eq!(after_first.iter().filter(|e| e.kind == "state_terminal").count(), 1);
+    let completed_notes =
+        |notes: Vec<factory::storage::NotificationRecord>| {
+            notes
+                .into_iter()
+                .filter(|n| n.task_id == claimed.id && n.event == "completed")
+                .count()
+        };
+    assert_eq!(completed_notes(store.list_notifications().await.unwrap()), 1);
+
+    assert!(store.reconcile_interrupted().await.unwrap().is_empty());
+    let after_second = store.task_events(&claimed.id).await.unwrap();
+    assert_eq!(event_snapshot(&after_second), event_snapshot(&after_first));
+    assert_eq!(completed_notes(store.list_notifications().await.unwrap()), 1);
+}
+
+#[tokio::test]
+async fn d3_t4_failed_retry_stranded_newer_result_keeps_two_terminals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store(tmp.path(), true).await;
+    seed_task(&store, "pd3t4", "TASK-D3T4").await;
+    let first = store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .finish_owned(
+                &first.id,
+                first.claim_generation,
+                TaskState::Failed,
+                Some("EXHAUSTED"),
+                Some((Stage::Validation, "boom")),
+                None,
+            )
+            .await
+            .unwrap(),
+        FinalizationOutcome::Committed
+    );
+    lifecycle::retry(&store, &first.id).await.unwrap();
+    let second = store.claim_next_task().await.unwrap().unwrap();
+    assert!(second.claim_generation > first.claim_generation);
+    assert_eq!(
+        store
+            .finish_owned(
+                &second.id,
+                second.claim_generation,
+                TaskState::Completed,
+                Some("SUCCEEDED"),
+                None,
+                Some(&TaskEvidence {
+                    branch: Some("factory/d3t4".to_string()),
+                    commit: Some("newercommit".to_string()),
+                    workspace_path: Some("/tmp/d3t4".to_string()),
+                    validation_json: None,
+                    executor_output_tail: None,
+                }),
+            )
+            .await
+            .unwrap(),
+        FinalizationOutcome::Committed
+    );
+
+    // Simulate cancellation after the newer result event committed but
+    // before its terminal event: the older generation's terminal event stays.
+    sqlx::query("UPDATE tasks SET state = 'completed' WHERE id = ?")
+        .bind(&second.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM task_events
+         WHERE task_id = ? AND kind = 'state_terminal'
+           AND id > (SELECT MAX(id) FROM task_events
+                     WHERE task_id = ? AND kind = 'result_completed')",
+    )
+    .bind(&second.id)
+    .bind(&second.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let stranded = store.task_events(&second.id).await.unwrap();
+    assert_eq!(stranded.iter().filter(|e| e.kind == "result_failed").count(), 1);
+    assert_eq!(stranded.iter().filter(|e| e.kind == "result_completed").count(), 1);
+    assert_eq!(stranded.iter().filter(|e| e.kind == "state_terminal").count(), 1);
+
+    assert!(store.reconcile_interrupted().await.unwrap().is_empty());
+    let done = store.get_task(&second.id).await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Terminal);
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(done.commit.as_deref(), Some("newercommit"));
+    let recovered = store.task_events(&second.id).await.unwrap();
+    assert_eq!(recovered.iter().filter(|e| e.kind == "result_failed").count(), 1);
+    assert_eq!(recovered.iter().filter(|e| e.kind == "result_completed").count(), 1);
+    assert_eq!(recovered.iter().filter(|e| e.kind == "state_terminal").count(), 2);
+    let notes = store.list_notifications().await.unwrap();
+    assert_eq!(notes.iter().filter(|n| n.task_id == second.id && n.event == "failed").count(), 1);
+    assert_eq!(notes.iter().filter(|n| n.task_id == second.id && n.event == "completed").count(), 1);
+
+    assert!(store.reconcile_interrupted().await.unwrap().is_empty());
+    let recovered_again = store.task_events(&second.id).await.unwrap();
+    assert_eq!(event_snapshot(&recovered_again), event_snapshot(&recovered));
+    assert_eq!(
+        store
+            .list_notifications()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|n| n.task_id == second.id && n.event == "completed")
+            .count(),
+        1
+    );
 }
