@@ -53,8 +53,8 @@ jobs:
           uid="$(id -u)"
           user="$(id -un)"
           runtime="/run/user/$uid"
-          sudo loginctl enable-linger "$user" || true
-          sudo systemctl start "user@$uid.service" || true
+          sudo loginctl enable-linger "$user"
+          sudo systemctl start "user@$uid.service"
           for _ in $(seq 1 30); do
             if [ -S "$runtime/bus" ]; then break; fi
             sleep 1
@@ -81,13 +81,14 @@ jobs:
           set -euo pipefail
           keyring_password="factory-ci-keyring-password"
           mkdir -p "$HOME/.local/share/keyrings"
-          printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --login --components=secrets --replace >/dev/null 2>&1 || true
-          printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null 2>&1 || true
+          systemctl --user daemon-reload
+          systemctl --user start gnome-keyring-daemon.socket gnome-keyring-daemon.service
+          printf '%s' "$keyring_password" | gnome-keyring-daemon --unlock --components=secrets
           probe="factory-ci-probe-$$"
           value=""
           for _ in $(seq 1 20); do
-            if printf 'probe-secret' | secret-tool store --label="$probe" factory-ci-probe "$probe" >/dev/null 2>&1; then
-              if value="$(secret-tool lookup factory-ci-probe "$probe" 2>/dev/null | tr -d '\n')" && [ "$value" = "probe-secret" ]; then
+            if printf 'probe-secret' | timeout 5 secret-tool store --label="$probe" factory-ci-probe "$probe"; then
+              if value="$(timeout 5 secret-tool lookup factory-ci-probe "$probe")" && [ "$value" = "probe-secret" ]; then
                 break
               fi
             fi
@@ -98,7 +99,7 @@ jobs:
             echo "Secret Service verification failed: expected 'probe-secret', got '$value'; check gnome-keyring and DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >&2
             exit 1
           fi
-          secret-tool clear factory-ci-probe "$probe" >/dev/null 2>&1 || true
+          timeout 5 secret-tool clear factory-ci-probe "$probe"
           echo "verified native Linux credential storage on $DBUS_SESSION_BUS_ADDRESS"
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Linux binary
@@ -112,12 +113,13 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/linux-credentials.log"
           cargo test --locked --test linux_credentials -- --nocapture 2>&1 | tee "$log"
-          grep -q 'test linux_native_credential_round_trip_when_store_available ... ok' "$log"
+          grep -Fq 'completed native credential round trip and cleanup' "$log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
       - name: Run real systemd user service integration
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/linux-systemd-real.log"
           cargo test --locked --test linux_systemd_real -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
-          grep -q 'test real_systemd_user_service_install_lifecycle ... ok' "$log"
+          grep -Fq 'completed real systemd service lifecycle' "$log"
+          grep -Fq 'completed real systemd validation cancellation' "$log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"

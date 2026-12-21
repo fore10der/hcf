@@ -246,6 +246,7 @@ fn real_systemd_user_service_install_lifecycle() {
         }),
         "service not active after restart"
     );
+    println!("completed real systemd service lifecycle");
 }
 
 #[tokio::test]
@@ -397,6 +398,7 @@ allow = ["file_write", "network"]
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    println!("completed real systemd validation cancellation");
 }
 
 fn spawn_systemd_test(required: bool) -> Output {

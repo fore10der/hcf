@@ -65,7 +65,8 @@ fn linux_native_credential_round_trip_when_store_available() {
         .output()
         .unwrap();
     assert!(
-        child.status.success(),
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("credential child verified"),
         "cross-process credential retrieval failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr)
@@ -98,6 +99,7 @@ fn linux_native_credential_round_trip_when_store_available() {
 
     assert!(store.delete(&name).unwrap());
     assert_eq!(store.get(&name).unwrap(), None);
+    println!("completed native credential round trip and cleanup");
 }
 
 /// Child helper for cross-process retrieval. Runs as a no-op unless invoked
@@ -115,6 +117,7 @@ fn linux_credential_process_child() {
                 .get(&name)
                 .expect("stored credential must be retrievable from another process");
             assert_eq!(retrieved.as_deref(), Some(TEST_VALUE));
+            println!("credential child verified");
         }
         other => panic!("unknown credential child mode {other}"),
     }
