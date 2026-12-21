@@ -274,6 +274,15 @@ async fn sandbox_denies_writes_without_file_write_and_starts_without_subprocess(
 
 #[tokio::test]
 async fn default_permissions_start_external_executable_with_stdin() {
+    check_external_executor("").await;
+}
+
+#[tokio::test]
+async fn default_permissions_start_external_executable_with_stderr_redirect() {
+    check_external_executor(" 2>&1").await;
+}
+
+async fn check_external_executor(redirection: &str) {
     require_bwrap();
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path().join("worktree");
@@ -288,7 +297,8 @@ printf 'started\n' > ran.txt
 "#,
     );
     let executor = executor(tmp.path());
-    let command = factory::executor::shell_quote(&script.to_string_lossy());
+    let executable = factory::executor::shell_quote(&script.to_string_lossy());
+    let command = format!("{executable}{redirection}");
     let out = run_command(
         &executor,
         tmp.path(),

@@ -264,6 +264,32 @@ fn stop_executor_ignores_stale_pid_for_live_unrelated_process() {
     let _ = unrelated.wait();
 }
 
+#[test]
+fn stop_executor_spares_unrelated_group_without_pid_metadata() {
+    use std::os::unix::process::CommandExt;
+
+    let _ = &*FACTORY_HOME;
+    std::fs::create_dir_all(factory::paths::task_logs_dir().unwrap()).unwrap();
+    let task_id = format!("TASK-NOMETA-{}", std::process::id());
+    let pid_path = factory::paths::task_pid_path(&task_id).unwrap();
+    assert!(!factory::paths::task_pid_meta_path(&task_id).unwrap().exists());
+    let mut leader = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_path, leader.id().to_string()).unwrap();
+    lifecycle::stop_executor(&task_id);
+
+    let status = leader.try_wait().unwrap();
+    if status.is_none() {
+        let _ = leader.kill();
+        leader.wait().unwrap();
+    }
+    assert!(status.is_none(), "unrelated group leader exited: {status:?}");
+    assert!(!pid_path.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn stop_executor_ignores_reused_group_leader_pid_with_stale_identity() {
