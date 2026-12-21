@@ -30,7 +30,9 @@ jobs:
         run: bwrap --ro-bind / / --dev /dev --unshare-net /bin/true
       - uses: dtolnay/rust-toolchain@stable
       - name: Test on Linux
-        run: cargo test --all-targets
+        run: |
+          readlink -f /bin/sh
+          cargo test --all-targets --no-fail-fast
 
   systemd-integration:
     runs-on: ubuntu-24.04

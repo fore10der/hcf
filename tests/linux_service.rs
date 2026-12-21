@@ -209,7 +209,7 @@ fn install_generates_unit_and_reinstalls_without_duplicates() {
     assert!(
         calls
             .lines()
-            .any(|l| *l == "journalctl --user -u factory-worker.service -n 40 --no-pager"),
+            .any(|l| l == "journalctl --user -u factory-worker.service -n 40 --no-pager"),
         "{calls}"
     );
 
@@ -226,7 +226,7 @@ fn install_generates_unit_and_reinstalls_without_duplicates() {
     assert!(
         calls
             .lines()
-            .any(|l| *l == "journalctl --user -u factory-worker.service -n 7 --no-pager"),
+            .any(|l| l == "journalctl --user -u factory-worker.service -n 7 --no-pager"),
         "{calls}"
     );
 
