@@ -1048,7 +1048,7 @@ impl Store {
         failure: Option<(Stage, &str)>,
         evidence: Option<&TaskEvidence>,
     ) -> Result<()> {
-        self.finish_inner(id, None, result, outcome, failure, evidence)
+        self.finish_inner(id, None, result, outcome, failure, evidence, None)
             .await
             .map(|_| ())
     }
@@ -1069,8 +1069,30 @@ impl Store {
         failure: Option<(Stage, &str)>,
         evidence: Option<&TaskEvidence>,
     ) -> Result<FinalizationOutcome> {
-        self.finish_inner(id, Some(claim_generation), result, outcome, failure, evidence)
+        self.finish_inner(id, Some(claim_generation), result, outcome, failure, evidence, None)
             .await
+    }
+
+    /// Publish the final redacted log and execution result in one commit so
+    /// a follower that observes Terminal can safely stop after its last drain.
+    pub(crate) async fn finish_success_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        evidence: &TaskEvidence,
+        attempt: u32,
+        redacted_payload: Value,
+    ) -> Result<FinalizationOutcome> {
+        self.finish_inner(
+            id,
+            Some(claim_generation),
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(evidence),
+            Some((attempt, redacted_payload)),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1082,6 +1104,7 @@ impl Store {
         outcome: Option<&str>,
         failure: Option<(Stage, &str)>,
         evidence: Option<&TaskEvidence>,
+        success_log: Option<(u32, Value)>,
     ) -> Result<FinalizationOutcome> {
         if !result.is_result() {
             return Err(FactoryError::user(format!(
@@ -1192,6 +1215,23 @@ impl Store {
         if let Some(event) = notification_event_for(result, outcome) {
             Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
                 .await?;
+        }
+        if let Some((attempt, payload)) = success_log {
+            // The reporter has drained. Allocate the next sequence under the
+            // same BEGIN IMMEDIATE that checked ownership, including on retry.
+            sqlx::query(
+                "INSERT INTO task_log_events (task_id, seq, attempt, timestamp, kind, stream, payload)
+                 SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, NULL, ?
+                 FROM task_log_events WHERE task_id = ?",
+            )
+            .bind(id)
+            .bind(i64::from(attempt))
+            .bind(now_iso_millis())
+            .bind(LogKind::TaskFinished.as_str())
+            .bind(payload.to_string())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         }
         // Result states transition to Terminal in the same transaction, so
         // cancellation can never strand a task in an intermediate result

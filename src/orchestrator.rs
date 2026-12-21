@@ -1422,16 +1422,21 @@ impl Orchestrator {
             validation_json,
             executor_output_tail: evidence_tail,
         };
+        // Drain earlier events before storage assigns the final sequence.
+        // Never enqueue success separately from the ownership-checked commit.
+        reporter.finish().await.map_err(|e| PipelineFailure::Setup {
+            stage: Stage::Execution,
+            detail: format!("task log persistence failed: {e}"),
+        })?;
+        let payload = reporter.redact_value(&serde_json::json!({
+            "outcome": "SUCCEEDED",
+            "state": "completed",
+            "branch": &ws.branch,
+            "commit": &commit,
+        }));
         let finalized = self
             .store
-            .finish_owned(
-                &task.id,
-                task.claim_generation,
-                TaskState::Completed,
-                Some("SUCCEEDED"),
-                None,
-                Some(&evidence),
-            )
+            .finish_success_owned(&task.id, task.claim_generation, &evidence, attempt, payload)
             .await?;
         if finalized == FinalizationOutcome::Rejected {
             // Ownership was lost before finalization: no delivered event,
@@ -1459,29 +1464,6 @@ impl Orchestrator {
             );
             return Ok(());
         }
-        // Only a committed finalization emits the success log event and
-        // drains the reporter. Log persistence for the committed execution is
-        // allowed in the terminal state for the same claim generation.
-        reporter
-            .emit(
-                LogKind::TaskFinished,
-                None,
-                serde_json::json!({
-                    "outcome": "SUCCEEDED",
-                    "state": "completed",
-                    "branch": &ws.branch,
-                    "commit": &commit,
-                }),
-            )
-            .await
-            .map_err(|e| PipelineFailure::Setup {
-                stage: Stage::Execution,
-                detail: format!("task log persistence failed: {e}"),
-            })?;
-        reporter.finish().await.map_err(|e| PipelineFailure::Setup {
-            stage: Stage::Execution,
-            detail: format!("task log persistence failed: {e}"),
-        })?;
         // Remove the worktree only after ownership-confirmed finalization so
         // a stale pipeline cannot delete a newer execution's workspace (R8).
         if let Err(e) = self.git.remove_worktree(repo, &ws.worktree, &lock).await {

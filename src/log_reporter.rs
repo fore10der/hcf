@@ -129,6 +129,10 @@ impl LogReporter {
             .unwrap_or_default()
     }
 
+    pub(crate) fn redact_value(&self, value: &Value) -> Value {
+        redact_value_with(&self.secret_values(), value)
+    }
+
     /// Redact resolved secrets from a complete text fragment using the same
     /// secret set applied to persisted events.
     pub fn redact_text(&self, text: &str) -> String {

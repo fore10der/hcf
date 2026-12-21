@@ -703,6 +703,47 @@ printf 'work\n' > made.txt
     assert!(text.contains("[REDACTED]"), "{text}");
 }
 
+#[tokio::test]
+async fn success_log_is_written_inside_owned_finalization() {
+    let case = setup_case(&build_config(
+        "cat >/dev/null; echo done > done.txt",
+        &[],
+        1,
+        "",
+    ))
+    .await;
+    let task = submit(&case, "Atomic log", "# Spec\nAtomic log.\n").await;
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    // Only the finalization transaction can see the intermediate `completed`
+    // state. A reporter write before or after it would see running or terminal.
+    sqlx::query("CREATE TABLE observed_finish (state TEXT NOT NULL)")
+        .execute(case.store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER observe_finish AFTER INSERT ON task_log_events
+         WHEN NEW.kind = 'task_finished' BEGIN
+             INSERT INTO observed_finish SELECT state FROM tasks WHERE id = NEW.task_id;
+         END",
+    )
+    .execute(case.store.pool())
+    .await
+    .unwrap();
+
+    let done = run_claimed(&case, claimed, command_executor(&case)).await;
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    let observed: Vec<String> = sqlx::query_scalar("SELECT state FROM observed_finish")
+        .fetch_all(case.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(observed, ["completed"]);
+    let logs = all_events(&case.store, &task.id).await;
+    let last = logs.last().unwrap();
+    assert_eq!(last.kind, LogKind::TaskFinished);
+    assert_eq!(last.attempt, Some(1));
+    assert_eq!(last.payload["commit"].as_str(), done.commit.as_deref());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_follow_streams_before_completion_and_drains_terminal_events() {
     let script = r#"#!/bin/sh
@@ -806,7 +847,7 @@ printf 'fixed\n' > fixed.txt
     assert!(output.contains("existing-history"), "{output}");
     assert!(output.contains("first-progress"), "{output}");
     assert!(output.contains("val-progress"), "{output}");
-    assert!(output.contains("task_finished"), "{output}");
+    assert_eq!(output.matches("[task_finished]").count(), 1, "{output}");
     assert!(output.contains("SUCCEEDED"), "{output}");
     assert!(
         saw_live_progress,
