@@ -109,6 +109,12 @@ pub fn task_pid_path(task_id: &str) -> Result<PathBuf> {
     Ok(task_logs_dir()?.join(format!("{task_id}.pid")))
 }
 
+/// Sidecar identity metadata for an executor pid file, used to detect stale
+/// pid files whose pid number has been reused by an unrelated process.
+pub fn task_pid_meta_path(task_id: &str) -> Result<PathBuf> {
+    Ok(task_logs_dir()?.join(format!("{task_id}.pid.meta")))
+}
+
 /// Ensure the persistent storage layout exists (idempotent).
 pub fn ensure_storage() -> Result<()> {
     std::fs::create_dir_all(factory_home()?)?;

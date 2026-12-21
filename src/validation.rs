@@ -227,7 +227,11 @@ async fn run_command(
         }
     };
     let pid = child.id();
-    let mut group_guard = ProcessGroupGuard::new(pid.map(|p| p as i32));
+    // Keep the process-group guard armed through output collection and
+    // completion: cancellation after the leader exits must still terminate
+    // descendants that retain the output streams. Dropping the guard after
+    // the command finishes also cleans up any surviving managed descendants.
+    let _group_guard = ProcessGroupGuard::new(pid.map(|p| p as i32));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut stdout_task = tokio::spawn(read_stream(
@@ -245,10 +249,7 @@ async fn run_command(
 
     let wait = tokio::time::timeout(timeout, child.wait()).await;
     let (status, timed_out) = match wait {
-        Ok(Ok(status)) => {
-            group_guard.disarm();
-            (Some(status), false)
-        }
+        Ok(Ok(status)) => (Some(status), false),
         Ok(Err(e)) => {
             let message = format!("validation command '{command}' failed while waiting: {e}");
             if let Some(reporter) = event_log {
@@ -277,7 +278,6 @@ async fn run_command(
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            group_guard.disarm();
             (None, true)
         }
     };
@@ -361,16 +361,12 @@ async fn run_command(
 const VALIDATION_CAPTURE_MAX_BYTES: usize = 256 * 1024;
 
 /// Kills a validation command's process group if the future is cancelled
-/// (for example on worker shutdown) before the command is reaped.
+/// (for example on worker shutdown) or when the command run finishes.
 struct ProcessGroupGuard(Option<i32>);
 
 impl ProcessGroupGuard {
     fn new(pid: Option<i32>) -> Self {
         Self(pid)
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
     }
 }
 
@@ -1050,5 +1046,106 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.verdict, Some(ValidationVerdict::Error));
+    }
+
+    async fn wait_for_pid_file(path: &Path) -> i32 {
+        let started = Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "pid file {} was not written",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn validation_process_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(pos) = stat.rfind(") ") {
+                if stat[pos + 2..].chars().next() == Some('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn wait_until_validation_process_dead(pid: i32, context: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while validation_process_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "{context}: process {pid} survived validation cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_leader_runs_terminates_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child_pid_path = tmp.path().join("child.pid");
+        let script = format!(
+            "sleep 30 & echo $! > {}; wait",
+            crate::executor::shell_quote(&child_pid_path.to_string_lossy())
+        );
+        let commands = [script];
+        let validation_section = section(&[commands[0].as_str()], ValidationRunner::Generic, 60);
+        let dir = tmp.path().to_path_buf();
+        let mut handle = tokio::spawn(async move { run_validation(&dir, &validation_section).await });
+        let child_pid = tokio::select! {
+            result = &mut handle => panic!("validation completed unexpectedly: {result:?}"),
+            pid = wait_for_pid_file(&child_pid_path) => pid,
+        };
+        handle.abort();
+        let _ = handle.await;
+        wait_until_validation_process_dead(child_pid, "running validation leader").await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_leader_exit_terminates_stream_holding_descendant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leader_pid_path = tmp.path().join("leader.pid");
+        let child_pid_path = tmp.path().join("child.pid");
+        let script = format!(
+            "echo $$ > {}; (trap '' TERM; sleep 30) & echo $! > {}; exit 0",
+            crate::executor::shell_quote(&leader_pid_path.to_string_lossy()),
+            crate::executor::shell_quote(&child_pid_path.to_string_lossy())
+        );
+        let commands = [script];
+        let validation_section = section(&[commands[0].as_str()], ValidationRunner::Generic, 60);
+        let dir = tmp.path().to_path_buf();
+        let handle = tokio::spawn(async move { run_validation(&dir, &validation_section).await });
+        let leader_pid = wait_for_pid_file(&leader_pid_path).await;
+        let child_pid = wait_for_pid_file(&child_pid_path).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while validation_process_alive(leader_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "validation leader {leader_pid} did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Allow the validation runner to reap the leader and enter output
+        // collection before cancelling (the previous implementation disarmed
+        // its process-group guard at that point).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            validation_process_alive(child_pid),
+            "descendant {child_pid} exited before cancellation"
+        );
+        handle.abort();
+        let _ = handle.await;
+        wait_until_validation_process_dead(child_pid, "validation descendant").await;
     }
 }

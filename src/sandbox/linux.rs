@@ -135,8 +135,276 @@ pub fn prepare(
     launch.push_arg("--");
     launch.push_arg("/bin/sh");
     launch.push_arg("-c");
-    launch.push_arg(command);
+    let shell_command = if policy.subprocess {
+        command.to_string()
+    } else {
+        exec_direct_command(command).unwrap_or_else(|| command.to_string())
+    };
+    launch.push_arg(shell_command);
     Ok(launch)
+}
+
+/// Rewrite a single simple external command to run through the shell `exec`
+/// builtin so `/bin/sh -c` does not fork before starting the executor.
+///
+/// Ubuntu's `/bin/sh` is dash, which forks even for `sh -c '/path/to/program'`.
+/// The mandatory subprocess-denying seccomp filter correctly blocks that fork.
+/// `exec` replaces the shell process with the external program without creating
+/// a child while preserving shell quoting, expansions, redirections and leading
+/// environment assignments. Compound commands and shell builtins keep their
+/// original form: builtins need no fork, and compound commands may rely on
+/// shell state. Returns `None` when the command must be left unchanged.
+fn exec_direct_command(command: &str) -> Option<String> {
+    const NONE: u8 = 0;
+    const SINGLE: u8 = 1;
+    const DOUBLE: u8 = 2;
+
+    let mut quote = NONE;
+    let mut escaped = false;
+    let mut token_start: Option<usize> = None;
+    let mut token_decoded = String::new();
+    let mut first_word: Option<(usize, String)> = None;
+    let mut redir_target = false;
+
+    for (idx, ch) in command.char_indices() {
+        match quote {
+            SINGLE => {
+                if ch == '\'' {
+                    quote = NONE;
+                } else {
+                    token_decoded.push(ch);
+                }
+                continue;
+            }
+            DOUBLE => {
+                if escaped {
+                    escaped = false;
+                    token_decoded.push(ch);
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = NONE;
+                } else if ch == '`' {
+                    return None;
+                } else if ch == '$' {
+                    if command[idx + 1..].starts_with('(') {
+                        return None;
+                    }
+                    token_decoded.push(ch);
+                } else {
+                    token_decoded.push(ch);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if escaped {
+            escaped = false;
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            token_decoded.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => {
+                token_start.get_or_insert(idx);
+                escaped = true;
+            }
+            '\'' => {
+                token_start.get_or_insert(idx);
+                quote = SINGLE;
+            }
+            '"' => {
+                token_start.get_or_insert(idx);
+                quote = DOUBLE;
+            }
+            '`' => return None,
+            '$' => {
+                if command[idx + 1..].starts_with('(') {
+                    return None;
+                }
+                token_start.get_or_insert(idx);
+                token_decoded.push(ch);
+            }
+            ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => return None,
+            '#' => {
+                if token_start.is_none() {
+                    // Unquoted comment: leave the shell to interpret the rest.
+                    return None;
+                }
+                token_decoded.push(ch);
+            }
+            ' ' | '\t' => {
+                if let Some(start) = token_start.take() {
+                    finish_shell_token(
+                        command,
+                        start,
+                        idx,
+                        std::mem::take(&mut token_decoded),
+                        &mut redir_target,
+                        &mut first_word,
+                    );
+                }
+            }
+            '<' | '>' => {
+                if let Some(start) = token_start.take() {
+                    finish_shell_token(
+                        command,
+                        start,
+                        idx,
+                        std::mem::take(&mut token_decoded),
+                        &mut redir_target,
+                        &mut first_word,
+                    );
+                }
+                redir_target = true;
+            }
+            _ => {
+                token_start.get_or_insert(idx);
+                token_decoded.push(ch);
+            }
+        }
+    }
+    if quote != NONE || escaped {
+        return None;
+    }
+    if let Some(start) = token_start.take() {
+        finish_shell_token(
+            command,
+            start,
+            command.len(),
+            token_decoded,
+            &mut redir_target,
+            &mut first_word,
+        );
+    }
+    let (start, word) = first_word?;
+    if word.is_empty() || is_shell_builtin_or_keyword(&word) {
+        return None;
+    }
+    let mut out = String::with_capacity(command.len() + 5);
+    out.push_str(&command[..start]);
+    out.push_str("exec ");
+    out.push_str(&command[start..]);
+    Some(out)
+}
+
+fn finish_shell_token(
+    command: &str,
+    start: usize,
+    end: usize,
+    decoded: String,
+    redir_target: &mut bool,
+    first_word: &mut Option<(usize, String)>,
+) {
+    if *redir_target {
+        *redir_target = false;
+        return;
+    }
+    if first_word.is_some() {
+        return;
+    }
+    let raw = &command[start..end];
+    if is_shell_assignment(raw) {
+        return;
+    }
+    *first_word = Some((start, decoded));
+}
+
+fn is_shell_assignment(token: &str) -> bool {
+    let Some(eq) = token.find('=') else {
+        return false;
+    };
+    if eq == 0 {
+        return false;
+    }
+    let name = &token[..eq];
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_shell_builtin_or_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        ":" | "."
+            | "["
+            | "[["
+            | "alias"
+            | "bg"
+            | "bind"
+            | "break"
+            | "builtin"
+            | "caller"
+            | "case"
+            | "cd"
+            | "command"
+            | "compgen"
+            | "complete"
+            | "continue"
+            | "declare"
+            | "dirs"
+            | "disown"
+            | "do"
+            | "done"
+            | "echo"
+            | "elif"
+            | "else"
+            | "enable"
+            | "esac"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "fc"
+            | "fg"
+            | "fi"
+            | "for"
+            | "function"
+            | "getopts"
+            | "hash"
+            | "help"
+            | "history"
+            | "if"
+            | "in"
+            | "jobs"
+            | "kill"
+            | "let"
+            | "local"
+            | "logout"
+            | "popd"
+            | "printf"
+            | "pushd"
+            | "pwd"
+            | "read"
+            | "readonly"
+            | "return"
+            | "select"
+            | "set"
+            | "shift"
+            | "source"
+            | "suspend"
+            | "test"
+            | "then"
+            | "time"
+            | "times"
+            | "trap"
+            | "true"
+            | "type"
+            | "typeset"
+            | "ulimit"
+            | "umask"
+            | "unalias"
+            | "unset"
+            | "until"
+            | "wait"
+            | "while"
+            | "{"
+            | "}"
+            | "!"
+    )
 }
 
 fn find_bwrap() -> Result<PathBuf> {
@@ -508,4 +776,46 @@ mod tests {
         assert_eq!(found, tool.canonicalize().unwrap());
     }
 
+    #[test]
+    fn exec_wrapper_runs_single_external_commands_in_place() {
+        assert_eq!(
+            exec_direct_command("/bin/true"),
+            Some("exec /bin/true".to_string())
+        );
+        assert_eq!(
+            exec_direct_command("omp --print --append-system-prompt='a b; c' \"$HOME/x\""),
+            Some(
+                "exec omp --print --append-system-prompt='a b; c' \"$HOME/x\"".to_string()
+            )
+        );
+        assert_eq!(
+            exec_direct_command("FOO=\"a b\" /bin/echo 'x y' > out.txt"),
+            Some("FOO=\"a b\" exec /bin/echo 'x y' > out.txt".to_string())
+        );
+        assert_eq!(
+            exec_direct_command("/bin/sh -c 'exit 0' 2>/dev/null"),
+            Some("exec /bin/sh -c 'exit 0' 2>/dev/null".to_string())
+        );
+        assert_eq!(
+            exec_direct_command("/bin/true 2>&1"),
+            None,
+            "fd duplication with & is left to the shell"
+        );
+    }
+
+    #[test]
+    fn exec_wrapper_leaves_compound_and_builtin_commands_unchanged() {
+        for command in [
+            "printf ok",
+            "printf 'partial-fail'; exit 7",
+            "/bin/true && /bin/true",
+            "/bin/true | /bin/cat",
+            "printf '%s' \"$(/bin/true)\"",
+            "echo `date`",
+            "FOO=bar",
+            "printf '# not a comment'",
+        ] {
+            assert_eq!(exec_direct_command(command), None, "{command}");
+        }
+    }
 }

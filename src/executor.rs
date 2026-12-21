@@ -306,6 +306,13 @@ impl CommandExecutor {
         }
     }
 
+    fn task_pid_meta_path(&self, task_id: &str) -> Result<PathBuf> {
+        match &self.task_logs_dir {
+            Some(dir) => Ok(dir.join(format!("{task_id}.pid.meta"))),
+            None => crate::paths::task_pid_meta_path(task_id),
+        }
+    }
+
     /// Resolve machine-wide allowlisted secrets from native storage immediately
     /// before spawn. Never consults the inherited environment or project config.
     fn resolve_secrets(&self) -> Result<Vec<(String, String)>> {
@@ -543,15 +550,37 @@ impl CommandExecutor {
         launch.close_inherited_fds();
         // Publish the child pid (process-group leader, R30) so lifecycle
         // commands can gracefully stop active execution; removed on exit.
-        let _pid_file = child.id().and_then(|pid| {
-            match std::fs::write(&pid_path, pid.to_string()) {
-                Ok(()) => Some(PidFileGuard(pid_path)),
+        // The optional sidecar records the process start time so a stale pid
+        // file cannot terminate an unrelated process that reused the pid.
+        let _pid_file = match child.id() {
+            Some(pid) => match std::fs::write(&pid_path, pid.to_string()) {
+                Ok(()) => {
+                    let meta_path = self.task_pid_meta_path(&task_id).ok();
+                    if let (Some(meta_path), Some(ticks)) = (
+                        meta_path.as_deref(),
+                        crate::lifecycle::process_start_ticks(pid as i32),
+                    ) {
+                        if let Err(e) =
+                            std::fs::write(meta_path, format!("{pid} {ticks}\n"))
+                        {
+                            tracing::debug!(
+                                "cannot write pid metadata {}: {e}",
+                                meta_path.display()
+                            );
+                        }
+                    }
+                    Some(PidFileGuard {
+                        pid_path: pid_path.clone(),
+                        meta_path,
+                    })
+                }
                 Err(e) => {
                     tracing::debug!("cannot write pid file {}: {e}", pid_path.display());
                     None
                 }
-            }
-        });
+            },
+            None => None,
+        };
 
         // Feed the full prompt (ownership rules always prepended) on stdin,
         // then close it.
@@ -658,12 +687,18 @@ impl CommandExecutor {
     }
 }
 
-/// Removes the executor pid file when the run ends.
-struct PidFileGuard(std::path::PathBuf);
+/// Removes the executor pid file and its identity metadata when the run ends.
+struct PidFileGuard {
+    pid_path: std::path::PathBuf,
+    meta_path: Option<std::path::PathBuf>,
+}
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.pid_path);
+        if let Some(meta_path) = &self.meta_path {
+            let _ = std::fs::remove_file(meta_path);
+        }
     }
 }
 

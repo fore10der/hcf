@@ -177,6 +177,131 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
     let _ = std::fs::remove_file(&child_pid_path);
 }
 
+#[cfg(unix)]
+#[test]
+fn stop_executor_rejects_invalid_pid_files_without_signalling() {
+    let _ = &*FACTORY_HOME;
+    let logs = factory::paths::task_logs_dir().unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let live_pid = unrelated.id();
+    let task_id = format!("TASK-BADPID-{}", std::process::id());
+    let pid_path = factory::paths::task_pid_path(&task_id).unwrap();
+    let meta_path = factory::paths::task_pid_meta_path(&task_id).unwrap();
+    let negative = format!("-{live_pid}");
+    let plus = format!("+{live_pid}");
+    let extra = format!("{live_pid} extra");
+    for value in [
+        "",
+        " ",
+        "garbage",
+        "0",
+        "-1",
+        "1",
+        negative.as_str(),
+        plus.as_str(),
+        extra.as_str(),
+        "99999999999999999999",
+        "12.5",
+    ] {
+        std::fs::write(&pid_path, value).unwrap();
+        let _ = std::fs::remove_file(&meta_path);
+        lifecycle::stop_executor(&task_id);
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "invalid pid file {value:?} signalled an unrelated process"
+        );
+        assert!(!pid_path.exists(), "invalid pid file was not removed");
+    }
+    // A malformed identity sidecar fails closed even for a live group leader.
+    let mut leader = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    let leader_pid = leader.id();
+    std::fs::write(&pid_path, leader_pid.to_string()).unwrap();
+    std::fs::write(&meta_path, "not-a-metadata-record").unwrap();
+    lifecycle::stop_executor(&task_id);
+    assert!(
+        leader.try_wait().unwrap().is_none(),
+        "malformed pid metadata signalled its group leader"
+    );
+    assert!(!pid_path.exists());
+    assert!(!meta_path.exists());
+    let _ = leader.kill();
+    let _ = leader.wait();
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_executor_ignores_stale_pid_for_live_unrelated_process() {
+    let _ = &*FACTORY_HOME;
+    let logs = factory::paths::task_logs_dir().unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let task_id = format!("TASK-STALEPID-{}", std::process::id());
+    let pid_path = factory::paths::task_pid_path(&task_id).unwrap();
+    std::fs::write(&pid_path, unrelated.id().to_string()).unwrap();
+    lifecycle::stop_executor(&task_id);
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "stale pid file killed an unrelated process"
+    );
+    assert!(!pid_path.exists());
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_executor_ignores_reused_group_leader_pid_with_stale_identity() {
+    use std::os::unix::process::CommandExt;
+
+    let _ = &*FACTORY_HOME;
+    let logs = factory::paths::task_logs_dir().unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut leader = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = leader.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let idx = stat.rfind(") ").unwrap();
+    let ticks: u64 = stat[idx + 2..]
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task_id = format!("TASK-REUSEPID-{}", std::process::id());
+    let pid_path = factory::paths::task_pid_path(&task_id).unwrap();
+    let meta_path = factory::paths::task_pid_meta_path(&task_id).unwrap();
+    std::fs::write(&pid_path, pid.to_string()).unwrap();
+    std::fs::write(&meta_path, format!("{pid} {}\n", ticks.saturating_add(1))).unwrap();
+    lifecycle::stop_executor(&task_id);
+    assert!(
+        leader.try_wait().unwrap().is_none(),
+        "stale pid metadata allowed a reused pid group leader to be killed"
+    );
+    assert!(!pid_path.exists());
+    assert!(!meta_path.exists());
+    let _ = leader.kill();
+    let _ = leader.wait();
+}
+
 #[tokio::test]
 async fn lifecycle_actions_reject_wrong_states() {
     let tmp = tempfile::tempdir().unwrap();

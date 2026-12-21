@@ -34,15 +34,74 @@ jobs:
 
   systemd-integration:
     runs-on: ubuntu-24.04
+    env:
+      FACTORY_REQUIRE_LINUX_INTEGRATIONS: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdbus-1-dev bubblewrap dbus-user-session gnome-keyring keyutils
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev bubblewrap dbus dbus-user-session gnome-keyring keyutils libsecret-tools systemd
       - name: Permit unprivileged user namespaces for Bubblewrap
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Provision systemd user manager
+        run: |
+          set -euo pipefail
+          uid="$(id -u)"
+          user="$(id -un)"
+          runtime="/run/user/$uid"
+          sudo loginctl enable-linger "$user" || true
+          sudo systemctl start "user@$uid.service" || true
+          for _ in $(seq 1 30); do
+            if [ -S "$runtime/bus" ]; then break; fi
+            sleep 1
+          done
+          if [ ! -S "$runtime/bus" ]; then
+            echo "systemd user manager did not create $runtime/bus; ensure systemd user sessions are enabled and lingering is permitted" >&2
+            exit 1
+          fi
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+      - name: Verify systemd user manager prerequisites
+        run: |
+          set -euo pipefail
+          if ! systemctl --user show-environment >/dev/null; then
+            echo "systemctl --user cannot reach the systemd user manager; verify XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >&2
+            exit 1
+          fi
+          if ! systemd-run --user --wait --pipe /bin/true; then
+            echo "systemd user manager cannot launch a transient user service; check lingering and the user bus" >&2
+            exit 1
+          fi
+      - name: Provision and verify native Linux credential storage
+        run: |
+          set -euo pipefail
+          keyring_password="factory-ci-keyring-password"
+          mkdir -p "$HOME/.local/share/keyrings"
+          printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --login --components=secrets --replace >/dev/null 2>&1 || true
+          printf '%s\n' "$keyring_password" | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null 2>&1 || true
+          if ! pgrep -u "$(id -u)" -x gnome-keyring-daemon >/dev/null; then
+            echo "gnome-keyring-daemon is not running; start a D-Bus session bus and an unlocked gnome-keyring Secret Service" >&2
+            exit 1
+          fi
+          probe="factory-ci-probe-$$"
+          value=""
+          for _ in $(seq 1 20); do
+            if printf 'probe-secret' | secret-tool store --label="$probe" factory-ci-probe "$probe" >/dev/null 2>&1; then
+              if value="$(secret-tool lookup factory-ci-probe "$probe" 2>/dev/null | tr -d '\n')" && [ "$value" = "probe-secret" ]; then
+                break
+              fi
+            fi
+            value=""
+            sleep 0.5
+          done
+          if [ "$value" != "probe-secret" ]; then
+            echo "Secret Service verification failed: expected 'probe-secret', got '$value'; check gnome-keyring and DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >&2
+            exit 1
+          fi
+          secret-tool clear factory-ci-probe "$probe" >/dev/null 2>&1 || true
+          echo "verified native Linux credential storage on $DBUS_SESSION_BUS_ADDRESS"
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Linux binary
         run: cargo build --locked
@@ -50,7 +109,17 @@ jobs:
         run: |
           cargo test --locked --test linux_service
           cargo test --locked --test linux_sandbox
-      - name: Probe native Linux credentials
-        run: cargo test --locked --test linux_credentials -- --nocapture
+      - name: Run native Linux credential integration
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/linux-credentials.log"
+          cargo test --locked --test linux_credentials -- --nocapture 2>&1 | tee "$log"
+          grep -q 'test linux_native_credential_round_trip_when_store_available ... ok' "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
       - name: Run real systemd user service integration
-        run: cargo test --locked --test linux_systemd_real -- --ignored --nocapture
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/linux-systemd-real.log"
+          cargo test --locked --test linux_systemd_real -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
+          grep -q 'test real_systemd_user_service_install_lifecycle ... ok' "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"

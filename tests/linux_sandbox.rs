@@ -44,6 +44,16 @@ fn require_bwrap() {
     );
 }
 
+fn write_executable(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, contents).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
 fn config(command: &str, allow: &[&str]) -> ProjectConfig {
     ProjectConfig {
         project: ProjectSection {
@@ -260,6 +270,144 @@ async fn sandbox_denies_writes_without_file_write_and_starts_without_subprocess(
         .unwrap();
     assert!(!out.success, "outside write unexpectedly succeeded");
     assert!(!outside.exists());
+}
+
+#[tokio::test]
+async fn default_permissions_start_external_executable_with_stdin() {
+    require_bwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("worktree");
+    std::fs::create_dir_all(&wt).unwrap();
+    let script = tmp.path().join("external-agent.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r first_line
+printf '%s' "$first_line" > first-line.txt
+printf 'started\n' > ran.txt
+"#,
+    );
+    let executor = executor(tmp.path());
+    let command = factory::executor::shell_quote(&script.to_string_lossy());
+    let out = run_command(
+        &executor,
+        tmp.path(),
+        &wt,
+        &command,
+        &["file_write", "network"],
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.success,
+        "external executable failed under default permissions: {}",
+        out.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("ran.txt")).unwrap(),
+        "started\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("first-line.txt")).unwrap(),
+        "# Code Factory Git ownership rules (mandatory)"
+    );
+}
+
+#[tokio::test]
+async fn default_permissions_persistent_executor_handles_quoted_space_paths() {
+    require_bwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("worktree");
+    std::fs::create_dir_all(&wt).unwrap();
+    let agent_dir = tmp.path().join("agent dir");
+    let script = agent_dir.join("mock agent.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r _line; do :; done
+case "$1" in
+  --session-dir=*)
+    printf 'INITIAL\n' > "$FACTORY_SESSION_DIR/mock.session"
+    printf '%s' "$1" > args.txt
+    ;;
+  --resume=*)
+    [ -f "$FACTORY_SESSION_PATH" ] || exit 9
+    printf 'REPAIR\n' >> "$FACTORY_SESSION_PATH"
+    printf '%s' "$1" > args.txt
+    ;;
+  *)
+    exit 8
+    ;;
+esac
+"#,
+    );
+    let mut cfg = config(
+        &factory::executor::shell_quote(&script.to_string_lossy()),
+        &["file_write", "network"],
+    );
+    cfg.executor.session = SessionSection {
+        mode: SessionMode::Persistent,
+        start_args: Some(r#"--session-dir="$FACTORY_SESSION_DIR""#.into()),
+        resume_args: Some(r#"--resume="$FACTORY_SESSION_PATH""#.into()),
+    };
+    let session_dir = tmp.path().join("session dir");
+    let executor = executor(tmp.path());
+    let initial = executor
+        .execute(ExecutionRequest {
+            task_id: "TASK-LINUX-PERSIST".into(),
+            worktree: wt.clone(),
+            specification: "Initial prompt".into(),
+            spec_path: tmp.path().join("spec.md"),
+            config: cfg.clone(),
+            attempt: 1,
+            max_attempts: 10,
+            session: factory::executor::SessionRequest {
+                mode: SessionMode::Persistent,
+                session_dir: session_dir.clone(),
+                session_id: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        initial.success,
+        "persistent start failed under default permissions: {}",
+        initial.output
+    );
+    let session_path = initial.session_id.expect("session discovered");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("args.txt")).unwrap(),
+        format!("--session-dir={}", session_dir.display())
+    );
+    let repair = executor
+        .execute(ExecutionRequest {
+            task_id: "TASK-LINUX-PERSIST".into(),
+            worktree: wt.clone(),
+            specification: "Repair prompt".into(),
+            spec_path: tmp.path().join("spec.md"),
+            config: cfg,
+            attempt: 2,
+            max_attempts: 10,
+            session: factory::executor::SessionRequest {
+                mode: SessionMode::Persistent,
+                session_dir,
+                session_id: Some(session_path.clone()),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        repair.success,
+        "persistent resume failed under default permissions: {}",
+        repair.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("args.txt")).unwrap(),
+        format!("--resume={session_path}")
+    );
+    let content = std::fs::read_to_string(&session_path).unwrap();
+    assert!(content.contains("INITIAL"));
+    assert!(content.contains("REPAIR"));
 }
 
 #[tokio::test]

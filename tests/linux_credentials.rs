@@ -1,26 +1,50 @@
 #![cfg(target_os = "linux")]
 
-use std::process::Command;
+use std::process::{Command, Output};
 
 use factory::secrets::{CredentialStore, NativeCredentialStore, SecretError};
 
 const TEST_VALUE: &str = "synthetic-test-credential-value";
 
+fn require_linux_integrations() -> bool {
+    std::env::var("FACTORY_REQUIRE_LINUX_INTEGRATIONS")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
+fn handle_unavailable_prerequisite(detail: &str) {
+    if require_linux_integrations() {
+        panic!(
+            "required Linux credential integration prerequisite unavailable: {detail}. \
+             Provision a D-Bus session bus with an unlocked Secret Service (gnome-keyring) \
+             and export DBUS_SESSION_BUS_ADDRESS, or unset \
+             FACTORY_REQUIRE_LINUX_INTEGRATIONS to allow an explicit local skip."
+        );
+    }
+    eprintln!("SKIP (prerequisite unavailable): {detail}");
+}
+
 /// Exercises the real native Linux credential store when Secret Service and
 /// the kernel keyring are available. When the prerequisite is unavailable
 /// the test reports an explicit SKIP with the diagnostic instead of silently
-/// claiming a successful round-trip.
+/// claiming a successful round-trip, unless required integration mode is set.
 #[test]
 fn linux_native_credential_round_trip_when_store_available() {
+    if std::env::var_os("FACTORY_TEST_FORCE_CREDENTIAL_UNAVAILABLE").is_some() {
+        handle_unavailable_prerequisite(
+            "native Linux credential store unavailable: forced for regression test",
+        );
+        return;
+    }
     let name = format!("FACTORY_TEST_LINUX_CREDENTIAL_{}", std::process::id());
     let store = NativeCredentialStore;
     match store.set(&name, TEST_VALUE) {
         Ok(()) => {}
         Err(err @ SecretError::Unavailable { .. }) => {
-            eprintln!(
-                "SKIP (prerequisite unavailable): native Linux credential store unavailable: {err}"
-            );
             let _ = store.delete(&name);
+            handle_unavailable_prerequisite(&format!(
+                "native Linux credential store unavailable: {err}"
+            ));
             return;
         }
         Err(err) => panic!("native Linux credential store failed: {err}"),
@@ -94,4 +118,55 @@ fn linux_credential_process_child() {
         }
         other => panic!("unknown credential child mode {other}"),
     }
+}
+
+fn spawn_credential_test(required: bool) -> Output {
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "linux_native_credential_round_trip_when_store_available",
+        "--nocapture",
+    ])
+    .env("FACTORY_TEST_FORCE_CREDENTIAL_UNAVAILABLE", "1");
+    if required {
+        cmd.env("FACTORY_REQUIRE_LINUX_INTEGRATIONS", "1");
+    } else {
+        cmd.env_remove("FACTORY_REQUIRE_LINUX_INTEGRATIONS");
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn credential_integration_required_mode_fails_and_local_mode_skips_explicitly() {
+    let required = spawn_credential_test(true);
+    assert!(
+        !required.status.success(),
+        "required mode must fail when the credential store is unavailable:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&required.stdout),
+        String::from_utf8_lossy(&required.stderr)
+    );
+    let required_stderr = String::from_utf8_lossy(&required.stderr);
+    assert!(
+        required_stderr.contains("required Linux credential integration prerequisite unavailable"),
+        "diagnostic:\n{required_stderr}"
+    );
+    assert!(
+        required_stderr.contains("Secret Service") && required_stderr.contains("DBUS_SESSION_BUS_ADDRESS"),
+        "diagnostic:\n{required_stderr}"
+    );
+
+    let local = spawn_credential_test(false);
+    assert!(
+        local.status.success(),
+        "local mode must keep an explicit skip:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&local.stdout),
+        String::from_utf8_lossy(&local.stderr)
+    );
+    let local_stderr = String::from_utf8_lossy(&local.stderr);
+    assert!(
+        local_stderr.contains("SKIP (prerequisite unavailable)")
+            && local_stderr.contains("native Linux credential store unavailable"),
+        "skip diagnostic:\n{local_stderr}"
+    );
 }

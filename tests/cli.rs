@@ -2,7 +2,8 @@
 //! tool allowlist, configuration validation, and execution history exposure.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use factory::config::{ProjectConfig, SessionMode};
 use factory::projects::Projects;
@@ -387,4 +388,163 @@ async fn historical_permission_failure_records_remain_readable() {
     assert!(show_human.status.success());
     let text = String::from_utf8_lossy(&show_human.stdout);
     assert!(text.contains("permission_enforcement"), "{text}");
+}
+
+#[cfg(unix)]
+fn cli_process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(pos) = stat.rfind(") ") {
+            if stat[pos + 2..].chars().next() == Some('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_worker_sigterm_terminates_surviving_validation_descendants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    let home = tmp.path().join("factory-home");
+    let script = tmp.path().join("foreground-agent.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r _line; do :; done
+printf 'implemented\n' > made.txt
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let leader_pid_path = tmp.path().join("leader.pid");
+    let child_pid_path = tmp.path().join("child.pid");
+    let validation = format!(
+        "echo $$ > {}; (trap '' TERM; sleep 30) & echo $! > {}; exit 0",
+        factory::executor::shell_quote(&leader_pid_path.to_string_lossy()),
+        factory::executor::shell_quote(&child_pid_path.to_string_lossy()),
+    );
+    let config = format!(
+        r#"
+[project]
+name = "demo-repo"
+base_branch = "main"
+
+[executor]
+command = {}
+timeout_seconds = 30
+max_attempts = 1
+
+[validation]
+commands = [{:?}]
+timeout_seconds = 60
+
+[permissions]
+allow = ["file_write", "network"]
+"#,
+        format!(
+            "{:?}",
+            factory::executor::shell_quote(&script.to_string_lossy())
+        ),
+        validation
+    );
+    std::fs::create_dir_all(repo.join(".factory")).unwrap();
+    std::fs::write(repo.join(".factory").join("config.toml"), config).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+    let projects = Projects::new(&store);
+    let (parsed, created) = projects.init(&repo).await.unwrap();
+    assert!(!created);
+    let project_id = slug::slugify(&parsed.project.name);
+    projects
+        .submit(&project_id, "Foreground cancel", "# Spec\nCancel worker.\n")
+        .await
+        .unwrap();
+
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["worker", "--poll-seconds", "1"])
+        .env("FACTORY_HOME", &home)
+        .env_remove("FACTORY_SANDBOX")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let leader_pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&leader_pid_path) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                break pid;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "validation leader did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let child_pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&child_pid_path) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                break pid;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "validation descendant did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let leader_deadline = Instant::now() + Duration::from_secs(10);
+    while cli_process_alive(leader_pid) {
+        assert!(
+            Instant::now() < leader_deadline,
+            "validation leader {leader_pid} did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        cli_process_alive(child_pid),
+        "validation descendant {child_pid} exited before cancellation"
+    );
+
+    assert_eq!(
+        unsafe { libc::kill(worker.id() as i32, libc::SIGTERM) },
+        0,
+        "cannot signal foreground worker"
+    );
+    let stopped = Instant::now();
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
+        if stopped.elapsed() > Duration::from_secs(10) {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("foreground worker did not stop after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "foreground worker failed: {status}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cli_process_alive(child_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "validation descendant {child_pid} survived foreground worker cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

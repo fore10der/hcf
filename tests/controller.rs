@@ -20,6 +20,7 @@ use factory::projects::Projects;
 use factory::secrets::{CredentialStore, SecretError};
 use factory::storage::{display_state, Store, TaskRecord};
 use factory::task::{Stage, TaskState};
+use factory::worker::Worker;
 use tokio::sync::Notify;
 
 static FACTORY_HOME: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -1236,4 +1237,94 @@ exit 7
         .collect();
     assert!(output.contains("Operation not permitted"), "{output}");
     assert!(output.contains("(deny file-write*)"), "{output}");
+}
+
+#[cfg(unix)]
+fn controller_process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(pos) = stat.rfind(") ") {
+            if stat[pos + 2..].chars().next() == Some('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+async fn wait_for_controller_pid_file(path: &Path) -> i32 {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                return pid;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "pid file {} was not written",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_shutdown_terminates_surviving_validation_descendants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let leader_pid_path = tmp.path().join("leader.pid");
+    let child_pid_path = tmp.path().join("child.pid");
+    let script = format!(
+        "echo $$ > {}; (trap '' TERM; sleep 30) & echo $! > {}; exit 0",
+        factory::executor::shell_quote(&leader_pid_path.to_string_lossy()),
+        factory::executor::shell_quote(&child_pid_path.to_string_lossy()),
+    );
+    let case = setup(1, &[&script], "").await;
+    let _task = submit(&case, "WorkerCancel", "# Spec\nWorker cancel.\n").await;
+    let executor = ScriptedExecutor::new(|req| {
+        std::fs::write(req.worktree.join("done.txt"), "done").unwrap();
+        Ok(ok(None))
+    });
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
+    let worker_handle = tokio::spawn(async move { worker.run(shutdown_rx).await });
+
+    let leader_pid = wait_for_controller_pid_file(&leader_pid_path).await;
+    let child_pid = wait_for_controller_pid_file(&child_pid_path).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while controller_process_alive(leader_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "validation leader {leader_pid} did not exit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        controller_process_alive(child_pid),
+        "validation descendant {child_pid} exited before cancellation"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+        .await
+        .expect("worker did not stop after shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while controller_process_alive(child_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "validation descendant {child_pid} survived worker cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
