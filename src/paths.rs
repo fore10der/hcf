@@ -104,7 +104,7 @@ pub fn lifecycle_log_path() -> Result<PathBuf> {
     Ok(logs_dir()?.join("lifecycle.log"))
 }
 
-/// File holding the executor child pid while a task executes.
+/// File holding the executor process group ID while a task executes.
 pub fn task_pid_path(task_id: &str) -> Result<PathBuf> {
     Ok(task_logs_dir()?.join(format!("{task_id}.pid")))
 }

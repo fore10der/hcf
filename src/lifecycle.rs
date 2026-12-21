@@ -194,124 +194,56 @@ pub(crate) fn parse_pid_file(text: &str) -> Option<i32> {
     (pid > 1).then_some(pid)
 }
 
-/// Parse the optional pid identity sidecar: `<pid> <start_ticks>`.
-pub(crate) fn parse_pid_metadata(text: &str) -> Option<(i32, u64)> {
-    let mut parts = text.split_whitespace();
-    let pid = parse_pid_file(parts.next()?)?;
-    let ticks_text = parts.next()?;
-    if parts.next().is_some() || !ticks_text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let ticks: u64 = ticks_text.parse().ok()?;
-    Some((pid, ticks))
-}
-
-/// Process start time in clock ticks since boot, used to distinguish a live
-/// process from a stale pid reused by an unrelated process.
-#[cfg(target_os = "linux")]
-pub(crate) fn process_start_ticks(pid: i32) -> Option<u64> {
-    if pid <= 1 {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let idx = stat.rfind(") ")?;
-    let rest = &stat[idx + 2..];
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn process_start_ticks(_pid: i32) -> Option<u64> {
-    None
-}
-
-fn group_exists(pid: i32) -> bool {
-    unsafe { libc::kill(-pid, 0) == 0 }
-}
-
-fn remove_pid_files(pid_path: &Path, meta_path: Option<&Path>) {
-    let _ = std::fs::remove_file(pid_path);
-    if let Some(meta_path) = meta_path {
-        let _ = std::fs::remove_file(meta_path);
-    }
-}
-
 /// Terminate the executor process group of a running task, gracefully
 /// first (SIGTERM), then forcibly (SIGKILL). Best effort: a missing pid
 /// file means no active execution.
 ///
 /// PID files are validated strictly and only process groups created for the
 /// task are signalled. An individual process is never signalled merely
-/// because its pid matches a stored value. When identity metadata is present
-/// (written by the executor), a start-time mismatch marks the pid file stale
-/// and prevents killing a process that reused the pid.
+/// because its pid matches a stored value. Both signals require the live
+/// lock owner, and escalation also requires the original metadata inode.
 pub fn stop_executor(task_id: &str) {
-    let Ok(pid_path) = paths::task_pid_path(task_id) else {
+    use crate::executor_group::{same_file, verified};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (Ok(pid_path), Ok(meta)) = (paths::task_pid_path(task_id), paths::task_pid_meta_path(task_id)) else {
         return;
     };
-    let meta_path = paths::task_pid_meta_path(task_id).ok();
-    let Ok(text) = std::fs::read_to_string(&pid_path) else {
-        if let Some(meta) = meta_path.as_deref() {
-            let _ = std::fs::remove_file(meta);
+    let Ok(file) = std::fs::File::options().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&pid_path) else {
+        return;
+    };
+    let current = || {
+        let mut text = String::new();
+        if !same_file(&file, &pid_path) || file.metadata().ok()?.len() > 32 {
+            return None;
         }
-        return;
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 33];
+        let n = file.read_at(&mut bytes, 0).ok()?;
+        (&bytes[..n]).read_to_string(&mut text).ok()?;
+        let pid = parse_pid_file(&text)?;
+        if pid == std::process::id() as i32 || pid == unsafe { libc::getpgrp() } {
+            return None;
+        }
+        Some((pid, verified(pid, &meta)?))
     };
-    let Some(pid) = parse_pid_file(&text) else {
-        remove_pid_files(&pid_path, meta_path.as_deref());
-        return;
-    };
-    let own_pid = std::process::id() as i32;
-    let own_group = unsafe { libc::getpgrp() };
-    if pid == own_pid || pid == own_group {
-        // Never signal the caller's own process or process group.
-        remove_pid_files(&pid_path, meta_path.as_deref());
-        return;
-    }
-    if let Some(meta) = meta_path.as_deref() {
-        match std::fs::read_to_string(meta) {
-            Ok(meta_text) => match parse_pid_metadata(&meta_text) {
-                Some((meta_pid, recorded_ticks)) if meta_pid == pid => {
-                    if let Some(current_ticks) = process_start_ticks(pid) {
-                        if current_ticks != recorded_ticks {
-                            // The pid was reused by an unrelated process.
-                            remove_pid_files(&pid_path, Some(meta));
-                            return;
-                        }
-                    }
-                }
-                _ => {
-                    remove_pid_files(&pid_path, Some(meta));
-                    return;
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                // Unreadable identity metadata: fail closed without signalling.
-                remove_pid_files(&pid_path, Some(meta));
+    if let Some((pid, identity)) = current() {
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !same_file(&identity, &meta) {
                 return;
             }
         }
-    }
-    if !group_exists(pid) {
-        // Stale pid file: no managed process group exists for this pid.
-        remove_pid_files(&pid_path, meta_path.as_deref());
-        return;
-    }
-    // The executor runs as its own process group leader (R30). Signal the
-    // whole group, and escalate to SIGKILL if any group member survives even
-    // when the leader itself has already exited and been reaped.
-    unsafe { libc::kill(-pid, libc::SIGTERM) };
-    let mut remaining = true;
-    for _ in 0..20 {
-        if !group_exists(pid) {
-            remaining = false;
-            break;
+        if matches!(current(), Some((p, _)) if p == pid) && same_file(&identity, &meta) {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if remaining {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    if same_file(&file, &pid_path) {
+        let _ = std::fs::remove_file(pid_path);
+        let _ = std::fs::remove_file(meta);
     }
-    remove_pid_files(&pid_path, meta_path.as_deref());
 }
 
 /// Best-effort Telegram alert for a failed lifecycle action plus a local

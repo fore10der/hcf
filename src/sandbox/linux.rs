@@ -166,7 +166,8 @@ fn exec_direct_command(command: &str) -> Option<String> {
     let mut first_word: Option<(usize, String)> = None;
     let mut redir_target = false;
 
-    for (idx, ch) in command.char_indices() {
+    let mut chars = command.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         match quote {
             SINGLE => {
                 if ch == '\'' {
@@ -248,7 +249,15 @@ fn exec_direct_command(command: &str) -> Option<String> {
                 }
             }
             '<' | '>' => {
+                // Consume the ampersand only as part of the unquoted
+                // <& or >& operator. Leave the actual redirection to sh.
+                chars.next_if(|&(_, c)| c == '&');
                 if let Some(start) = token_start.take() {
+                    if !redir_target && command[start..idx].bytes().all(|b| b.is_ascii_digit()) {
+                        token_decoded.clear();
+                        redir_target = true;
+                        continue;
+                    }
                     finish_shell_token(
                         command,
                         start,
@@ -798,8 +807,11 @@ mod tests {
         );
         assert_eq!(
             exec_direct_command("/bin/true 2>&1"),
-            None,
-            "fd duplication with & is left to the shell"
+            Some("exec /bin/true 2>&1".to_string())
+        );
+        assert_eq!(
+            exec_direct_command("2>&1 FOO='a b' '/some path' 0<&3"),
+            Some("2>&1 FOO='a b' exec '/some path' 0<&3".to_string())
         );
     }
 
@@ -809,6 +821,9 @@ mod tests {
             "printf ok",
             "printf 'partial-fail'; exit 7",
             "/bin/true && /bin/true",
+            "/bin/true 2>&1 &",
+            "/bin/true 2>&1 && /bin/true",
+            "/bin/true \\>&1",
             "/bin/true | /bin/cat",
             "printf '%s' \"$(/bin/true)\"",
             "echo `date`",

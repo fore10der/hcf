@@ -491,8 +491,6 @@ impl CommandExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Own process group so a timeout can kill the whole tree (R30).
-            .process_group(0)
             .env("FACTORY_TASK_ID", &task_id)
             .env("FACTORY_SPEC_PATH", &spec_path)
             .env("FACTORY_WORKTREE", &worktree)
@@ -543,44 +541,17 @@ impl CommandExecutor {
         if let Some(parent) = pid_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let mut group = crate::executor_group::ExecutorGroup::new(
+            pid_path,
+            self.task_pid_meta_path(&task_id)?,
+        )?;
+        cmd.process_group(group.id());
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
             command: config.executor.command.clone(),
             message: e.to_string(),
         })?;
         launch.close_inherited_fds();
-        // Publish the child pid (process-group leader, R30) so lifecycle
-        // commands can gracefully stop active execution; removed on exit.
-        // The optional sidecar records the process start time so a stale pid
-        // file cannot terminate an unrelated process that reused the pid.
-        let _pid_file = match child.id() {
-            Some(pid) => match std::fs::write(&pid_path, pid.to_string()) {
-                Ok(()) => {
-                    let meta_path = self.task_pid_meta_path(&task_id).ok();
-                    if let (Some(meta_path), Some(ticks)) = (
-                        meta_path.as_deref(),
-                        crate::lifecycle::process_start_ticks(pid as i32),
-                    ) {
-                        if let Err(e) =
-                            std::fs::write(meta_path, format!("{pid} {ticks}\n"))
-                        {
-                            tracing::debug!(
-                                "cannot write pid metadata {}: {e}",
-                                meta_path.display()
-                            );
-                        }
-                    }
-                    Some(PidFileGuard {
-                        pid_path: pid_path.clone(),
-                        meta_path,
-                    })
-                }
-                Err(e) => {
-                    tracing::debug!("cannot write pid file {}: {e}", pid_path.display());
-                    None
-                }
-            },
-            None => None,
-        };
+        group.publish()?;
 
         // Feed the full prompt (ownership rules always prepended) on stdin,
         // then close it.
@@ -607,7 +578,6 @@ impl CommandExecutor {
         });
 
         let timeout = Duration::from_secs(config.executor.timeout_seconds.max(1));
-        let pid = child.id();
         let run = async {
             let status = child
                 .wait()
@@ -631,11 +601,7 @@ impl CommandExecutor {
             Ok(Err(e)) => return Err(e),
             Err(_elapsed) => {
                 // Terminate stalled executor and its children (R30).
-                if let Some(pid) = pid {
-                    unsafe {
-                        ::libc::kill(-(pid as i32), ::libc::SIGKILL);
-                    }
-                }
+                group.terminate();
                 let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 let drain = async {
                     let _ = (&mut stdout_reader).await;
@@ -684,21 +650,6 @@ impl CommandExecutor {
             }
         }
         Ok(outcome)
-    }
-}
-
-/// Removes the executor pid file and its identity metadata when the run ends.
-struct PidFileGuard {
-    pid_path: std::path::PathBuf,
-    meta_path: Option<std::path::PathBuf>,
-}
-
-impl Drop for PidFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.pid_path);
-        if let Some(meta_path) = &self.meta_path {
-            let _ = std::fs::remove_file(meta_path);
-        }
     }
 }
 

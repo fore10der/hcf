@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod executor;
+mod executor_group;
 pub mod git;
 pub mod log_adapters;
 pub mod log_event;

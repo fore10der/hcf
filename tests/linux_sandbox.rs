@@ -334,6 +334,7 @@ async fn default_permissions_persistent_executor_handles_quoted_space_paths() {
     write_executable(
         &script,
         r#"#!/bin/sh
+[ "$TEST_ASSIGNMENT" = 'a b' ] || exit 10
 while IFS= read -r _line; do :; done
 case "$1" in
   --session-dir=*)
@@ -352,7 +353,7 @@ esac
 "#,
     );
     let mut cfg = config(
-        &factory::executor::shell_quote(&script.to_string_lossy()),
+        &format!("TEST_ASSIGNMENT='a b' {} 2>&1", factory::executor::shell_quote(&script.to_string_lossy())),
         &["file_write", "network"],
     );
     cfg.executor.session = SessionSection {
@@ -737,7 +738,7 @@ for f in "$HOME/.ssh/id_rsa" "$HOME/.aws/credentials" "$HOME/.gnupg/private"; do
   if [ -e "$f" ]; then echo "READABLE:$f"; exit 11; fi
 done
 if [ -s "$HOME/.netrc" ]; then echo "READABLE-NETRC"; exit 12; fi
-if IFS= read -r _line < "$HOME/.netrc"; then echo "READABLE-NETRC-CONTENT"; exit 13; fi
+if IFS= read -r _line 2>/dev/null < "$HOME/.netrc"; then echo "READABLE-NETRC-CONTENT"; exit 13; fi
 printf blocked
 "#;
             let out = run_command(

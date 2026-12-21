@@ -11,6 +11,9 @@ use factory::lifecycle;
 use factory::storage::{NewTask, Store, TaskEvidence};
 use factory::task::{Stage, TaskState};
 
+#[path = "../src/executor_group.rs"]
+mod executor_group;
+
 /// One shared FACTORY_HOME for the whole test binary: lifecycle logging
 /// and pid files resolve through `paths::factory_home()`.
 static FACTORY_HOME: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -138,13 +141,16 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
         "trap 'exit 0' TERM; (trap '' TERM; sleep 30) & echo $! > {}; wait",
         factory::executor::shell_quote(&child_pid_path.to_string_lossy())
     );
+    let meta = factory::paths::task_pid_meta_path(&task_id).unwrap();
+    let mut group = executor_group::ExecutorGroup::new(pid_path.clone(), meta.clone()).unwrap();
     let mut leader = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
-        .process_group(0)
+        .process_group(group.id())
         .spawn()
         .unwrap();
-    std::fs::write(&pid_path, leader.id().to_string()).unwrap();
+    group.publish().unwrap();
+    assert!(executor_group::verified(group.id(), &meta).is_some());
 
     let started = Instant::now();
     let descendant_pid: i32 = loop {
@@ -174,6 +180,7 @@ fn stop_executor_terminates_descendants_after_leader_exits() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!pid_path.exists());
+    assert!(!meta.exists());
     let _ = std::fs::remove_file(&child_pid_path);
 }
 

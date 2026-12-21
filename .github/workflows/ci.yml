@@ -82,8 +82,11 @@ jobs:
           keyring_password="factory-ci-keyring-password"
           mkdir -p "$HOME/.local/share/keyrings"
           systemctl --user daemon-reload
-          systemctl --user start gnome-keyring-daemon.socket gnome-keyring-daemon.service
-          printf '%s' "$keyring_password" | gnome-keyring-daemon --unlock --components=secrets
+          systemctl --user stop gnome-keyring-daemon.socket gnome-keyring-daemon.service
+          export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/factory-keyring"
+          mkdir -m 700 "$GNOME_KEYRING_CONTROL"
+          printf '%s' "$keyring_password" | gnome-keyring-daemon --unlock --control-directory="$GNOME_KEYRING_CONTROL" --components=secrets
+          gnome-keyring-daemon --start --control-directory="$GNOME_KEYRING_CONTROL" --components=secrets
           probe="factory-ci-probe-$$"
           value=""
           for _ in $(seq 1 20); do
