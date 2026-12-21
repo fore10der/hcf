@@ -233,7 +233,7 @@ All persistent state lives under that single root:
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox, projects, tasks, attempts, events, structured task logs, notifications |
-| `config.toml` | Machine-local secret allowlist and Telegram configuration |
+| `config.toml` | Machine-local secret allowlist, Telegram and worker concurrency configuration |
 | `worktrees/<project>/<task>/` | Per-task workspace, immutable specification, `session/` storage and worktree |
 | `logs/lifecycle.log` | Durable pause/resume/retry/discard transition log |
 | `logs/tasks/<task>.log` | Legacy task logs (migrated idempotently into SQLite) |
@@ -265,7 +265,15 @@ The machine-local allowlist is `$FACTORY_HOME/config.toml`:
 inject = [
     "TYPESAFE_API_KEY",
 ]
+
+[worker]
+max_concurrent_tasks = 1
 ```
+
+`max_concurrent_tasks` (default 1) caps how many tasks the worker executes
+at the same time across all projects; positive integers only, read at
+worker startup, changes apply on restart (restart the service after
+editing).
 
 Store, verify and rotate:
 

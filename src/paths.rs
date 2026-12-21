@@ -163,6 +163,7 @@ pub fn systemd_unit_path() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     #[cfg(target_os = "linux")]

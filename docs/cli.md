@@ -135,12 +135,18 @@ legacy output without fabricating timestamps or attempts.
 ### `factory worker [--poll-seconds <n>]`
 
 Run the background worker in the foreground (default poll 5s). Claims the
-oldest queued task, executes it end to end, repeats. Idle polls are a
-single DB query. `Ctrl-C` or SIGTERM stops it; an active executor process
-group and its descendants are terminated on shutdown. A task interrupted
-mid-run is reconciled to `interrupted` by the next worker start. Foreground
-operation does not require a service manager (on Linux it works without a
-systemd user manager).
+oldest queued tasks and executes them end to end, up to
+`[worker] max_concurrent_tasks` at the same time
+(`$FACTORY_HOME/config.toml`, default 1, positive integers only; the limit
+is read once at startup, changes apply on restart, an invalid value fails
+startup with exit code 2). Slots fill in FIFO order and the limit is shared
+across all projects; each task keeps its own branch, worktree and session
+directory. Idle polls are a single DB query. `Ctrl-C` or SIGTERM stops it:
+no new tasks are claimed, every active executor process group and its
+descendants is terminated. A task interrupted mid-run is reconciled to
+`interrupted` by the next worker start. Foreground operation does not
+require a service manager (on Linux it works without a systemd user
+manager).
 
 ### `factory mcp`
 

@@ -267,6 +267,135 @@ impl Executor for ScriptedExecutor {
     }
 }
 
+/// Executor probe for worker concurrency: records call order, optionally
+/// blocks calls until released, and tracks the simultaneous-execution peak.
+struct ProbeExecutor {
+    calls: Mutex<Vec<String>>,
+    workdirs: Mutex<Vec<(String, PathBuf, PathBuf)>>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    release: Notify,
+    released: AtomicBool,
+    hold: Box<dyn Fn(&ExecutionRequest) -> bool + Send + Sync>,
+    behavior: Behavior,
+}
+
+impl ProbeExecutor {
+    fn new<F, G>(hold: F, behavior: G) -> Arc<Self>
+    where
+        F: Fn(&ExecutionRequest) -> bool + Send + Sync + 'static,
+        G: Fn(&ExecutionRequest) -> FactoryResult<ExecutionOutcome> + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            workdirs: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            release: Notify::new(),
+            released: AtomicBool::new(false),
+            hold: Box::new(hold),
+            behavior: Box::new(behavior),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// (task_id, worktree, session_dir) per executor call.
+    fn calls_detail(&self) -> Vec<(String, PathBuf, PathBuf)> {
+        self.workdirs.lock().unwrap().clone()
+    }
+
+    async fn wait_for_calls(&self, count: usize) {
+        let started = std::time::Instant::now();
+        loop {
+            if self.calls.lock().unwrap().len() >= count {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "only {} executor calls arrived (expected {count})",
+                self.calls.lock().unwrap().len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn release_all(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[async_trait]
+impl Executor for ProbeExecutor {
+    async fn execute(&self, req: ExecutionRequest) -> FactoryResult<ExecutionOutcome> {
+        self.calls.lock().unwrap().push(req.task_id.clone());
+        self.workdirs.lock().unwrap().push((
+            req.task_id.clone(),
+            req.worktree.clone(),
+            req.session.session_dir.clone(),
+        ));
+        if (self.hold)(&req) {
+            let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(count, Ordering::SeqCst);
+            loop {
+                let mut notified = Box::pin(self.release.notified());
+                notified.as_mut().enable();
+                if self.released.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        (self.behavior)(&req)
+    }
+}
+
+fn succeed(req: &ExecutionRequest) -> FactoryResult<ExecutionOutcome> {
+    std::fs::write(
+        req.worktree.join(format!("{}.txt", req.task_id)),
+        "work\n",
+    )
+    .unwrap();
+    Ok(ok(None))
+}
+
+fn spawn_probe_worker(
+    case: &Case,
+    executor: Arc<ProbeExecutor>,
+    limit: u32,
+) -> (
+    tokio::sync::broadcast::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = limit;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+    (tx, handle)
+}
+
+async fn wait_for_state(store: &Store, id: &str, want: TaskState) {
+    let started = std::time::Instant::now();
+    loop {
+        let task = store.get_task(id).await.unwrap().unwrap();
+        if task.state == want {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "task {id} stuck in {:?}, wanted {want:?}",
+            task.state
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn worktree_of(task: &TaskRecord) -> PathBuf {
     Path::new(task.workspace_path.as_deref().unwrap()).join("worktree")
 }
@@ -1326,5 +1455,218 @@ async fn worker_shutdown_terminates_surviving_validation_descendants() {
             "validation descendant {child_pid} survived worker cancellation"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn worker_runs_up_to_limit_concurrently() {
+    let case = setup(1, &[], "").await;
+    let mut tasks = Vec::new();
+    for i in 1..=5 {
+        tasks.push(submit(&case, &format!("C{i}"), "# Spec\nWork.\n").await);
+    }
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 3);
+
+    executor.wait_for_calls(3).await;
+    for t in &tasks[..3] {
+        wait_for_state(&case.store, &t.id, TaskState::Running).await;
+    }
+    for t in &tasks[3..] {
+        assert_eq!(case.store.get_task(&t.id).await.unwrap().unwrap().state, TaskState::Queued);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(executor.calls().len(), 3, "limit exceeded");
+
+    executor.release_all();
+    for t in &tasks {
+        wait_for_state(&case.store, &t.id, TaskState::Terminal).await;
+    }
+    assert_eq!(executor.calls().len(), 5, "duplicate or missing execution");
+    assert_eq!(executor.peak.load(Ordering::SeqCst), 3);
+    // Same-project concurrency must isolate workspaces: distinct worktree
+    // and session directory per task.
+    let mut worktrees = std::collections::HashSet::new();
+    let mut session_dirs = std::collections::HashSet::new();
+    for (id, worktree, session_dir) in executor.calls_detail() {
+        assert!(worktrees.insert(worktree), "task {id} shared a worktree");
+        assert!(session_dirs.insert(session_dir), "task {id} shared a session directory");
+    }
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_limit_one_is_sequential() {
+    let case = setup(1, &[], "").await;
+    let first = submit(&case, "S1", "# Spec\nWork.\n").await;
+    let second = submit(&case, "S2", "# Spec\nWork.\n").await;
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 1);
+
+    executor.wait_for_calls(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(executor.calls(), vec![first.id.clone()], "limit 1 started two tasks");
+    assert_eq!(case.store.get_task(&second.id).await.unwrap().unwrap().state, TaskState::Queued);
+
+    executor.release_all();
+    wait_for_state(&case.store, &second.id, TaskState::Terminal).await;
+    assert_eq!(executor.calls(), vec![first.id.clone(), second.id.clone()]);
+    assert_eq!(executor.peak.load(Ordering::SeqCst), 1);
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_failure_releases_slot_without_interrupting_siblings() {
+    let case = setup(1, &[], "").await;
+    let failing = submit(&case, "F1", "# Spec\nWork.\n").await;
+    let held = submit(&case, "F2", "# Spec\nWork.\n").await;
+    let held_id = held.id.clone();
+    let failing_id = failing.id.clone();
+    let executor = ProbeExecutor::new(
+        move |req| req.task_id == held_id,
+        move |req| {
+            if req.task_id == failing_id {
+                return Ok(ExecutionOutcome {
+                    success: false,
+                    timed_out: false,
+                    exit_code: Some(1),
+                    output: "fail".to_string(),
+                    session_id: None,
+                });
+            }
+            succeed(req)
+        },
+    );
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+
+    wait_for_state(&case.store, &failing.id, TaskState::Terminal).await;
+    let failed = case.store.get_task(&failing.id).await.unwrap().unwrap();
+    assert_eq!(display_state(&failed), "failed");
+
+    // The failed task's slot must take the next queued task while the
+    // sibling is still executing.
+    let next = submit(&case, "F3", "# Spec\nWork.\n").await;
+    executor.wait_for_calls(3).await;
+    assert!(executor.calls().contains(&next.id), "released slot stayed unused");
+    assert_eq!(case.store.get_task(&held.id).await.unwrap().unwrap().state, TaskState::Running);
+
+    executor.release_all();
+    wait_for_state(&case.store, &next.id, TaskState::Terminal).await;
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_limit_is_shared_across_projects() {
+    let case = setup(1, &[], "").await;
+    let repo_b = case._tmp.path().join("repo-b");
+    std::fs::create_dir_all(&repo_b).unwrap();
+    git(&repo_b, &["init", "-q", "-b", "main"]);
+    git(&repo_b, &["config", "user.email", "test@example.com"]);
+    git(&repo_b, &["config", "user.name", "Test"]);
+    std::fs::write(repo_b.join("README.md"), "base\n").unwrap();
+    git(&repo_b, &["add", "-A"]);
+    git(&repo_b, &["commit", "-qm", "base"]);
+    std::fs::create_dir_all(repo_b.join(".factory")).unwrap();
+    std::fs::write(
+        repo_b.join(".factory/config.toml"),
+        build_config(1, &[], 10, None, "", "unused-agent").replace("{NAME}", "ctrl-shared-b"),
+    )
+    .unwrap();
+    let (parsed_b, _) = Projects::new(&case.store).init(&repo_b).await.unwrap();
+    let project_b = slug::slugify(&parsed_b.project.name);
+
+    let a1 = submit(&case, "SharedA1", "# Spec\nWork.\n").await;
+    let b1 = Projects::new(&case.store)
+        .submit(&project_b, "SharedB1", "# Spec\nWork.\n")
+        .await
+        .unwrap();
+    let a2 = submit(&case, "SharedA2", "# Spec\nWork.\n").await;
+
+    let executor = ProbeExecutor::new(|_| true, succeed);
+    let (tx, handle) = spawn_probe_worker(&case, executor.clone(), 2);
+    executor.wait_for_calls(2).await;
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls.contains(&a1.id) && calls.contains(&b1.id),
+        "slots must fill FIFO across projects: {calls:?}"
+    );
+    assert_eq!(case.store.get_task(&a2.id).await.unwrap().unwrap().state, TaskState::Queued);
+    executor.release_all();
+    wait_for_state(&case.store, &a2.id, TaskState::Terminal).await;
+    assert_eq!(executor.calls().len(), 3);
+    assert_eq!(executor.peak.load(Ordering::SeqCst), 2);
+    tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_shutdown_terminates_all_active_executor_groups() {
+    let command = "printf 'work\\n' > work.txt; sleep 25".to_string();
+    let config = build_config(1, &[], 10, None, "", &command);
+    let case = setup_with_config(&config, &[]).await;
+    let first = submit(&case, "Shut1", "# Spec\nWork.\n").await;
+    let second = submit(&case, "Shut2", "# Spec\nWork.\n").await;
+    let third = submit(&case, "Shut3", "# Spec\nWork.\n").await;
+
+    let orchestrator =
+        Orchestrator::new(case.store.clone(), Git::new(), Arc::new(CommandExecutor::new()));
+    let mut worker = Worker::new(orchestrator);
+    worker.poll_interval = Duration::from_millis(20);
+    worker.max_concurrent_tasks = 2;
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let handle = tokio::spawn(async move { worker.run(rx).await });
+
+    let pid_paths = [
+        factory::paths::task_pid_path(&first.id).unwrap(),
+        factory::paths::task_pid_path(&second.id).unwrap(),
+    ];
+    let mut pids = Vec::new();
+    for path in &pid_paths {
+        pids.push(wait_for_controller_pid_file(path).await);
+    }
+    assert!(pids[0] != pids[1], "concurrent tasks must own separate process groups");
+    assert_eq!(case.store.get_task(&third.id).await.unwrap().unwrap().state, TaskState::Queued);
+
+    tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker did not stop after shutdown")
+        .expect("worker task panicked");
+    result.expect("worker returned an error");
+
+    for (id, path) in [&first.id, &second.id].iter().zip(&pid_paths) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(path).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid file for {id} survived shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    for pid in &pids {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while controller_process_alive(*pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "executor group {pid} survived worker shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(case.store.get_task(&third.id).await.unwrap().unwrap().state, TaskState::Queued);
+
+    // Interrupted recovery applies per affected task on the next start.
+    let interrupted = case.store.reconcile_interrupted().await.unwrap();
+    assert_eq!(interrupted.len(), 2);
+    for id in [&first.id, &second.id] {
+        let task = case.store.get_task(id).await.unwrap().unwrap();
+        assert_eq!(display_state(&task), "failed");
+        assert_eq!(task.outcome.as_deref(), Some("interrupted"));
     }
 }

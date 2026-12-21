@@ -21,6 +21,9 @@ slug of `project.name`. Check `factory projects`.
 
 TOML parse error, unknown key, or empty `project.name`/`executor.command`.
 `deny_unknown_fields` catches typos like `[validation] command` (singular).
+The same applies to `$FACTORY_HOME/config.toml`: `[worker]
+max_concurrent_tasks` must be a positive integer (`0`, `-1`, `3.5` and
+`"3"` are rejected), and the worker fails to start until it is fixed.
 
 ### 5. `unsupported operation 'foo'; supported operations: ...` (exit 2)
 

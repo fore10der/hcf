@@ -15,8 +15,9 @@ pub const KEYRING_SERVICE: &str = "com.codefactory.secrets";
 
 /// Machine-local configuration stored at `$FACTORY_HOME/config.toml`.
 ///
-/// Only secret names live here; values are always held by the OS credential
-/// store. Missing file means no secrets are configured.
+/// Holds the worker concurrency limit and the secret allowlist; secret
+/// values are always held by the OS credential store. Missing file means
+/// defaults everywhere and no secrets configured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
@@ -24,6 +25,8 @@ pub struct MachineConfig {
     pub secrets: SecretsSection,
     #[serde(default)]
     pub notifications: NotificationsSection,
+    #[serde(default)]
+    pub worker: WorkerSection,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -32,6 +35,27 @@ pub struct SecretsSection {
     /// Environment variable names injected into every Factory executor.
     #[serde(default)]
     pub inject: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSection {
+    /// Maximum tasks the worker executes at the same time across all
+    /// projects. Positive integers only; read once at worker startup.
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: u32,
+}
+
+impl Default for WorkerSection {
+    fn default() -> Self {
+        Self {
+            max_concurrent_tasks: default_max_concurrent_tasks(),
+        }
+    }
+}
+
+fn default_max_concurrent_tasks() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,6 +167,13 @@ impl MachineConfig {
                     message: format!("invalid secret name '{name}': {reason}"),
                 });
             }
+        }
+        if self.worker.max_concurrent_tasks == 0 {
+            return Err(FactoryError::InvalidConfig {
+                path: path.display().to_string(),
+                message: "worker.max_concurrent_tasks must be a positive integer, found 0"
+                    .to_string(),
+            });
         }
         Ok(())
     }
@@ -452,6 +483,53 @@ mod tests {
             Err(FactoryError::InvalidConfig { .. })
         ));
         std::fs::write(&path, "[secrets]\ninject = [\"A\"]\nkeychain = \"login\"\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn worker_limit_defaults_to_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let cfg = MachineConfig::load_from(&tmp.path().join("absent.toml")).unwrap();
+        assert_eq!(cfg.worker.max_concurrent_tasks, 1);
+        std::fs::write(&path, "[worker]\n").unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.worker.max_concurrent_tasks, 1);
+        std::fs::write(&path, "[worker]\nmax_concurrent_tasks = 4\n").unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.worker.max_concurrent_tasks, 4);
+    }
+
+    #[test]
+    fn worker_limit_rejects_non_positive_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for value in ["0", "-1", "3.5", "\"3\"", ""] {
+            std::fs::write(&path, &format!("[worker]\nmax_concurrent_tasks = {value}\n")).unwrap();
+            assert!(
+                matches!(
+                    MachineConfig::load_from(&path),
+                    Err(FactoryError::InvalidConfig { .. })
+                ),
+                "value {value} must be rejected"
+            );
+        }
+        std::fs::write(&path, "[worker]\nmax_concurrent_tasks = 0\n").unwrap();
+        let err = MachineConfig::load_from(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("worker.max_concurrent_tasks"),
+            "error must name the key: {err}"
+        );
+    }
+
+    #[test]
+    fn worker_section_rejects_unknown_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[worker]\nparallel = 2\n").unwrap();
         assert!(matches!(
             MachineConfig::load_from(&path),
             Err(FactoryError::InvalidConfig { .. })

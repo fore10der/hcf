@@ -65,7 +65,7 @@ The last case is where HCF saves you a round of supervision. You can review the 
 - **macOS:** `/usr/bin/sandbox-exec`, `git`, Rust/Cargo to build, and a compatible executor command. See the [macOS installation guide](docs/installation-macos.md).
 - **Linux:** `git`, Bubblewrap (`bwrap`), a kernel with seccomp filters and unprivileged user namespaces, the systemd user manager (`systemctl --user`) for background operation, and the Secret Service + kernel keyring for credentials. See the [Linux installation guide](docs/installation-linux.md) for Ubuntu and Fedora commands.
 - Both sandboxes are required. If the platform sandbox or a required capability is unavailable, or `FACTORY_SANDBOX=0`, HCF refuses to start the executor instead of running unsandboxed.
-- The worker runs one task at a time across registered repositories on both platforms.
+- The worker executes tasks concurrently up to `[worker] max_concurrent_tasks` in `$FACTORY_HOME/config.toml` (default 1: one task at a time across registered repositories). The limit applies on worker restart.
 - The MCP server uses local stdio. There is no remote MCP transport.
 - The worker cannot ask for clarification during execution.
 - HCF does not automatically push, open pull requests, merge, or deploy.
@@ -74,7 +74,7 @@ The last case is where HCF saves you a round of supervision. You can review the 
 ## How it works today
 
 1. **Submit a task.** Use the CLI or an MCP client. Both write to the same SQLite queue across projects. Include the requirements and acceptance criteria in the specification because the worker cannot ask follow-up questions.
-2. **Isolate the work.** The worker claims the oldest queued task and creates a branch and worktree from the project's configured local base branch. The executor gets a dedicated session directory and a read-only copy of the original specification at `$FACTORY_SPEC_PATH`.
+2. **Isolate the work.** The worker claims the oldest queued tasks (up to its concurrency limit) and creates a branch and worktree from the project's configured local base branch. The executor gets a dedicated session directory and a read-only copy of the original specification at `$FACTORY_SPEC_PATH`.
 3. **Run the agent.** HCF passes instructions on standard input. Seatbelt on macOS and Bubblewrap + seccomp on Linux enforce project permissions and protect Git metadata and Factory configuration from executor writes. Both sandboxes deny reads of `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.netrc`.
 4. **Validate and repair.** HCF runs the configured checks after each implementation or repair attempt. When validation commands are configured, HCF's prompt tells the executor that HCF owns verification and validation, so the executor focuses on implementation, tests, and review instead of running builds or tests itself. Projects without configured commands retain the executor's existing autonomy. On validation failure, HCF sends a structured report to the executor in the same worktree. The project can reuse the conversation or start a fresh one. The default budget is **10 attempts total**, including the first.
 5. **Hand back the branch.** After validation passes or HCF skips it because no commands are configured, HCF handles the implementation commit. You decide whether to merge, push, or open a pull request.
@@ -198,7 +198,7 @@ The goal is to let projects automate the entire path from an incoming task to a 
 - [x] Execution timeouts and attempt limits
 - [x] Automatic validation and repair loop
 - [x] OMP and Jevstice integration
-- [ ] Concurrent task execution with configurable worker limits
+- [x] Concurrent task execution with configurable worker limits
 - [ ] Parallel LLM requests with per-provider concurrency limits
 - [ ] Multiple named executors with per-task selection
 - [ ] Executor pipelines for planning, implementation, review, and repair

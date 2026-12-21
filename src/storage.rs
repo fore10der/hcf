@@ -302,7 +302,7 @@ impl Store {
         }
         let mut version = current;
         if version < 1 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             // sqlx prepares one statement at a time; run each DDL
             // statement of the migration separately.
             for stmt in MIGRATION_V1.split(';') {
@@ -319,7 +319,7 @@ impl Store {
             version = 1;
         }
         if version < 2 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             for stmt in MIGRATION_V2.split(';') {
                 if !stmt.trim().is_empty() {
                     sqlx::query(stmt).execute(&mut *tx).await?;
@@ -334,7 +334,7 @@ impl Store {
             version = 2;
         }
         if version < 3 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             for stmt in MIGRATION_V3.split(';') {
                 if !stmt.trim().is_empty() {
                     sqlx::query(stmt).execute(&mut *tx).await?;
@@ -349,7 +349,7 @@ impl Store {
             version = 3;
         }
         if version < 4 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             for stmt in MIGRATION_V4.split(';') {
                 if !stmt.trim().is_empty() {
                     sqlx::query(stmt).execute(&mut *tx).await?;
@@ -456,7 +456,7 @@ impl Store {
     /// Persist a submitted task and its initial event atomically (R15).
     pub async fn insert_task(&self, t: &NewTask) -> Result<TaskRecord> {
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO tasks (id, project_id, title, specification, state, submitted_at)
              VALUES (?, ?, ?, ?, 'queued', ?)",
@@ -572,7 +572,7 @@ impl Store {
     /// The single UPDATE ... WHERE state='queued' statement is the atomic
     /// claim: concurrent pollers cannot both move the same row out of queued.
     pub async fn claim_next_task(&self) -> Result<Option<TaskRecord>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, TaskRow>(
             "SELECT id, project_id, title, specification, state, submitted_at, started_at,
                     finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
@@ -624,7 +624,7 @@ impl Store {
     ) -> Result<()> {
         crate::task::check_transition(from, to)?;
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query("UPDATE tasks SET state = ? WHERE id = ? AND state = ?")
             .bind(to.as_str())
             .bind(id)
@@ -677,7 +677,7 @@ impl Store {
     ) -> Result<TaskRecord> {
         crate::task::check_transition(from, to)?;
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query("UPDATE tasks SET state = ? WHERE id = ? AND state = ?")
             .bind(to.as_str())
             .bind(id)
@@ -787,7 +787,7 @@ impl Store {
         }
         let from = task.state;
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query(
             "UPDATE tasks SET state = 'queued', outcome = NULL, failure_stage = NULL,
                     failure_detail = NULL, started_at = NULL, finished_at = NULL,
@@ -863,7 +863,7 @@ impl Store {
     /// Delete a task with its notifications and events in one transaction
     /// (no retained discarded state).
     pub async fn delete_task(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM notifications WHERE task_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -935,7 +935,7 @@ impl Store {
             Some(_) => {}
         }
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE tasks SET state = ?, finished_at = ?, outcome = ?,
                     failure_stage = ?, failure_detail = ?,
@@ -1074,7 +1074,7 @@ impl Store {
     /// paused or discarded concurrently).
     pub async fn set_running_for_repair(&self, id: &str, detail: &str) -> Result<bool> {
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated =
             sqlx::query("UPDATE tasks SET state = 'running' WHERE id = ? AND state = 'validating'")
                 .bind(id)
@@ -1109,7 +1109,7 @@ impl Store {
             Some(_) => {}
         }
         let at = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO task_attempts
                 (task_id, attempt_number, started_at, finished_at, executor_success,
@@ -1226,7 +1226,7 @@ impl Store {
         if events.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for event in events {
             let payload = serde_json::to_string(&event.payload).map_err(|e| {
                 FactoryError::user(format!("cannot serialize log event payload: {e}"))
@@ -1424,7 +1424,7 @@ impl Store {
                 }
             };
             let result: Result<bool> = async {
-                let mut tx = self.pool.begin().await?;
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
                 let claimed = sqlx::query(
                     "INSERT OR IGNORE INTO legacy_log_migrations
                         (task_id, migrated_at, bytes, event_seq)

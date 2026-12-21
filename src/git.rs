@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use crate::error::{FactoryError, Result};
 
@@ -46,6 +47,27 @@ impl Git {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    /// Run a repository-level mutation, retrying briefly when it fails on a
+    /// Git lock file. Concurrent tasks on the same repository share refs and
+    /// worktree metadata, so short-lived `*.lock` races are expected.
+    async fn run_shared(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            match self.run(dir, args).await {
+                Err(e) if Self::is_lock_contention(&e) && delay < Duration::from_millis(400) => {
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// True when a failed Git command reports lock-file contention.
+    fn is_lock_contention(error: &FactoryError) -> bool {
+        matches!(error, FactoryError::Git { stderr, .. } if stderr.contains("lock"))
+    }
+
     /// Absolute path of the top-level of the repository containing `path`.
     pub async fn toplevel(&self, path: &Path) -> Result<PathBuf> {
         let out = self.run(Some(path), &["rev-parse", "--show-toplevel"]).await?;
@@ -85,7 +107,7 @@ impl Git {
                 repo.display()
             ))
         })?;
-        self.run(Some(repo), &["branch", branch, &base_rev]).await?;
+        self.run_shared(Some(repo), &["branch", branch, &base_rev]).await?;
         Ok(base_rev)
     }
 
@@ -94,7 +116,7 @@ impl Git {
         if let Some(parent) = worktree.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.run(
+        self.run_shared(
             Some(repo),
             &["worktree", "add", &worktree.to_string_lossy(), branch],
         )
@@ -104,7 +126,7 @@ impl Git {
 
     /// Remove a worktree (success path, R26).
     pub async fn remove_worktree(&self, repo: &Path, worktree: &Path) -> Result<()> {
-        self.run(
+        self.run_shared(
             Some(repo),
             &["worktree", "remove", "--force", &worktree.to_string_lossy()],
         )
@@ -148,7 +170,7 @@ impl Git {
 
     /// Force-delete a local branch (discard).
     pub async fn delete_branch(&self, repo: &Path, branch: &str) -> Result<()> {
-        self.run(Some(repo), &["branch", "-D", branch]).await?;
+        self.run_shared(Some(repo), &["branch", "-D", branch]).await?;
         Ok(())
     }
 

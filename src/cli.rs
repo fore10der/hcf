@@ -923,9 +923,12 @@ async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {
     let store = open_store().await?;
     let orchestrator =
         Orchestrator::new(store, Git::new(), Arc::new(CommandExecutor::new()));
-    let worker = Worker::new(orchestrator);
-    let mut worker = worker;
+    // Read the concurrency limit once at startup: an invalid
+    // [worker] max_concurrent_tasks fails startup, changes apply on restart.
+    let machine = MachineConfig::load()?;
+    let mut worker = Worker::new(orchestrator);
     worker.poll_interval = std::time::Duration::from_secs(poll_seconds.max(1));
+    worker.max_concurrent_tasks = machine.worker.max_concurrent_tasks;
     // Graceful shutdown on SIGTERM/SIGINT (service stop sends SIGTERM).
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let term_tx = tx.clone();

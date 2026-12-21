@@ -85,7 +85,7 @@ All persistent state lives under a single root:
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox and authoritative structured task logs: projects, tasks, attempts, events, `task_log_events`, notifications |
-| `config.toml` | Machine-local configuration: secret allowlist and Telegram notifications |
+| `config.toml` | Machine-local configuration: secret allowlist, Telegram notifications, worker concurrency |
 | `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
 | `logs/lifecycle.log` | Append-only owner lifecycle transition log (pause/resume/retry/discard) |
 | `logs/tasks/<task>.log` | Legacy per-task logs (migrated idempotently into SQLite as generic legacy output; original files preserved) |
@@ -181,9 +181,19 @@ factory worker --poll-seconds 5
 ```
 
 Only one worker should claim tasks at a time; the claim itself is atomic in
-SQLite, so accidental overlap still cannot double-run a task. Platform
-guides cover service logs, foreground behavior, optional lingering on Linux
-and troubleshooting.
+SQLite, so accidental overlap still cannot double-run a task. Within one
+worker, tasks run concurrently up to `[worker] max_concurrent_tasks`:
+
+```toml
+[worker]
+max_concurrent_tasks = 2
+```
+
+Default 1 (strictly sequential); positive integers only; the value is read
+once at worker startup, so changes apply on the next restart and an invalid
+value fails startup (exit 2).
+Platform guides cover service logs, foreground behavior, optional lingering
+on Linux and troubleshooting.
 
 ## Documentation map
 

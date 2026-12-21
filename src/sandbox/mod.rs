@@ -9,7 +9,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::config::ProjectConfig;
-use crate::error::{FactoryError, Result};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -24,6 +23,8 @@ pub use linux::{prepare, unavailable_message};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported {
     use super::*;
+
+    use crate::error::{FactoryError, Result};
 
     pub fn unavailable_message() -> String {
         "restricted execution requires a supported OS sandbox (macOS Seatbelt or Linux Bubblewrap + seccomp)".to_string()
