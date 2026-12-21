@@ -14,6 +14,48 @@ jobs:
         run: test -x /usr/bin/sandbox-exec
       - name: Test on macOS
         run: cargo test --all-targets
+      - name: Exercise the real launchd worker on the hosted runner
+        run: |
+          set -euo pipefail
+          cargo build --locked
+          export HOME="$(mktemp -d "$RUNNER_TEMP/factory-launchd.XXXXXX")"
+          export FACTORY_HOME="$HOME/factory"
+          domain="gui/$(id -u)"
+          target="$domain/com.codefactory.worker"
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$target" >/dev/null 2>&1; then
+            echo "Refusing to replace an existing $target" >&2
+            exit 1
+          fi
+          trap 'launchctl bootout "$target" 2>/dev/null || true' EXIT
+          service() { ./target/debug/factory service "$@"; }
+          expect_worker() {
+            for _ in {1..100}; do
+              pid="$(service status | awk '$1 == "pid" && $2 == "=" {print $3; exit}')"
+              if [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$1" ]] &&
+                 [[ "$(service logs --lines 100 | grep -c 'worker started' || true)" -ge "$2" ]]; then
+                return 0
+              fi
+              sleep 0.2
+            done
+            service status
+            service logs --lines 100
+            echo "Expected a new launchd worker and startup log entry" >&2
+            exit 1
+          }
+          service install
+          test -f "$HOME/Library/LaunchAgents/com.codefactory.worker.plist"
+          expect_worker "" 1
+          service start
+          expect_worker "$pid" 2
+          service restart
+          expect_worker "$pid" 3
+          service stop
+          if launchctl print "$target" >/dev/null 2>&1; then
+            echo "$target still loaded after stop" >&2
+            exit 1
+          fi
+          trap - EXIT
 
   linux:
     runs-on: ubuntu-24.04
@@ -33,6 +75,16 @@ jobs:
         run: |
           readlink -f /bin/sh
           cargo test --all-targets --no-fail-fast
+      - name: Reuse both executor and witness PIDs inside a private namespace
+        run: |
+          set -euo pipefail
+          binary="$(cargo test --locked --test lifecycle --no-run --message-format=json |
+            jq -er 'select(.target.name == "lifecycle" and .executable != null) | .executable')"
+          FACTORY_TEST_PID_NAMESPACE=1 unshare --user --map-root-user --pid --fork --mount-proc \
+            "$binary" --exact stale_identity_spares_live_group_with_matching_member_ids --nocapture |
+            tee "$RUNNER_TEMP/pid-reuse.log"
+          grep -Fq 'verified kernel reuse of group and witness PIDs' "$RUNNER_TEMP/pid-reuse.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/pid-reuse.log"
 
   systemd-integration:
     runs-on: ubuntu-24.04

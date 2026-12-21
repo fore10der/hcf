@@ -408,6 +408,145 @@ fn cli_process_alive(pid: i32) -> bool {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn cli_pause_stops_active_executor_and_keeps_workspace() {
+    exercise_active_task_action("pause").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_discard_stops_active_executor_and_removes_workspace() {
+    exercise_active_task_action("discard").await;
+}
+
+#[cfg(unix)]
+async fn exercise_active_task_action(action: &str) {
+    use std::io::Write;
+
+    struct Worker(std::process::Child);
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    if self.0.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    let home = tmp.path().join("factory-home");
+    let ready = tmp.path().join("executor.pid");
+    let command = format!(
+        "trap '' TERM; echo $$ > {}; exec /bin/sleep 60",
+        factory::executor::shell_quote(&ready.to_string_lossy())
+    );
+    std::fs::create_dir_all(repo.join(".factory")).unwrap();
+    std::fs::write(
+        repo.join(".factory/config.toml"),
+        format!(
+            r#"
+[project]
+name = "demo-repo"
+base_branch = "main"
+[executor]
+command = {command:?}
+timeout_seconds = 60
+max_attempts = 1
+[validation]
+commands = []
+[permissions]
+allow = ["file_write", "network"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+    let projects = Projects::new(&store);
+    projects.init(&repo).await.unwrap();
+    let task = projects
+        .submit("demo-repo", "Active executor", "# Spec\nRun.\n")
+        .await
+        .unwrap();
+    let pid = home.join("logs/tasks").join(format!("{}.pid", task.id));
+    let meta = pid.with_extension("pid.meta");
+    let mut worker = Worker(
+        Command::new(env!("CARGO_BIN_EXE_factory"))
+            .args(["worker", "--poll-seconds", "1"])
+            .env("FACTORY_HOME", &home)
+            .env_remove("FACTORY_SANDBOX")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let executor = loop {
+        if pid.exists() && meta.exists() {
+            if let Some(id) = std::fs::read_to_string(&ready)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break id;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker never published a running executor"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let running = store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(running.state, TaskState::Running);
+    let workspace = std::path::PathBuf::from(running.workspace_path.unwrap());
+    assert!(workspace.is_dir() && cli_process_alive(executor));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["task", action, &task.id])
+        .env("FACTORY_HOME", &home)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if action == "discard" {
+        cli.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    }
+    let output = cli.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{action}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cli_process_alive(executor) {
+        assert!(
+            Instant::now() < deadline,
+            "{action} left executor {executor} running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(worker.0.try_wait().unwrap().is_none());
+    assert!(!pid.exists() && !meta.exists());
+    let after = store.get_task(&task.id).await.unwrap();
+    if action == "pause" {
+        assert_eq!(after.unwrap().state, TaskState::Paused);
+        assert!(workspace.is_dir());
+    } else {
+        assert!(after.is_none());
+        assert!(!workspace.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn foreground_worker_sigterm_terminates_surviving_validation_descendants() {
     use std::os::unix::fs::PermissionsExt;
 

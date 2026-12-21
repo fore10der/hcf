@@ -254,6 +254,160 @@ fn stop_executor_rechecks_identity_before_escalating() {
 
 #[cfg(unix)]
 #[test]
+fn dead_witness_cannot_authorize_group_termination() {
+    use std::os::unix::process::CommandExt;
+    let _ = &*FACTORY_HOME;
+    let task = "TASK-DEAD-WITNESS";
+    let pid = factory::paths::task_pid_path(task).unwrap();
+    let meta = factory::paths::task_pid_meta_path(task).unwrap();
+    std::fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    let mut leader = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = leader.id() as i32;
+    let group = executor_group::ExecutorGroup::publish(pgid, pid.clone(), meta.clone()).unwrap();
+    assert!(executor_group::verified(pgid, &meta).is_some());
+    let identity = std::fs::read_to_string(&meta).unwrap();
+    let witness = identity
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert_eq!(unsafe { libc::getpgid(witness) }, pgid);
+    assert_ne!(witness, pgid);
+    assert_eq!(unsafe { libc::kill(witness, libc::SIGKILL) }, 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while executor_group::verified(pgid, &meta).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lock survived witness death"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(std::fs::read_to_string(&meta).unwrap(), identity);
+    lifecycle::stop_executor(task);
+    assert!(!pid.exists() && !meta.exists());
+    assert!(
+        leader.try_wait().unwrap().is_none(),
+        "stale identity signalled leader"
+    );
+    drop(group);
+    let _ = leader.kill();
+    leader.wait().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_and_old_guard_spare_replacement_during_term_grace_period() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let _ = &*FACTORY_HOME;
+    let task = "TASK-REPLACEMENT";
+    let pid = factory::paths::task_pid_path(task).unwrap();
+    let meta = factory::paths::task_pid_meta_path(task).unwrap();
+    std::fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    let mut original = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap 'echo term; exit 0' TERM; echo ready; read line"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let old =
+        executor_group::ExecutorGroup::publish(original.id() as i32, pid.clone(), meta.clone())
+            .unwrap();
+    let mut events = BufReader::new(original.stdout.take().unwrap()).lines();
+    assert_eq!(events.next().unwrap().unwrap(), "ready");
+    let stop = std::thread::spawn(move || lifecycle::stop_executor(task));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while original.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "original missed SIGTERM");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(events.next().unwrap().unwrap(), "term");
+    assert!(original.wait().unwrap().success());
+    let mut next = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = next.id() as i32;
+    let replacement =
+        executor_group::ExecutorGroup::publish(pgid, pid.clone(), meta.clone()).unwrap();
+    stop.join().unwrap();
+    drop(old);
+    assert!(next.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&pid).unwrap(), pgid.to_string());
+    assert!(executor_group::verified(pgid, &meta).is_some());
+    drop(replacement);
+    next.wait().unwrap();
+    assert!(!pid.exists() && !meta.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_identity_spares_live_group_with_matching_member_ids() {
+    use std::os::unix::process::CommandExt;
+    let _ = &*FACTORY_HOME;
+    let task = "TASK-RECYCLED";
+    let pid = factory::paths::task_pid_path(task).unwrap();
+    let meta = factory::paths::task_pid_meta_path(task).unwrap();
+    std::fs::create_dir_all(pid.parent().unwrap()).unwrap();
+    let spawn = |pgid| {
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = spawn(0);
+    let original =
+        executor_group::ExecutorGroup::publish(first.id() as i32, pid.clone(), meta.clone())
+            .unwrap();
+    let record = std::fs::read_to_string(&meta).unwrap();
+    let witness: i32 = record.split_whitespace().last().unwrap().parse().unwrap();
+    drop(original);
+    first.wait().unwrap();
+
+    // Dedicated Ubuntu CI runs this test as PID 1 in a private PID namespace.
+    // Never adjust PID allocation in the host namespace.
+    #[cfg(target_os = "linux")]
+    let reuse = std::env::var_os("FACTORY_TEST_PID_NAMESPACE").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let reuse = false;
+    let allocate = |id: i32| {
+        if reuse {
+            assert_eq!(std::process::id(), 1);
+            std::fs::write("/proc/sys/kernel/ns_last_pid", (id - 1).to_string()).unwrap();
+        }
+    };
+    allocate(first.id() as i32);
+    let mut unrelated = spawn(0);
+    allocate(witness);
+    let mut member = spawn(unrelated.id() as i32);
+    let current = format!("group {} witness {}\n", unrelated.id(), member.id());
+    if reuse {
+        assert_eq!(record, current, "both numeric IDs must actually be reused");
+        println!("verified kernel reuse of group and witness PIDs");
+    }
+    // On ordinary hosts model the same collision without cycling system PIDs.
+    std::fs::write(&pid, unrelated.id().to_string()).unwrap();
+    std::fs::write(&meta, current).unwrap();
+    lifecycle::stop_executor(task);
+    assert!(!pid.exists() && !meta.exists());
+    assert!(unrelated.try_wait().unwrap().is_none());
+    assert!(member.try_wait().unwrap().is_none());
+    unrelated.kill().unwrap();
+    member.kill().unwrap();
+    unrelated.wait().unwrap();
+    member.wait().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn stop_executor_rejects_invalid_pid_files_without_signalling() {
     let _ = &*FACTORY_HOME;
     let logs = factory::paths::task_logs_dir().unwrap();
