@@ -41,11 +41,10 @@ git status --short          # note your dirty state; it stays untouched
 
 3. The worker (running via `factory service` or `factory worker`) claims
    TASK-001, creates branch `factory/TASK-001-add-dark-mode` and a worktree
-   under `worktrees/career-ops/TASK-001/` in the platform storage root
-   (`~/Library/Application Support/factory/` on macOS,
-   `$XDG_DATA_HOME/factory/` or `~/.local/share/factory/` on Linux, or
-   `$FACTORY_HOME` when set), runs the configured executor (OMP with
-   Jevstice by default), then runs the configured validation commands
+   under `worktrees/career-ops/TASK-001/` in the storage root
+   (`~/.factory/` on macOS and Linux, or `$FACTORY_HOME` when set), runs the
+   configured executor (OMP with Jevstice by default), then runs the
+   configured validation commands
    (empty by default, so validation is skipped unless you add commands).
 
 4. Check results:

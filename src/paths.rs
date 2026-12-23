@@ -1,56 +1,28 @@
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use crate::error::{FactoryError, Result};
 
 /// Root of all persistent factory state.
 ///
-/// `FACTORY_HOME` overrides the platform default (macOS Application Support,
-/// Linux XDG data directory) so tests and non-standard installs can redirect
-/// storage without code changes. On Linux, when `FACTORY_HOME` is unset or
-/// empty, a nonempty `XDG_DATA_HOME` selects `$XDG_DATA_HOME/factory`,
-/// otherwise `~/.local/share/factory`.
+/// Defaults to `~/.factory` on macOS and Linux. A nonempty `FACTORY_HOME`
+/// overrides that default with its value directly so tests and non-standard
+/// installs can redirect all storage without code changes. `XDG_DATA_HOME`
+/// does not affect storage resolution.
 pub fn factory_home() -> Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let factory_home = std::env::var_os("FACTORY_HOME");
-        let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
-        let home = dirs::home_dir();
-        return linux_home_from(
-            factory_home.as_ref().map(|value| value.as_os_str()),
-            xdg_data_home.as_ref().map(|value| value.as_os_str()),
-            home.as_deref(),
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if let Some(dir) = nonempty_env_path("FACTORY_HOME") {
-            return Ok(dir);
-        }
-        let base = dirs::home_dir().ok_or_else(|| {
-            FactoryError::user("cannot determine home directory; set FACTORY_HOME explicitly")
-        })?;
-        Ok(base.join("Library").join("Application Support").join("factory"))
-    }
+    let override_home = std::env::var_os("FACTORY_HOME");
+    let home = dirs::home_dir();
+    factory_home_from(override_home.as_deref(), home.as_deref())
 }
 
-#[cfg(target_os = "linux")]
-pub fn linux_home_from(
-    factory_home: Option<&std::ffi::OsStr>,
-    xdg_data_home: Option<&std::ffi::OsStr>,
-    home: Option<&std::path::Path>,
-) -> Result<PathBuf> {
+fn factory_home_from(factory_home: Option<&OsStr>, home: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = factory_home {
         if !dir.is_empty() {
             return Ok(PathBuf::from(dir));
         }
     }
-    if let Some(xdg) = xdg_data_home {
-        if !xdg.is_empty() {
-            return Ok(PathBuf::from(xdg).join("factory"));
-        }
-    }
     match home {
-        Some(home) => Ok(home.join(".local").join("share").join("factory")),
+        Some(home) => Ok(home.join(".factory")),
         None => Err(FactoryError::user(
             "cannot determine home directory; set FACTORY_HOME explicitly",
         )),
@@ -178,34 +150,29 @@ pub fn systemd_unit_path() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_storage_resolution_order() {
-        use std::ffi::OsStr;
-        use std::path::Path;
-
         let home = Path::new("/home/test");
         assert_eq!(
-            linux_home_from(Some(OsStr::new("/opt/factory")), Some(OsStr::new("/xdg")), Some(home))
-                .unwrap(),
-            PathBuf::from("/opt/factory")
+            factory_home_from(None, Some(home)).unwrap(),
+            PathBuf::from("/home/test/.factory")
         );
         assert_eq!(
-            linux_home_from(Some(OsStr::new("")), Some(OsStr::new("/xdg")), Some(home)).unwrap(),
-            PathBuf::from("/xdg/factory")
+            factory_home_from(Some(OsStr::new("")), Some(home)).unwrap(),
+            PathBuf::from("/home/test/.factory")
         );
         assert_eq!(
-            linux_home_from(None, Some(OsStr::new("")), Some(home)).unwrap(),
-            PathBuf::from("/home/test/.local/share/factory")
+            factory_home_from(Some(OsStr::new("/custom/factory")), Some(home)).unwrap(),
+            PathBuf::from("/custom/factory")
         );
         assert_eq!(
-            linux_home_from(None, None, Some(home)).unwrap(),
-            PathBuf::from("/home/test/.local/share/factory")
+            factory_home_from(Some(OsStr::new("/custom/factory")), None).unwrap(),
+            PathBuf::from("/custom/factory")
         );
-        assert!(linux_home_from(None, None, None).is_err());
+        assert!(factory_home_from(None, None).is_err());
+        assert!(factory_home_from(Some(OsStr::new("")), None).is_err());
     }
 
     #[cfg(target_os = "linux")]

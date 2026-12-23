@@ -55,10 +55,10 @@ The last case is where HCF saves you a round of supervision. You can review the 
 | Git worktrees | Yes | Yes |
 | Independent validation and repair | Yes | Yes |
 | Persistent and stateless sessions | Yes | Yes |
-| Default storage | `~/Library/Application Support/factory/` | `$XDG_DATA_HOME/factory/` or `~/.local/share/factory/` |
-| Background worker logs | Files under `logs/` | journald (`journalctl --user -u factory-worker.service`) |
+| Default storage | `~/.factory/` | `~/.factory/` |
+| Background worker logs | Files under `~/.factory/logs/` | journald (`journalctl --user -u factory-worker.service`) |
 
-`FACTORY_HOME` overrides storage on both platforms. Platform implementations are selected automatically at compile time; there are no new CLI flags, configuration keys or runtime backend switches.
+A nonempty `FACTORY_HOME` overrides storage on both platforms and is used directly; otherwise storage resolves to `~/.factory/` on both macOS and Linux. `XDG_DATA_HOME` is not used for Factory storage. Platform implementations are selected automatically at compile time; there are no new CLI flags, configuration keys or runtime backend switches.
 
 ### Prerequisites and limitations
 
@@ -139,7 +139,7 @@ factory logs TASK-001 --follow
 
 For background operation:
 
-- **macOS:** [LaunchAgent instructions](docs/installation-macos.md#install-the-background-service) (`launchctl`, `com.codefactory.worker` plist, logs under the Application Support `logs/` directory).
+- **macOS:** [LaunchAgent instructions](docs/installation-macos.md#install-the-background-service) (`launchctl`, `com.codefactory.worker` plist, logs under `~/.factory/logs/`).
 - **Linux:** [systemd user service instructions](docs/installation-linux.md#install-the-background-service) (`factory service install`, `~/.config/systemd/user/factory-worker.service`, `factory service logs`, `journalctl --user -u factory-worker.service`).
 
 The same `factory service install|start|stop|restart|status|logs` commands work on both platforms and use the platform's native manager exclusively. On Linux, no automatic daemon fallback exists: if the systemd user manager is unavailable, use `factory worker` in the foreground.
@@ -158,11 +158,11 @@ You can pause and resume work. A manual `factory task retry` starts a fresh sess
 
 ## Documentation
 
-The `factory` binary provides the CLI, stdio MCP server, and worker. On macOS the queue lives at `~/Library/Application Support/factory/factory.db`; on Linux it lives at `$XDG_DATA_HOME/factory/factory.db` or `~/.local/share/factory/factory.db`. `FACTORY_HOME` overrides both.
+The `factory` binary provides the CLI, stdio MCP server, and worker. On both macOS and Linux the queue lives at `~/.factory/factory.db`; a nonempty `FACTORY_HOME` overrides the whole storage root.
 
 | Guide | Contents |
 | --- | --- |
-| [Installation](docs/installation.md) | Platform selection, supported OS, shared configuration, secrets and notifications |
+| [Installation](docs/installation.md) | Platform selection, supported OS, shared configuration, secrets, notifications and manual storage migration |
 | [macOS installation](docs/installation-macos.md) | Fresh macOS setup, sandbox verification, Keychain and LaunchAgent |
 | [Linux installation](docs/installation-linux.md) | Fresh Ubuntu/Fedora setup, Bubblewrap + seccomp, systemd user service and diagnostics |
 | [Updating](docs/updating.md) | Updating the binary and background service |

@@ -66,9 +66,18 @@ mod macos {
                 .map(|h| format!(":{}", h.join(".local/bin").display()))
                 .unwrap_or_default()
         );
-        Ok(PLIST_TEMPLATE
+        Ok(plist_contents_for(&exe, &home, &logs, &augmented))
+    }
+
+    fn plist_contents_for(
+        executable: &std::path::Path,
+        home: &std::path::Path,
+        logs: &std::path::Path,
+        path: &str,
+    ) -> String {
+        PLIST_TEMPLATE
             .replace("{label}", paths::LAUNCHD_LABEL)
-            .replace("{executable}", &exe.display().to_string())
+            .replace("{executable}", &executable.display().to_string())
             .replace(
                 "{log_out}",
                 &logs.join("worker.log").display().to_string(),
@@ -77,8 +86,8 @@ mod macos {
                 "{log_err}",
                 &logs.join("worker.err.log").display().to_string(),
             )
-            .replace("{path}", &augmented)
-            .replace("{home}", &home.display().to_string()))
+            .replace("{path}", path)
+            .replace("{home}", &home.display().to_string())
     }
 
     pub fn install() -> Result<PathBuf> {
@@ -197,6 +206,65 @@ mod macos {
             )));
         }
         Ok(stdout)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn plist_embeds_resolved_home_and_logs() {
+            let plist = plist_contents_for(
+                std::path::Path::new("/opt/Code Factory/bin/factory"),
+                std::path::Path::new("/Users/test/.factory"),
+                std::path::Path::new("/Users/test/.factory/logs"),
+                "/opt/homebrew/bin:/usr/bin:/bin",
+            );
+            assert!(
+                plist.contains(
+                    "<key>FACTORY_HOME</key>\n        <string>/Users/test/.factory</string>"
+                ),
+                "{plist}"
+            );
+            assert!(
+                plist.contains("<string>/Users/test/.factory/logs/worker.log</string>"),
+                "{plist}"
+            );
+            assert!(
+                plist.contains("<string>/Users/test/.factory/logs/worker.err.log</string>"),
+                "{plist}"
+            );
+        }
+
+        #[test]
+        fn plist_embeds_override_home() {
+            let plist = plist_contents_for(
+                std::path::Path::new("/usr/local/bin/factory"),
+                std::path::Path::new("/custom/factory home"),
+                std::path::Path::new("/custom/factory home/logs"),
+                "/usr/bin:/bin",
+            );
+            assert!(
+                plist.contains(
+                    "<key>FACTORY_HOME</key>\n        <string>/custom/factory home</string>"
+                ),
+                "{plist}"
+            );
+            assert!(
+                plist.contains("<string>/custom/factory home/logs/worker.log</string>"),
+                "{plist}"
+            );
+        }
+
+        #[test]
+        fn launch_agent_location_is_unchanged() {
+            let path = paths::launch_agent_path().unwrap();
+            assert!(
+                path.ends_with("Library/LaunchAgents/com.codefactory.worker.plist"),
+                "{}",
+                path.display()
+            );
+        }
     }
 }
 

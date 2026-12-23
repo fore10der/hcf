@@ -225,8 +225,11 @@ factory list
 Storage resolves in this order:
 
 1. A nonempty `FACTORY_HOME`.
-2. `$XDG_DATA_HOME/factory` when `XDG_DATA_HOME` is nonempty.
-3. `~/.local/share/factory`.
+2. `~/.factory`.
+
+An unset or empty `FACTORY_HOME` selects `~/.factory/`. `XDG_DATA_HOME` is
+not used for Factory storage; it is ignored when resolving the storage root.
+`XDG_CONFIG_HOME` still controls systemd user unit placement (see below).
 
 All persistent state lives under that single root:
 
@@ -243,12 +246,18 @@ install` writes the resolved absolute `FACTORY_HOME` into the unit. Verify
 the effective path with:
 
 ```sh
-echo "${FACTORY_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/factory}"
+echo "${FACTORY_HOME:-$HOME/.factory}"
 ```
 
 `factory init`/other CLI commands and the worker use the same root; if you
 change `FACTORY_HOME`, reinstall the service (`factory service install`)
-so the unit is updated.
+so the unit is updated. An existing unit keeps its previously recorded
+`FACTORY_HOME` until reinstalled.
+
+If you have data in a legacy Linux location (`~/.local/share/factory/` or
+`$XDG_DATA_HOME/factory/`), see
+[Migrating existing installations](installation.md#migrating-existing-installations).
+HCF does not move, discover or import legacy data automatically.
 
 ## Machine-wide secrets and credentials
 
@@ -657,8 +666,8 @@ exit after a denial results in an `execution` failure.
 - Runtime failures finding libraries: `ldd "$(command -v factory)"`; ensure
   the distro runtime packages (for example `libdbus-1-3` on Ubuntu/Debian)
   are installed.
-- Storage errors: ensure `$FACTORY_HOME` (or the XDG default) is writable
-  by your user and not owned by root. Do not run HCF with `sudo`.
+- Storage errors: ensure `$FACTORY_HOME` (or `~/.factory/` when unset) is
+  writable by your user and not owned by root. Do not run HCF with `sudo`.
 - Executor failures: inspect `factory show <TASK>` and `factory logs <TASK>`
   for `executor_startup`, `permission_enforcement` or validation details.
 

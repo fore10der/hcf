@@ -160,8 +160,11 @@ The diagnostic names the secret but never prints its value.
 factory history TASK-001              # full event timeline + attempt table
 factory service logs --lines 200      # worker log tail (journald on Linux)
 journalctl --user -u factory-worker.service -n 200 --no-pager   # Linux worker logs
-sqlite3 "$HOME/Library/Application Support/factory/factory.db" \
-  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"   # macOS
-sqlite3 "${FACTORY_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/factory}/factory.db" \
-  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"   # Linux
+sqlite3 "${FACTORY_HOME:-$HOME/.factory}/factory.db" \
+  "SELECT id,state,outcome,attempts_used,max_attempts FROM tasks ORDER BY submitted_at DESC LIMIT 10"
 ```
+
+Existing installations that moved or kept legacy data manually should see
+[Migrating existing installations](installation.md#migrating-existing-installations).
+An installed background service keeps the `FACTORY_HOME` recorded at install
+time until you run `factory service install` again.

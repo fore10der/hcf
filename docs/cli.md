@@ -164,9 +164,11 @@ fallback daemon manager.
 
 - **macOS:** launchd LaunchAgent `com.codefactory.worker` at
   `~/Library/LaunchAgents/com.codefactory.worker.plist` (`launchctl`).
-  `factory service logs` tails `logs/worker.log` and `logs/worker.err.log`.
+  `factory service logs` tails `logs/worker.log` and `logs/worker.err.log`
+  under the resolved Factory home.
 - **Linux:** systemd user service `factory-worker.service` at
-  `~/.config/systemd/user/factory-worker.service` (`systemctl --user`).
+  `~/.config/systemd/user/factory-worker.service` (or
+  `$XDG_CONFIG_HOME/systemd/user/factory-worker.service`) (`systemctl --user`).
   `install` writes the unit, runs `daemon-reload`, enables the unit for
   login startup and restarts it without root; reinstall applies changed
   definitions without duplicate services/workers. `status` reports
@@ -178,6 +180,12 @@ fallback daemon manager.
   alternative daemon is launched. See
   [Linux installation](installation-linux.md) and
   [macOS installation](installation-macos.md).
+
+Installed service definitions record the resolved `FACTORY_HOME` (default
+`~/.factory/` on both platforms). An existing definition keeps its previously
+recorded value until `factory service install` is run again; ordinary startup
+does not rewrite it. See
+[Migrating existing installations](installation.md#migrating-existing-installations).
 
 ### `factory secrets set <NAME>`
 

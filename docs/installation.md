@@ -74,26 +74,219 @@ the [macOS guide](installation-macos.md) and [Linux guide](installation-linux.md
 
 ## Storage layout
 
-All persistent state lives under a single root:
+All persistent state lives under a single root on both macOS and Linux:
 
-- **macOS:** `~/Library/Application Support/factory/`
-- **Linux:** `$XDG_DATA_HOME/factory/` when `XDG_DATA_HOME` is nonempty,
-  otherwise `~/.local/share/factory/`
-- **Both platforms:** a nonempty `FACTORY_HOME` overrides the platform
-  default. The CLI and background worker resolve the same root.
+- **Default:** `~/.factory/`
+- **Override:** a nonempty `FACTORY_HOME` is used directly instead of the
+  default. An unset or empty `FACTORY_HOME` selects `~/.factory/`.
+- `XDG_DATA_HOME` does not affect Factory storage resolution.
 
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox and authoritative structured task logs: projects, tasks, attempts, events, `task_log_events`, notifications |
 | `config.toml` | Machine-local configuration: secret allowlist, Telegram notifications, worker concurrency |
 | `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
+| `locks/tasks/<task>.lock` | Stable task ownership and workspace mutation lock files |
 | `logs/lifecycle.log` | Append-only owner lifecycle transition log (pause/resume/retry/discard) |
 | `logs/tasks/<task>.log` | Legacy per-task logs (migrated idempotently into SQLite as generic legacy output; original files preserved) |
+| `logs/tasks/<task>.pid`, `logs/tasks/<task>.pid.meta` | Executor process group PID file and sidecar identity metadata while a task runs |
 | `logs/worker.log`, `logs/worker.err.log` | macOS launchd worker logs (Linux worker output goes to journald) |
 
 Set `FACTORY_HOME=/some/dir` to relocate everything (tests, non-standard
-installs). The macOS and Linux guides describe storage verification and
+installs). Global configuration is `$FACTORY_HOME/config.toml` or
+`~/.factory/config.toml`; repository-local configuration remains
+`<repository>/.factory/config.toml`. Platform-specific service definition
+locations are unchanged: the macOS LaunchAgent stays under
+`~/Library/LaunchAgents/`, and the Linux systemd user unit stays under
+`$XDG_CONFIG_HOME/systemd/user/` or `~/.config/systemd/user/`.
+
+An installed service definition records the `FACTORY_HOME` resolved when it
+was installed and keeps using that value until `factory service install` is
+run again. Ordinary startup and binary upgrades do not rewrite an existing
+plist or unit. The macOS and Linux guides describe storage verification and
 worker access in detail.
+
+## Migrating existing installations
+
+HCF does not migrate storage automatically. Existing installations must
+move their data manually. The application never discovers or selects legacy
+storage locations, never copies, merges, moves or deletes legacy data, does
+not fall back to legacy storage when `~/.factory/` is absent, does not rewrite
+existing service definitions during ordinary startup, and does not rewrite
+persisted workspace paths or Git worktree metadata. Repository-local
+`<repository>/.factory/config.toml` files stay in their repositories and need
+no migration.
+
+Existing service installations retain their previously recorded
+`FACTORY_HOME` until reinstalled. After upgrading, a CLI run without
+`FACTORY_HOME` uses `~/.factory/` while an old service may still use its
+legacy recorded root until you run `factory service install` with the
+intended environment.
+
+### 1. Identify the previous home directory
+
+- If `FACTORY_HOME` was set in your environment or service definition, that
+  value was the previous home.
+- Check the installed service definition, which records the root used by the
+  worker:
+  - **macOS:** `grep -A1 FACTORY_HOME ~/Library/LaunchAgents/com.codefactory.worker.plist`
+  - **Linux:** `grep FACTORY_HOME ~/.config/systemd/user/factory-worker.service`
+    (or `$XDG_CONFIG_HOME/systemd/user/factory-worker.service`)
+- Without an override, the legacy platform defaults were:
+  - **macOS:** `~/Library/Application Support/factory/`
+  - **Linux:** `$XDG_DATA_HOME/factory/` when `XDG_DATA_HOME` was nonempty,
+    otherwise `~/.local/share/factory/`
+
+Capture the old path before changing any environment. For example:
+
+```sh
+# macOS legacy default
+OLD="$HOME/Library/Application Support/factory"
+# Linux legacy default (run before unsetting XDG_DATA_HOME)
+OLD="${XDG_DATA_HOME:-$HOME/.local/share}/factory"
+```
+
+### 2. Stop the background worker and confirm no active execution
+
+Use the home that the worker actually uses while stopping and checking:
+
+```sh
+factory service stop
+factory service status
+FACTORY_HOME="$OLD" factory list
+```
+
+Also stop any foreground `factory worker` processes. Do not continue until
+no task is `running` or `validating` and no executor process group is still
+alive. Check for leftover executor PID files under `$OLD/logs/tasks/*.pid`
+and wait for those processes to exit before touching storage.
+
+### 3. Back up existing data
+
+The worker must be stopped first so SQLite and log files are consistent.
+Back up the entire old root, including `factory.db`, its `-wal`/`-shm`
+sidecars when present, `config.toml`, logs and any other state:
+
+```sh
+cp -a "$OLD" "$OLD.backup-$(date +%Y%m%d%H%M%S)"
+```
+
+### 4. Check the destination and avoid destructive overwrites
+
+Check whether `~/.factory/` already exists and contains data:
+
+```sh
+ls -la "$HOME/.factory" 2>/dev/null || echo "no default home yet"
+```
+
+A CLI command run after upgrading can create an empty `~/.factory/factory.db`
+skeleton even before migration. If the destination is nonempty, stop and
+choose which root is authoritative. Factory never merges two roots, databases
+or configurations and never overwrites an existing destination automatically.
+Keep the root you want, back up or move the other aside, and do not apply the
+copy below over a populated destination unless you have verified the backup
+and resolved the conflict.
+
+### 5. Migrate global configuration, database and persistent data
+
+With the destination clear and the worker stopped, copy the configuration,
+database (including sidecar files if present), logs and lock directory:
+
+```sh
+mkdir -p "$HOME/.factory"
+cp -a "$OLD/config.toml" "$HOME/.factory/"        # if present
+cp -a "$OLD/factory.db"* "$HOME/.factory/"       # includes -wal/-shm if present
+cp -a "$OLD/logs" "$HOME/.factory/"              # if present
+cp -a "$OLD/locks" "$HOME/.factory/"             # if present
+```
+
+Task execution `worktrees/` are handled separately below because their paths
+are persisted elsewhere. Do not blanket-move `worktrees/` and assume the
+moved directories continue to work.
+
+### 6. Account for existing Git worktrees and persisted workspace paths
+
+Persisted workspace and Git worktree records contain absolute paths under the
+old home:
+
+- The SQLite `tasks.workspace_path` column stores the absolute workspace
+  directory recorded when a task ran. `FACTORY_HOME="$OLD" factory show <TASK> --json`
+  displays it.
+- Each repository's `.git/worktrees/<name>/gitdir` and the worktree's `.git`
+  file also record absolute paths under the old `worktrees/` directory.
+
+Copying or moving `worktrees/` does not rewrite the SQLite rows or the Git
+worktree metadata. Factory performs no automatic repair. Retained tasks and
+workspaces whose absolute paths still point at the old home may fail
+resume/retry/discard operations or leave the old workspace behind. Do not
+assume that moving a directory repairs these absolute references.
+
+Safe options:
+
+- **Retain the old home (recommended when retained worktrees or
+  path-dependent records exist):** keep using the old directory by explicitly
+  setting `FACTORY_HOME` to its path for every CLI invocation and when
+  reinstalling the service. This preserves all absolute paths and worktree
+  registrations without rewriting them. No files are relocated.
+- **Relocate only when no retained workspace data is needed:** before
+  migrating, stop the worker and inspect tasks with workspaces
+  (`FACTORY_HOME="$OLD" factory list`, then `factory show <TASK> --json`).
+  Discard tasks whose retained workspaces and history are no longer needed
+  (`FACTORY_HOME="$OLD" factory task discard <TASK>`), and clean up or remove
+  old worktrees before relocating. Then migrate without `worktrees/` as shown
+  in step 5; new tasks create worktrees under the new home. Manually editing
+  SQLite `workspace_path` values and Git worktree metadata to relocate retained
+  worktrees is unsupported and not done by Factory.
+
+If no transparent relocation can be established for your retained worktrees
+or path-dependent records, leave the data in place and retain the old home
+through `FACTORY_HOME`.
+
+### 7. Reinstall the background service with the intended home
+
+Installing or reinstalling captures the resolved `FACTORY_HOME` and the
+current executable path. Existing service definitions keep their previously
+recorded `FACTORY_HOME` and macOS log paths until reinstalled.
+
+- **Migrating to the default `~/.factory/`:** ensure `FACTORY_HOME` is unset
+  in the shell that runs the install, then run `factory service install`. This
+  rewrites the launchd plist or systemd unit with `FACTORY_HOME=$HOME/.factory`
+  (and macOS log paths under `~/.factory/logs/`). Managed service locations
+  and Linux `XDG_CONFIG_HOME` unit placement remain unchanged.
+- **Retaining the old home:** run `FACTORY_HOME="$OLD" factory service install`
+  and keep exporting `FACTORY_HOME` in the environment used by your CLI
+  commands. The reinstalled service records that explicit override.
+
+Do not run the install before the files in step 5 are in place: installation
+initializes the storage layout and starts the worker.
+
+### 8. Verify CLI and worker use the same storage
+
+```sh
+echo "${FACTORY_HOME:-$HOME/.factory}"
+factory service status
+factory service logs --lines 100
+factory list
+factory projects
+factory show <TASK> --json
+factory secrets list
+```
+
+Also inspect the installed definition:
+
+```sh
+# macOS
+grep -A1 FACTORY_HOME ~/Library/LaunchAgents/com.codefactory.worker.plist
+# Linux
+grep FACTORY_HOME ~/.config/systemd/user/factory-worker.service
+```
+
+Expected results: the CLI and the service definition report the same root;
+existing projects, tasks and allowlisted secrets are visible from the CLI;
+worker logs show a healthy start; and new writes appear under the selected
+root rather than the old one. If the CLI and worker disagree, they show
+different task queues and configuration — reinstall the service from the
+environment with the intended `FACTORY_HOME` (or unset it to use `~/.factory/`).
 
 ## Machine-wide secrets
 

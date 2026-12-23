@@ -76,6 +76,32 @@ fn run_factory(
         .unwrap()
 }
 
+fn run_factory_default(
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    path_env: &str,
+    fake_log: &Path,
+    args: &[&str],
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_factory"));
+    cmd.args(args)
+        .env("HOME", home)
+        .env("PATH", path_env)
+        .env("FAKE_LOG", fake_log)
+        .env_remove("FACTORY_HOME")
+        .env_remove("FACTORY_SANDBOX");
+    match xdg_config_home {
+        Some(dir) => cmd.env("XDG_CONFIG_HOME", dir),
+        None => cmd.env_remove("XDG_CONFIG_HOME"),
+    };
+    match xdg_data_home {
+        Some(dir) => cmd.env("XDG_DATA_HOME", dir),
+        None => cmd.env_remove("XDG_DATA_HOME"),
+    };
+    cmd.output().unwrap()
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
@@ -236,6 +262,109 @@ fn install_generates_unit_and_reinstalls_without_duplicates() {
     let help = stdout(&out);
     assert!(help.contains("systemd user service"), "{help}");
     assert!(!help.contains("LaunchAgent"), "{help}");
+}
+
+#[test]
+fn install_default_home_and_xdg_config_home_placement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let log = tmp.path().join("calls.log");
+    fake_systemctl(&bin, &log);
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+
+    // Default storage: ~/.factory, ignoring XDG_DATA_HOME.
+    let home = tmp.path().join("home-default");
+    let xdg_data = tmp.path().join("xdg-data-unused");
+    std::fs::create_dir_all(&home).unwrap();
+    let out = run_factory_default(
+        &home,
+        None,
+        Some(&xdg_data),
+        &path_env,
+        &log,
+        &["service", "install"],
+    );
+    assert!(out.status.success(), "install failed: {}", stderr(&out));
+    let default_root = home.join(".factory");
+    assert!(default_root.join("factory.db").exists());
+    assert!(default_root.join("worktrees").is_dir());
+    assert!(default_root.join("logs/tasks").is_dir());
+    assert!(!xdg_data.exists());
+    assert!(!home.join(".local/share/factory").exists());
+    let unit_path = home.join(".config/systemd/user/factory-worker.service");
+    let unit = std::fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit.contains(&format!("FACTORY_HOME={}", default_root.display())),
+        "{unit}"
+    );
+    assert!(
+        unit.contains(&format!(
+            "Environment=\"HOME={}\"",
+            home.display()
+        )),
+        "{unit}"
+    );
+
+    // XDG_CONFIG_HOME changes only unit placement, not storage root.
+    let home2 = tmp.path().join("home-xdg-config");
+    let xdg_config = tmp.path().join("xdg-config");
+    let xdg_data2 = tmp.path().join("xdg-data-unused-2");
+    std::fs::create_dir_all(&home2).unwrap();
+    let out = run_factory_default(
+        &home2,
+        Some(&xdg_config),
+        Some(&xdg_data2),
+        &path_env,
+        &log,
+        &["service", "install"],
+    );
+    assert!(out.status.success(), "install failed: {}", stderr(&out));
+    let unit_path = xdg_config.join("systemd/user/factory-worker.service");
+    assert!(unit_path.exists(), "unit missing at {}", unit_path.display());
+    assert!(!home2.join(".config/systemd/user/factory-worker.service").exists());
+    let unit = std::fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit.contains(&format!("FACTORY_HOME={}", home2.join(".factory").display())),
+        "{unit}"
+    );
+    assert!(home2.join(".factory/factory.db").exists());
+    assert!(!xdg_data2.exists());
+}
+
+#[test]
+fn ordinary_startup_does_not_rewrite_existing_service_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    let log = tmp.path().join("calls.log");
+    std::fs::create_dir_all(&home).unwrap();
+    fake_systemctl(&bin, &log);
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let unit_dir = home.join(".config/systemd/user");
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    let unit_path = unit_dir.join("factory-worker.service");
+    let legacy_unit = "[Service]\nEnvironment=\"FACTORY_HOME=/legacy/home\"\n";
+    std::fs::write(&unit_path, legacy_unit).unwrap();
+    let legacy_root = home.join(".local/share/factory");
+    std::fs::create_dir_all(&legacy_root).unwrap();
+    std::fs::write(legacy_root.join("config.toml"), "[secrets]\ninject = []\n").unwrap();
+
+    let out = run_factory_default(
+        &home,
+        None,
+        None,
+        &path_env,
+        &log,
+        &["projects"],
+    );
+    assert!(out.status.success(), "projects failed: {}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), legacy_unit);
+    assert!(home.join(".factory/factory.db").exists());
+    assert_eq!(
+        std::fs::read_to_string(legacy_root.join("config.toml")).unwrap(),
+        "[secrets]\ninject = []\n"
+    );
+    assert!(!legacy_root.join("factory.db").exists());
 }
 
 #[test]

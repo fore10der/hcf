@@ -127,8 +127,12 @@ factory list
 All persistent state lives under:
 
 ```text
-~/Library/Application Support/factory/
+~/.factory/
 ```
+
+A nonempty `FACTORY_HOME` overrides the root on macOS and is used directly;
+an unset or empty value selects `~/.factory/`. `XDG_DATA_HOME` does not
+affect Factory storage.
 
 | Path | Purpose |
 | --- | --- |
@@ -142,14 +146,19 @@ All persistent state lives under:
 `FACTORY_HOME=/some/dir` overrides the root on macOS (used by tests and
 non-standard installs). The CLI and the LaunchAgent worker must resolve the
 same storage root; `factory service install` embeds the resolved
-`FACTORY_HOME` in the plist so they match.
+`FACTORY_HOME` in the plist so they match. An existing LaunchAgent keeps its
+previously recorded `FACTORY_HOME` until you reinstall it with
+`factory service install`.
+
+If you have data in the legacy `~/Library/Application Support/factory/`
+location, see [Migrating existing installations](installation.md#migrating-existing-installations).
+HCF does not move or import legacy data automatically.
 
 ## Machine-wide secrets and Keychain
 
 Credentials live in the macOS Keychain, never in the repository and never in
 the generated LaunchAgent plist. The machine allowlist is
-`~/Library/Application Support/factory/config.toml` (or
-`$FACTORY_HOME/config.toml`):
+`~/.factory/config.toml` (or `$FACTORY_HOME/config.toml`):
 
 ```toml
 [secrets]
@@ -206,11 +215,14 @@ factory service logs
 ```
 
 `factory service install` resolves the current `factory` executable, creates
-the Application Support storage layout, writes
-`~/Library/LaunchAgents/com.codefactory.worker.plist`, and loads it with
-`launchctl`. The plist runs `factory worker`, starts at login
+the storage layout under the resolved Factory home (default `~/.factory/`),
+writes `~/Library/LaunchAgents/com.codefactory.worker.plist`, and loads it
+with `launchctl`. The plist runs `factory worker`, starts at login
 (`RunAtLoad`), restarts after unexpected failures (`KeepAlive` with
-`SuccessfulExit=false`), and sets `PATH` and the resolved `FACTORY_HOME`.
+`SuccessfulExit=false`), and sets `PATH` and the resolved `FACTORY_HOME`
+(plus worker log paths under that home). Reinstalling updates the plist with
+the home resolved at install time; an existing plist keeps its previously
+recorded `FACTORY_HOME` until you reinstall.
 
 Managed commands:
 
@@ -336,8 +348,8 @@ factory service logs --lines 200
 
 ### Files and permissions
 
-- Ensure `~/Library/Application Support/factory/` (or `$FACTORY_HOME`) is
-  writable by your user. Do not run HCF with `sudo`.
+- Ensure `~/.factory/` (or `$FACTORY_HOME`) is writable by your user. Do not
+  run HCF with `sudo`.
 - Check the repository and its `.factory/config.toml` are readable by your
   user, and the worktree parent directory is writable.
 - SQLite errors usually mean the storage directory is read-only, full, or

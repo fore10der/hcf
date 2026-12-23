@@ -29,6 +29,27 @@ factory service install    # rewrites the plist/unit and reloads it
 Platform guides: [macOS installation](installation-macos.md) and
 [Linux installation](installation-linux.md).
 
+## Storage default and existing services
+
+The default Factory home is `~/.factory/` on both macOS and Linux; a nonempty
+`FACTORY_HOME` overrides it directly. Upgrading does not migrate existing
+data or rewrite a service definition. An installed LaunchAgent or systemd
+user unit keeps the `FACTORY_HOME` recorded at install time (and on macOS its
+recorded log paths), while the upgraded CLI defaults to `~/.factory/` unless
+`FACTORY_HOME` is set.
+
+To keep using legacy storage, set `FACTORY_HOME` explicitly for CLI commands
+and reinstall the service with the same value:
+
+```sh
+FACTORY_HOME=/path/to/old/factory factory service install
+```
+
+To move data to the new default manually, follow
+[Migrating existing installations](installation.md#migrating-existing-installations),
+then reinstall the service with `FACTORY_HOME` unset so the plist/unit records
+the new root.
+
 ## What happens to in-flight work
 
 - Queued tasks survive updates untouched.
