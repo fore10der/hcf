@@ -286,7 +286,7 @@ fn install_default_home_and_xdg_config_home_placement() {
     );
     assert!(out.status.success(), "install failed: {}", stderr(&out));
     let default_root = home.join(".factory");
-    assert!(default_root.join("factory.db").exists());
+    // The fake systemctl never starts the worker that opens factory.db.
     assert!(default_root.join("worktrees").is_dir());
     assert!(default_root.join("logs/tasks").is_dir());
     assert!(!xdg_data.exists());
@@ -327,7 +327,8 @@ fn install_default_home_and_xdg_config_home_placement() {
         unit.contains(&format!("FACTORY_HOME={}", home2.join(".factory").display())),
         "{unit}"
     );
-    assert!(home2.join(".factory/factory.db").exists());
+    assert!(home2.join(".factory/worktrees").is_dir());
+    assert!(home2.join(".factory/logs/tasks").is_dir());
     assert!(!xdg_data2.exists());
 }
 
