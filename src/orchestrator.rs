@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::config::ProjectConfig;
 use crate::error::{FactoryError, Result};
 use crate::executor::{
-    build_executor_prompt, build_repair_prompt, ExecutionOutcome, ExecutionRequest, Executor,
-    SessionRequest,
+    build_executor_prompt, build_follow_up_prompt, build_repair_prompt, ExecutionOutcome,
+    ExecutionRequest, Executor, SessionRequest,
 };
 use crate::git::Git;
 use crate::log_event::LogKind;
@@ -43,15 +43,7 @@ pub struct TaskWorkspace {
 
 impl TaskWorkspace {
     pub fn new(project_id: &str, task_id: &str, title: &str) -> Result<Self> {
-        let slug = slug::slugify(title);
-        let slug = if slug.is_empty() {
-            "task".to_string()
-        } else {
-            slug
-        };
-        let slug = slug.chars().take(40).collect::<String>();
-        let slug = slug.trim_matches('-').to_string();
-        let branch = format!("factory/{task_id}-{slug}");
+        let branch = crate::task::task_branch_name(task_id, title);
         let dir = paths::worktrees_root()?.join(project_id).join(task_id);
         Ok(Self {
             worktree: dir.join("worktree"),
@@ -234,6 +226,120 @@ impl Orchestrator {
         }
     }
 
+    /// Free `branch` from other registered worktrees (failed or skipped
+    /// chain tasks) without touching their working files, so the current
+    /// chain task can check out the shared branch. Never deletes a branch.
+    async fn detach_branch_holders(
+        &self,
+        repo: &Path,
+        branch: &str,
+        keep: &Path,
+        lock: &TaskLock,
+    ) -> Result<Vec<PathBuf>> {
+        let holders = self.git.worktrees_on_branch(repo, branch).await?;
+        let keep_canonical = keep.canonicalize().ok();
+        let mut detached = Vec::new();
+        for path in holders {
+            let same = path == keep
+                || (keep_canonical.is_some() && path.canonicalize().ok() == keep_canonical);
+            if same {
+                continue;
+            }
+            if path.exists() {
+                self.git.detach_worktree(&path, lock).await?;
+            } else {
+                self.git.prune_worktrees(repo, lock).await?;
+            }
+            detached.push(path);
+        }
+        Ok(detached)
+    }
+
+    /// Build a fresh-context preamble for a follow-up task with references
+    /// to its chain ancestors and their completion results.
+    async fn preceding_context(&self, task: &TaskRecord) -> Result<Option<String>> {
+        let mut ancestors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(task.id.clone());
+        let mut cursor = task.depends_on.clone();
+        while let Some(pred_id) = cursor {
+            if !seen.insert(pred_id.clone()) {
+                return Err(FactoryError::user(format!(
+                    "cyclic dependency chain detected at task '{pred_id}'"
+                )));
+            }
+            let pred = self.store.get_task(&pred_id).await?.ok_or_else(|| {
+                FactoryError::user(format!(
+                    "dependency chain is inconsistent: missing predecessor '{pred_id}'"
+                ))
+            })?;
+            cursor = pred.depends_on.clone();
+            ancestors.push(pred);
+        }
+        if ancestors.is_empty() {
+            return Ok(None);
+        }
+        ancestors.reverse();
+        let mut out = String::from("# Preceding task context\n\n");
+        out.push_str(&format!(
+            "This follow-up starts in a fresh agent context on branch `{}`. It continues from \
+             the latest commit on that branch; inspect the existing working tree and Git history \
+             for prior changes.\n\n",
+            task.branch.as_deref().unwrap_or("(inherited branch)")
+        ));
+        out.push_str("## Preceding tasks in this chain\n");
+        for pred in ancestors {
+            let state = crate::storage::display_state(&pred);
+            out.push_str(&format!(
+                "\n- **{}** — \"{}\": {}{}",
+                pred.id,
+                pred.title,
+                state,
+                pred.outcome
+                    .as_deref()
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default()
+            ));
+            out.push('\n');
+            if let Some(branch) = pred.branch.as_deref() {
+                out.push_str(&format!("  - branch: `{branch}`\n"));
+            }
+            if let Some(commit) = pred.commit.as_deref() {
+                out.push_str(&format!("  - commit: `{commit}`\n"));
+            }
+            let verdict = pred
+                .validation_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                .and_then(|v| {
+                    v.get("verdict")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            v.get("skipped")
+                                .and_then(|s| s.as_bool())
+                                .filter(|s| *s)
+                                .map(|_| "SKIPPED".to_string())
+                        })
+                });
+            if let Some(verdict) = verdict {
+                out.push_str(&format!("  - validation: {verdict}\n"));
+            }
+            if let Some(detail) = pred
+                .failure_detail
+                .as_deref()
+                .or(pred.executor_output_tail.as_deref())
+            {
+                let summary: String = detail.chars().take(400).collect();
+                let summary = summary.replace('\n', " ");
+                if !summary.trim().is_empty() {
+                    out.push_str(&format!("  - result: {}\n", summary.trim()));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     async fn run_pipeline(
         &self,
         task: &TaskRecord,
@@ -275,6 +381,13 @@ impl Orchestrator {
         }
         if let Some(branch) = task.branch.as_deref() {
             ws.branch = branch.to_string();
+        } else if task.branch_inherited {
+            return Err(stage_fail(
+                Stage::WorkspaceCreation,
+                "follow-up task has no recorded inherited branch; refusing to derive or switch branches"
+                    .to_string(),
+                &ws,
+            ));
         }
         if let Some(project_dir) = ws.dir.parent() {
             match inspect_workspace_path(project_dir)
@@ -368,6 +481,16 @@ impl Orchestrator {
                     &ws,
                 )
             })?;
+        if task.branch_inherited && !branch_exists {
+            return Err(stage_fail(
+                Stage::WorkspaceCreation,
+                format!(
+                    "inherited branch '{}' is unavailable; refusing to create a replacement branch or fall back to the base branch",
+                    ws.branch
+                ),
+                &ws,
+            ));
+        }
         let registered = self
             .git
             .worktree_registered(repo, &ws.worktree)
@@ -403,6 +526,18 @@ impl Orchestrator {
                     self.git.prune_worktrees(repo, &prep_lock).await.map_err(|e| {
                         stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws)
                     })?;
+                    self.detach_branch_holders(repo, &ws.branch, &ws.worktree, &prep_lock)
+                        .await
+                        .map_err(|e| {
+                            stage_fail(
+                                Stage::WorkspaceCreation,
+                                format!(
+                                    "cannot free inherited branch '{}' from another worktree ({e}); preserving workspace",
+                                    ws.branch
+                                ),
+                                &ws,
+                            )
+                        })?;
                     self.git
                         .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
                         .await
@@ -492,24 +627,142 @@ impl Orchestrator {
                                 &ws,
                             )
                         })?;
+                    let mut recreated_detached = false;
                     if branch_now != ws.branch {
-                        return Err(stage_fail(
-                            Stage::WorkspaceCreation,
-                            format!(
-                                "registered worktree {} is on branch '{}' instead of expected '{}'; preserving workspace and refusing recovery",
-                                ws.worktree.display(),
-                                branch_now,
-                                ws.branch
-                            ),
-                            &ws,
-                        ));
+                        if branch_now == "HEAD" && branch_exists {
+                            // The worktree was detached so a later chain task
+                            // could use the shared branch. Reattach to the
+                            // latest branch commit, preserving non-conflicting
+                            // local changes. When local changes conflict with
+                            // the branch commits, preserve the detached
+                            // working directory intact beside the workspace
+                            // and recreate a clean worktree from the latest
+                            // branch commit instead of discarding work.
+                            if let Err(checkout_err) = self
+                                .git
+                                .checkout_branch(&ws.worktree, &ws.branch, &prep_lock)
+                                .await
+                            {
+                                let mut preserved =
+                                    ws.worktree.with_file_name("worktree-preserved");
+                                let mut suffix = 1usize;
+                                while preserved.exists() {
+                                    preserved = ws.worktree
+                                        .with_file_name(format!("worktree-preserved-{suffix}"));
+                                    suffix += 1;
+                                }
+                                std::fs::rename(&ws.worktree, &preserved).map_err(|e| {
+                                    stage_fail(
+                                        Stage::WorkspaceCreation,
+                                        format!(
+                                            "cannot preserve detached workspace {} beside itself ({e}); refusing recovery",
+                                            ws.worktree.display()
+                                        ),
+                                        &ws,
+                                    )
+                                })?;
+                                self.git
+                                    .prune_worktrees(repo, &prep_lock)
+                                    .await
+                                    .map_err(|e| {
+                                        stage_fail(
+                                            Stage::WorkspaceCreation,
+                                            format!(
+                                                "could not reattach detached workspace ({checkout_err}) and pruning its stale registration failed ({e}); preserved files at {}",
+                                                preserved.display()
+                                            ),
+                                            &ws,
+                                        )
+                                    })?;
+                                self.detach_branch_holders(
+                                    repo,
+                                    &ws.branch,
+                                    &ws.worktree,
+                                    &prep_lock,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    stage_fail(
+                                        Stage::WorkspaceCreation,
+                                        format!(
+                                            "could not free branch '{}' after preserving detached workspace at {} ({e})",
+                                            ws.branch,
+                                            preserved.display()
+                                        ),
+                                        &ws,
+                                    )
+                                })?;
+                                self.git
+                                    .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
+                                    .await
+                                    .map_err(|e| {
+                                        stage_fail(
+                                            Stage::WorkspaceCreation,
+                                            format!(
+                                                "recreating worktree from branch '{}' failed after preserving detached workspace at {} ({e})",
+                                                ws.branch,
+                                                preserved.display()
+                                            ),
+                                            &ws,
+                                        )
+                                    })?;
+                                tracing::warn!(
+                                    "detached workspace could not reattach to branch {} ({checkout_err}); preserved dirty copy at {} and recreated worktree from latest branch",
+                                    ws.branch,
+                                    preserved.display()
+                                );
+                                recreated_detached = true;
+                            } else {
+                                let reattached = self
+                                    .git
+                                    .current_branch(&ws.worktree)
+                                    .await
+                                    .map_err(|e| {
+                                        stage_fail(
+                                            Stage::WorkspaceCreation,
+                                            format!(
+                                                "workspace {} branch inspection after reattach failed ({e}); preserving workspace",
+                                                ws.worktree.display()
+                                            ),
+                                            &ws,
+                                        )
+                                    })?;
+                                if reattached != ws.branch {
+                                    return Err(stage_fail(
+                                        Stage::WorkspaceCreation,
+                                        format!(
+                                            "workspace {} reattached to '{}' instead of expected '{}'; preserving workspace",
+                                            ws.worktree.display(),
+                                            reattached,
+                                            ws.branch
+                                        ),
+                                        &ws,
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Err(stage_fail(
+                                Stage::WorkspaceCreation,
+                                format!(
+                                    "registered worktree {} is on branch '{}' instead of expected '{}'; preserving workspace and refusing recovery",
+                                    ws.worktree.display(),
+                                    branch_now,
+                                    ws.branch
+                                ),
+                                &ws,
+                            ));
+                        }
                     }
                     ws.base_rev = self
                         .git
                         .rev_parse(repo, &ws.branch)
                         .await
                         .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
-                    recovery_note = "reusing existing worktree on branch";
+                    recovery_note = if recreated_detached {
+                        "recreated worktree from branch after preserving detached copy"
+                    } else {
+                        "reusing existing worktree on branch"
+                    };
                 }
                 WorkspacePathKind::Symlink | WorkspacePathKind::Other => {
                     unreachable!("path kind validated above");
@@ -560,6 +813,18 @@ impl Orchestrator {
                 // Expected branch exists (including incomplete DB branch
                 // evidence): recreate the workspace from it without creating
                 // a duplicate branch.
+                self.detach_branch_holders(repo, &ws.branch, &ws.worktree, &prep_lock)
+                    .await
+                    .map_err(|e| {
+                        stage_fail(
+                            Stage::WorkspaceCreation,
+                            format!(
+                                "cannot free branch '{}' from another worktree ({e}); preserving workspace",
+                                ws.branch
+                            ),
+                            &ws,
+                        )
+                    })?;
                 self.git
                     .add_worktree(repo, &ws.worktree, &ws.branch, &prep_lock)
                     .await
@@ -633,7 +898,16 @@ impl Orchestrator {
         // attempts, preserving the immutable submitted task.
         let spec_path = ws.dir.join("specification.md");
         let has_validation = !config.validation.commands.is_empty();
-        let initial_prompt = build_executor_prompt(&task.specification, has_validation);
+        let preceding = self
+            .preceding_context(task)
+            .await
+            .map_err(|e| stage_fail(Stage::WorkspaceCreation, e.to_string(), &ws))?;
+        let initial_prompt = match preceding.as_deref() {
+            Some(context) => {
+                build_follow_up_prompt(&task.specification, has_validation, context)
+            }
+            None => build_executor_prompt(&task.specification, has_validation),
+        };
         if matches!(inspect_workspace_path(&spec_path), Ok(WorkspacePathKind::Missing)) {
             std::fs::write(&spec_path, &initial_prompt)
                 .map_err(|e| stage_fail(Stage::Execution, e.to_string(), &ws))?;

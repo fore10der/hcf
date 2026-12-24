@@ -11,6 +11,8 @@ pub enum TaskState {
     /// Transient marker while a discard stops execution and cleans Git.
     Discarding,
     Queued,
+    /// Waiting for a dependency in a linear follow-up chain to be satisfied.
+    Blocked,
     Running,
     Validating,
     Completed,
@@ -20,10 +22,24 @@ pub enum TaskState {
     Terminal,
 }
 
+/// Deterministic factory branch name for a task's repository branch.
+pub fn task_branch_name(task_id: &str, title: &str) -> String {
+    let slug = slug::slugify(title);
+    let slug = if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug
+    };
+    let slug: String = slug.chars().take(40).collect();
+    let slug = slug.trim_matches('-');
+    format!("factory/{task_id}-{slug}")
+}
+
 impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {
             TaskState::Queued => "queued",
+            TaskState::Blocked => "blocked",
             TaskState::Paused => "paused",
             TaskState::Running => "running",
             TaskState::Discarding => "discarding",
@@ -38,6 +54,7 @@ impl TaskState {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "queued" => Ok(TaskState::Queued),
+            "blocked" => Ok(TaskState::Blocked),
             "paused" => Ok(TaskState::Paused),
             "discarding" => Ok(TaskState::Discarding),
             "running" => Ok(TaskState::Running),
@@ -54,6 +71,7 @@ impl TaskState {
     pub fn allowed_next(self) -> &'static [TaskState] {
         match self {
             TaskState::Queued => &[TaskState::Running, TaskState::Withdrawn, TaskState::Paused],
+            TaskState::Blocked => &[TaskState::Queued, TaskState::Withdrawn],
             TaskState::Running => &[TaskState::Validating, TaskState::Failed, TaskState::Paused],
             TaskState::Validating => &[
                 TaskState::Running,
@@ -155,6 +173,10 @@ mod tests {
         assert!(TaskState::Queued.can_transition(TaskState::Running));
         assert!(TaskState::Queued.can_transition(TaskState::Withdrawn));
         assert!(!TaskState::Queued.can_transition(TaskState::Completed));
+        assert!(TaskState::Blocked.can_transition(TaskState::Queued));
+        assert!(TaskState::Blocked.can_transition(TaskState::Withdrawn));
+        assert!(!TaskState::Blocked.can_transition(TaskState::Running));
+        assert!(!TaskState::Queued.can_transition(TaskState::Blocked));
         assert!(TaskState::Running.can_transition(TaskState::Validating));
         assert!(TaskState::Running.can_transition(TaskState::Failed));
         assert!(TaskState::Queued.can_transition(TaskState::Paused));
@@ -180,6 +202,7 @@ mod tests {
     fn state_roundtrip() {
         for s in [
             TaskState::Queued,
+            TaskState::Blocked,
             TaskState::Running,
             TaskState::Validating,
             TaskState::Completed,

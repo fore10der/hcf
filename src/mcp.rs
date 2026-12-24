@@ -1,8 +1,16 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use rmcp::handler::server::wrapper::Json;
 use rmcp::model::{ErrorData, ErrorCode};
+use rmcp::service::{RoleServer, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::{stdio, Transport};
 use rmcp::{tool, tool_router, ServiceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::error::FactoryError;
 use crate::log_event::{kinds_for_category, LogEvent, LogQuery};
@@ -24,6 +32,30 @@ pub struct SubmitTaskArgs {
     pub title: String,
     /// Standalone Markdown implementation specification
     pub specification: String,
+    /// Existing task ID identifying the dependency chain for this follow-up
+    #[serde(default)]
+    pub follow_up_to: Option<String>,
+    /// Insertion position for a follow-up: "append" (default) or "next"
+    #[serde(default)]
+    pub position: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InsertFixArgs {
+    /// Failed task identifier the corrective task runs before, e.g. "TASK-042"
+    pub task_id: String,
+    /// Short human-readable title for the corrective task
+    pub title: String,
+    /// Markdown implementation specification for the corrective task
+    pub specification: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CancelRemainingReceipt {
+    pub task_id: String,
+    pub project: String,
+    pub status: String,
+    pub cancelled: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -99,6 +131,8 @@ pub struct TaskSummary {
     pub submitted_at: String,
     pub attempts_used: u32,
     pub max_attempts: Option<u32>,
+    pub depends_on: Option<String>,
+    pub follow_ups: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -123,6 +157,8 @@ pub struct TaskDetail {
     pub attempts_used: u32,
     pub max_attempts: Option<u32>,
     pub session_id: Option<String>,
+    pub depends_on: Option<String>,
+    pub follow_ups: Vec<String>,
     pub attempts: Vec<crate::storage::TaskAttempt>,
     pub events: Vec<crate::storage::TaskEvent>,
 }
@@ -134,6 +170,8 @@ fn to_error(e: FactoryError) -> ErrorData {
         | FactoryError::UnknownTask(_)
         | FactoryError::User(_)
         | FactoryError::WithdrawRejected { .. }
+        | FactoryError::TaskActionRejected { .. }
+        | FactoryError::TaskConflict { .. }
         | FactoryError::InvalidConfig { .. }
         | FactoryError::UnsupportedOperation { .. } => {
             ErrorData::new(ErrorCode::INVALID_PARAMS, msg, None)
@@ -144,6 +182,8 @@ fn to_error(e: FactoryError) -> ErrorData {
 
 fn summary(t: TaskRecord) -> TaskSummary {
     let state = display_state(&t);
+    let depends_on = t.depends_on.clone();
+    let follow_ups = t.follow_ups.clone();
     TaskSummary {
         id: t.id,
         project: t.project_id,
@@ -153,6 +193,8 @@ fn summary(t: TaskRecord) -> TaskSummary {
         submitted_at: t.submitted_at,
         attempts_used: t.attempts_used,
         max_attempts: t.max_attempts,
+        depends_on,
+        follow_ups,
     }
 }
 
@@ -179,6 +221,8 @@ fn detail(
         .and_then(|v| v.get("verdict"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let depends_on = t.depends_on.clone();
+    let follow_ups = t.follow_ups.clone();
     TaskDetail {
         id: t.id.clone(),
         project: t.project_id,
@@ -200,6 +244,8 @@ fn detail(
         attempts_used: t.attempts_used,
         max_attempts: t.max_attempts,
         session_id: t.session_id,
+        depends_on,
+        follow_ups,
         attempts,
         events,
     }
@@ -229,20 +275,38 @@ impl FactoryServer {
         Ok(Json(projects))
     }
 
-    #[tool(description = "Submit a Markdown implementation specification to a registered project's inbox")]
+    #[tool(description = "Submit a Markdown implementation specification to a registered project's inbox, optionally as a follow-up in a linear dependency chain")]
     async fn submit_task(
         &self,
         Parameters(args): Parameters<SubmitTaskArgs>,
     ) -> Result<Json<Receipt>, ErrorData> {
         let projects = Projects::new(&self.store);
-        let task = projects
-            .submit(&args.project, &args.title, &args.specification)
-            .await
-            .map_err(to_error)?;
+        let task = match args.follow_up_to.as_deref() {
+            Some(follow_up_to) => projects
+                .submit_follow_up(
+                    &args.project,
+                    &args.title,
+                    &args.specification,
+                    follow_up_to,
+                    args.position.as_deref(),
+                )
+                .await
+                .map_err(to_error)?,
+            None => {
+                if let Some(position) = args.position.as_deref() {
+                    crate::storage::InsertPosition::parse(position).map_err(to_error)?;
+                }
+                projects
+                    .submit(&args.project, &args.title, &args.specification)
+                    .await
+                    .map_err(to_error)?
+            }
+        };
+        let status = display_state(&task);
         Ok(Json(Receipt {
             task_id: task.id,
             project: task.project_id,
-            status: "queued".to_string(),
+            status,
         }))
     }
 
@@ -352,6 +416,87 @@ impl FactoryServer {
             status: "withdrawn".to_string(),
         }))
     }
+
+    #[tool(description = "Retry a failed task on its branch while keeping downstream tasks blocked")]
+    async fn retry_task(
+        &self,
+        Parameters(args): Parameters<TaskIdArgs>,
+    ) -> Result<Json<Receipt>, ErrorData> {
+        let task = crate::lifecycle::retry(&self.store, &args.task_id)
+            .await
+            .map_err(to_error)?;
+        let status = display_state(&task);
+        Ok(Json(Receipt {
+            task_id: task.id,
+            project: task.project_id,
+            status,
+        }))
+    }
+
+    #[tool(description = "Insert a corrective task on the same branch before a failed task")]
+    async fn insert_fix(
+        &self,
+        Parameters(args): Parameters<InsertFixArgs>,
+    ) -> Result<Json<Receipt>, ErrorData> {
+        let task = crate::lifecycle::insert_fix(
+            &self.store,
+            &args.task_id,
+            &args.title,
+            &args.specification,
+        )
+        .await
+        .map_err(to_error)?;
+        let status = display_state(&task);
+        Ok(Json(Receipt {
+            task_id: task.id,
+            project: task.project_id,
+            status,
+        }))
+    }
+
+    #[tool(description = "Skip a failed task and release its direct successor")]
+    async fn skip_task(
+        &self,
+        Parameters(args): Parameters<TaskIdArgs>,
+    ) -> Result<Json<Receipt>, ErrorData> {
+        let task = crate::lifecycle::skip(&self.store, &args.task_id)
+            .await
+            .map_err(to_error)?;
+        let status = display_state(&task);
+        Ok(Json(Receipt {
+            task_id: task.id,
+            project: task.project_id,
+            status,
+        }))
+    }
+
+    #[tool(description = "Cancel all pending downstream tasks in the chain of a failed task")]
+    async fn cancel_remaining(
+        &self,
+        Parameters(args): Parameters<TaskIdArgs>,
+    ) -> Result<Json<CancelRemainingReceipt>, ErrorData> {
+        let task = self
+            .store
+            .get_task(&args.task_id)
+            .await
+            .map_err(to_error)?
+            .ok_or_else(|| {
+                ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    format!("unknown task '{}'", args.task_id),
+                    None,
+                )
+            })?;
+        let cancelled = crate::lifecycle::cancel_remaining(&self.store, &args.task_id)
+            .await
+            .map_err(to_error)?;
+        Ok(Json(CancelRemainingReceipt {
+            task_id: task.id,
+            project: task.project_id,
+            status: "cancelled".to_string(),
+            cancelled,
+        }))
+    }
 }
 
 // `Parameters` wrapper lives in rmcp::handler::server::wrapper.
@@ -362,7 +507,143 @@ impl rmcp::ServerHandler for FactoryServer {}
 
 /// Serve MCP over stdio until the client disconnects (R10).
 pub async fn serve(store: Store) -> anyhow::Result<()> {
-    let service = FactoryServer::new(store).serve(rmcp::transport::stdio()).await?;
+    let (stdin, stdout) = stdio();
+    let transport =
+        SerializedTransport::new(AsyncRwTransport::<RoleServer, _, _>::new(stdin, stdout));
+    let service = FactoryServer::new(store).serve(transport).await?;
     service.waiting().await?;
     Ok(())
+}
+
+struct GateState {
+    awaiting_response: bool,
+    pending: VecDeque<RxJsonRpcMessage<RoleServer>>,
+    eof: bool,
+}
+
+struct RequestGate {
+    state: Mutex<GateState>,
+    done: Notify,
+}
+
+impl RequestGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                awaiting_response: false,
+                pending: VecDeque::new(),
+                eof: false,
+            }),
+            done: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_awaiting(&self) -> bool {
+        self.lock().awaiting_response
+    }
+
+    fn is_eof(&self) -> bool {
+        self.lock().eof
+    }
+}
+
+/// Processes one inbound MCP request at a time in receive order while still
+/// passing notifications and responses through. Pipelined mutating requests
+/// (for example two `submit_task` calls) therefore commit in the order the
+/// client wrote them, keeping task ID allocation deterministic.
+struct SerializedTransport<T> {
+    inner: T,
+    gate: Arc<RequestGate>,
+}
+
+impl<T> SerializedTransport<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            gate: Arc::new(RequestGate::new()),
+        }
+    }
+}
+
+impl<T> Transport<RoleServer> for SerializedTransport<T>
+where
+    T: Transport<RoleServer>,
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let gate = self.gate.clone();
+        let releases_request = matches!(
+            &item,
+            rmcp::model::JsonRpcMessage::Response(_) | rmcp::model::JsonRpcMessage::Error(_)
+        );
+        let send = self.inner.send(item);
+        async move {
+            let result = send.await;
+            if releases_request {
+                gate.lock().awaiting_response = false;
+                gate.done.notify_one();
+            }
+            result
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        loop {
+            let must_wait = {
+                let mut state = self.gate.lock();
+                if !state.awaiting_response {
+                    if let Some(message) = state.pending.pop_front() {
+                        if matches!(&message, rmcp::model::JsonRpcMessage::Request(_)) {
+                            state.awaiting_response = true;
+                        }
+                        return Some(message);
+                    }
+                    if state.eof {
+                        return None;
+                    }
+                    false
+                } else {
+                    true
+                }
+            };
+            let incoming = if must_wait {
+                // A send that releases the gate also calls `notify_one`, so a
+                // permit is available even if the response landed before this
+                // future was polled.
+                let notified = self.gate.done.notified();
+                tokio::pin!(notified);
+                if !self.gate.is_awaiting() {
+                    continue;
+                }
+                tokio::select! {
+                    _ = &mut notified => continue,
+                    message = self.inner.receive(), if !self.gate.is_eof() => message,
+                }
+            } else {
+                self.inner.receive().await
+            };
+            match incoming {
+                None => self.gate.lock().eof = true,
+                Some(request @ rmcp::model::JsonRpcMessage::Request(_)) => {
+                    self.gate.lock().pending.push_back(request);
+                }
+                // Notifications and responses are delivered immediately; they
+                // never wait behind the active request.
+                Some(other) => return Some(other),
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
 }

@@ -29,11 +29,29 @@ Claude-style shape — check your client's MCP configuration docs.)
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
 | `list_projects` | — | Registered repositories |
-| `submit_task` | `project`, `title`, `specification` | Queue a task; returns `{task_id, project, status}` |
-| `list_tasks` | `project?` | Inbox with current states and attempt counts |
-| `get_task` | `task_id` | Full detail incl. validation, attempts, sessions and events |
+| `submit_task` | `project`, `title`, `specification`, `follow_up_to?`, `position?` | Queue a standalone task or a follow-up (`append` default, or `next`); returns `{task_id, project, status}` |
+| `list_tasks` | `project?` | Inbox with current states, attempt counts, `depends_on` and `follow_ups` |
+| `get_task` | `task_id` | Full detail incl. dependencies, validation, attempts, sessions and events |
 | `get_task_logs` | `task_id`, `after_seq?`, `attempt?`, `category?`, `limit?`, `include_thinking?` | Structured task logs with sequence pagination, filters and explicit thinking access |
-| `remove_task` | `task_id` | Withdraw a queued task |
+| `remove_task` | `task_id` | Withdraw a queued or blocked task |
+| `retry_task` | `task_id` | Retry a failed task on its branch while keeping downstream tasks blocked |
+| `insert_fix` | `task_id`, `title`, `specification` | Insert a corrective task on the same branch before a failed task |
+| `skip_task` | `task_id` | Explicitly bypass a failed task and release its direct successor |
+| `cancel_remaining` | `task_id` | Cancel all pending downstream tasks in the failed task's chain |
+
+Follow-up tasks form one linear execution chain per repository branch.
+`follow_up_to` references any task in the chain; pending follow-ups are
+blocked until their predecessor completes successfully, then release
+automatically. Follow-ups reuse the chain branch from its latest commit and
+start in a fresh agent context with preceding task summaries and references.
+`append` adds after the current chain tail; `next` inserts immediately after
+a running task (or before the pending portion when nothing runs) without
+interrupting a running task. Task detail and listings expose direct
+dependencies as `depends_on` and `follow_ups`. Failed tasks pause automatic
+progression; retry, insert fix, skip, and cancel remaining preserve failure
+history and existing commits. A failed task's `skip` or a corrective task's
+completion releases further execution only through those explicit recovery
+actions.
 
 `get_task_logs` returns `{task_id, events, next_seq, has_more}`. Pass
 `next_seq` as `after_seq` to continue incrementally, or page from `0` with

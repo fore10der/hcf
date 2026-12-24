@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::config::ProjectConfig;
 use crate::error::{FactoryError, Result};
 use crate::git::Git;
-use crate::storage::{NewTask, Store, TaskRecord};
+use crate::storage::{Store, TaskRecord};
 
 /// Project management: registration and submission entry points shared by
 /// CLI and MCP (R7-R9, R15-R16).
@@ -114,14 +114,47 @@ impl<'a> Projects<'a> {
         if specification.trim().is_empty() {
             return Err(FactoryError::user("specification must not be empty"));
         }
-        let id = self.store.next_task_id().await?;
         self.store
-            .insert_task(&NewTask {
-                id,
-                project_id: project_id.to_string(),
-                title,
-                specification: specification.to_string(),
-            })
+            .insert_standalone(project_id, &title, specification)
+            .await
+    }
+
+    /// Submit a follow-up task into the linear dependency chain of
+    /// `follow_up_to`. Position is `append` (default) or `next`.
+    pub async fn submit_follow_up(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        follow_up_to: &str,
+        position: Option<&str>,
+    ) -> Result<TaskRecord> {
+        let position = match position {
+            None => crate::storage::InsertPosition::Append,
+            Some(p) => crate::storage::InsertPosition::parse(p)?,
+        };
+        if self.store.get_project(project_id).await?.is_none() {
+            let projects = self.store.list_projects().await?;
+            return Err(FactoryError::UnknownProject {
+                name: project_id.to_string(),
+                available: projects.into_iter().map(|p| p.id).collect(),
+            });
+        }
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Err(FactoryError::user("task title must not be empty"));
+        }
+        if specification.trim().is_empty() {
+            return Err(FactoryError::user("specification must not be empty"));
+        }
+        self.store
+            .submit_follow_up(
+                project_id,
+                &title,
+                specification,
+                follow_up_to,
+                position,
+            )
             .await
     }
 }

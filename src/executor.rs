@@ -73,6 +73,17 @@ pub fn build_executor_prompt(specification: &str, has_validation: bool) -> Strin
     with_ownership_rules(specification, has_validation)
 }
 
+/// Build the complete initial executor prompt for a follow-up task that
+/// starts in a fresh agent context and receives preceding task summaries.
+pub fn build_follow_up_prompt(
+    specification: &str,
+    has_validation: bool,
+    preceding_context: &str,
+) -> String {
+    let body = format!("{specification}\n\n{preceding_context}");
+    with_ownership_rules(&body, has_validation)
+}
+
 fn with_ownership_rules(body: &str, has_validation: bool) -> String {
     let mut prompt = GIT_OWNERSHIP_RULES.to_owned();
     if has_validation {

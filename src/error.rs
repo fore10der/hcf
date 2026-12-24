@@ -28,7 +28,7 @@ pub enum FactoryError {
     #[error("unsupported operation '{name}'; supported operations: {}", supported.join(", "))]
     UnsupportedOperation { name: String, supported: Vec<String> },
 
-    #[error("cannot withdraw task {task} in state {state}: withdrawal is only allowed while queued")]
+    #[error("cannot withdraw task {task} in state {state}: withdrawal is only allowed while queued or blocked")]
     WithdrawRejected { task: String, state: String },
 
     #[error("invalid configuration in {path}: {message}")]

@@ -121,6 +121,85 @@ pub async fn retry(store: &Store, id: &str) -> Result<TaskRecord> {
     Ok(record)
 }
 
+/// Skip a failed task: explicitly bypass its failure and release its direct
+/// successor while keeping the failure attempts and events intact.
+pub async fn skip(store: &Store, id: &str) -> Result<TaskRecord> {
+    let _lock = TaskLock::acquire(id).await?;
+    let task = store
+        .get_task(id)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+    let record = match store.skip_failed_task(id, Some("skipped by owner")).await {
+        Ok(record) => record,
+        Err(e) => {
+            alert_failure(store.clone(), &task, "skip", &e).await;
+            return Err(e);
+        }
+    };
+    log_transition(id, "skipped", "failed -> skipped")?;
+    Ok(record)
+}
+
+/// Cancel all pending downstream tasks in the chain of `id`. Running tasks
+/// are never interrupted and completed history is preserved.
+pub async fn cancel_remaining(store: &Store, id: &str) -> Result<Vec<String>> {
+    let _lock = TaskLock::acquire(id).await?;
+    let task = store
+        .get_task(id)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+    let cancelled = match store.cancel_downstream_tasks(id).await {
+        Ok(cancelled) => cancelled,
+        Err(e) => {
+            alert_failure(store.clone(), &task, "cancel_remaining", &e).await;
+            return Err(e);
+        }
+    };
+    for cid in &cancelled {
+        log_transition(cid, "cancelled", &format!("cancelled downstream of {}", task.id))?;
+    }
+    Ok(cancelled)
+}
+
+/// Insert a corrective task on the same branch immediately before a failed
+/// task. The corrective task runs while the failed task stays failed; once
+/// it succeeds, the failed task may be retried without releasing downstream
+/// tasks early.
+pub async fn insert_fix(
+    store: &Store,
+    failed_id: &str,
+    title: &str,
+    specification: &str,
+) -> Result<TaskRecord> {
+    let task = store
+        .get_task(failed_id)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(failed_id.to_string()))?;
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err(FactoryError::user("task title must not be empty"));
+    }
+    if specification.trim().is_empty() {
+        return Err(FactoryError::user("specification must not be empty"));
+    }
+    let record = match store
+        .insert_corrective_task(failed_id, &title, specification)
+        .await
+    {
+        Ok(record) => record,
+        Err(e) => {
+            alert_failure(store.clone(), &task, "insert_fix", &e).await;
+            return Err(e);
+        }
+    };
+    log_transition(
+        failed_id,
+        "corrective_inserted",
+        &format!("corrective task {} on branch {}", record.id, record.branch.as_deref().unwrap_or("(inherited)")),
+    )?;
+    Ok(record)
+}
+
 /// Discard a task after explicit confirmation: stop active execution,
 /// remove the task worktree (dirty changes included) and branch, then
 /// transactionally delete notifications, events and the task itself.
@@ -133,6 +212,20 @@ pub async fn discard(store: &Store, id: &str) -> Result<TaskRecord> {
         .await?
         .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
     let from = task.state;
+    // Chain tasks share a retained branch and predecessor/successor links;
+    // discarding one would delete the branch required by follow-ups or dangle
+    // the chain. Standalone tasks keep the existing discard behavior.
+    if let Some(pred) = task.depends_on.as_deref() {
+        return Err(FactoryError::user(format!(
+            "cannot discard task {id}: it is a follow-up of {pred}; branches and dependency chains are retained for follow-ups"
+        )));
+    }
+    if !task.follow_ups.is_empty() {
+        return Err(FactoryError::user(format!(
+            "cannot discard task {id}: it has follow-up task(s) {}; branches and dependency chains are retained for follow-ups",
+            task.follow_ups.join(", ")
+        )));
+    }
     if from == TaskState::Discarding {
         return Err(FactoryError::TaskActionRejected {
             action: "discard".to_string(),

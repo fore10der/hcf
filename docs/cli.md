@@ -35,16 +35,18 @@ outcome, submitted_at.
 
 ### `factory show <task> [--json]`
 
-Full detail: specification, state, terminal outcome, attempt count/max,
-persistent session identifier, timestamps, failure stage/detail, branch and
-commit refs, validation verdict/results (or `SKIPPED`), per-attempt history
-with individual executor results and validation verdicts, executor output
-tail, and workspace path.
+Full detail: specification, state, terminal outcome, direct dependency
+`depends_on` and `follow_ups`, attempt count/max, persistent session
+identifier, timestamps, failure stage/detail, branch and commit refs,
+validation verdict/results (or `SKIPPED`), per-attempt history with
+individual executor results and validation verdicts, executor output tail,
+and workspace path.
 
 ### `factory remove <task>`
 
-Withdraw a **queued** task. Running tasks are never interrupted; withdrawing
-a running or finished task exits 2.
+Withdraw a **queued** or **blocked** task. Running tasks are never
+interrupted; withdrawing a running or finished task exits 2. Withdrawing a
+predecessor does not release its blocked follow-ups.
 
 ### `factory task pause <task>`
 
@@ -72,7 +74,27 @@ workspace recovery reuses the dirty worktree when present, recreates it
 from the branch when only the branch remains, or initializes normally when
 the failure preceded workspace creation. The first prompt tells the executor
 that the previous run stopped and asks it to review any uncommitted changes
-and untracked files before editing. Any other state exits 2.
+and untracked files before editing. For a follow-up, retry requires its
+predecessor to have completed successfully or been skipped, and downstream
+tasks stay blocked until the retried task succeeds. Any other state exits 2.
+
+### `factory task skip <task>`
+
+Explicitly bypass a **failed** task and release its direct successor while
+keeping the failure attempts/events and existing commits. Any other state
+exits 2.
+
+### `factory task insert-fix <task> <file> [--title TITLE]`
+
+Insert a corrective task on the same inherited branch immediately before a
+**failed** task. The corrective task is executable despite the original
+failure; its success does not release the failed task's downstream tasks
+until the failed task is retried or skipped.
+
+### `factory task cancel-remaining <task>`
+
+Cancel all pending downstream tasks (`blocked`, `queued`, or `paused`) in the
+chain of `<task>`, preserving completed history and any running task.
 
 ### `factory task discard <task>`
 
@@ -80,10 +102,12 @@ Discard a task after an interactive `Confirm discard? [y/N]: ` prompt
 (only `y`/`yes` confirms; Enter, `n`, Ctrl-C and EOF cancel with exit 0
 and no state change). Confirmed discards stop active execution, remove
 the task worktree (dirty changes included) and branch, then delete the
-task with its events and notifications in one transaction. Discard never
+task with its events and notifications in one transaction. Tasks in a
+dependency chain (having a predecessor or follow-ups) cannot be discarded
+because their branch and links are retained for follow-ups. Discard never
 sends Telegram notifications.
 
-All four transitions are appended to the durable local log
+Recovery transitions are appended to the durable local log
 `$FACTORY_HOME/logs/lifecycle.log`. Pause, resume and retry enqueue
 Telegram success notifications (subject to the configured event list) and
 best-effort `*_failed` alerts; discard logs locally only.

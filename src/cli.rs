@@ -37,6 +37,26 @@ pub enum TaskAction {
         /// Task identifier, e.g. TASK-042
         task: String,
     },
+    /// Skip a failed task and release its direct successor
+    Skip {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+    /// Cancel all pending downstream tasks in the chain of a failed task
+    CancelRemaining {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+    },
+    /// Insert a corrective task on the same branch before a failed task
+    InsertFix {
+        /// Failed task identifier, e.g. TASK-042
+        task: String,
+        /// Path to the Markdown specification for the corrective task
+        file: PathBuf,
+        /// Corrective task title (defaults to the first Markdown heading or file stem)
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 #[derive(Parser)]
@@ -130,7 +150,7 @@ pub enum Commands {
     },
     /// Run the MCP server over stdio
     Mcp,
-    /// Manage the task lifecycle: pause, resume, retry, discard
+    /// Manage the task lifecycle: pause, resume, retry, skip, insert-fix, cancel-remaining, discard
     Task {
         #[command(subcommand)]
         action: TaskAction,
@@ -224,6 +244,11 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
             TaskAction::Resume { task } => cmd_task_resume(&task).await,
             TaskAction::Retry { task } => cmd_task_retry(&task).await,
             TaskAction::Discard { task } => cmd_task_discard(&task).await,
+            TaskAction::Skip { task } => cmd_task_skip(&task).await,
+            TaskAction::CancelRemaining { task } => cmd_task_cancel_remaining(&task).await,
+            TaskAction::InsertFix { task, file, title } => {
+                cmd_task_insert_fix(&task, file, title).await
+            }
         },
         Commands::Service { action } => cmd_service(action),
         Commands::Secrets { action } => cmd_secrets(action),
@@ -348,6 +373,8 @@ async fn cmd_list(project: Option<String>, json: bool) -> Result<std::process::E
                     "submitted_at": t.submitted_at,
                     "attempts_used": t.attempts_used,
                     "max_attempts": t.max_attempts,
+                    "depends_on": t.depends_on,
+                    "follow_ups": t.follow_ups,
                 })
             })
             .collect();
@@ -390,6 +417,8 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "attempts_used": t.attempts_used,
             "max_attempts": t.max_attempts,
             "session_id": t.session_id,
+            "depends_on": t.depends_on,
+            "follow_ups": t.follow_ups,
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
             "executor_output_tail": t.executor_output_tail,
             "attempts": attempts,
@@ -404,6 +433,12 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
     println!("state:       {}", display_state(&t));
     if let Some(o) = &t.outcome {
         println!("outcome:     {o}");
+    }
+    if let Some(dep) = &t.depends_on {
+        println!("depends on:  {dep}");
+    }
+    if !t.follow_ups.is_empty() {
+        println!("follow-ups:  {}", t.follow_ups.join(", "));
     }
     if let Some(max) = t.max_attempts {
         println!("attempts:    {}/{}", t.attempts_used, max);
@@ -857,6 +892,51 @@ async fn cmd_task_discard(task: &str) -> Result<std::process::ExitCode> {
     }
     let t = crate::lifecycle::discard(&store, task).await?;
     println!("task {} discarded (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+async fn cmd_task_skip(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let t = crate::lifecycle::skip(&store, task).await?;
+    println!("task {} skipped (project {})", t.id, t.project_id);
+    Ok(exit_ok())
+}
+
+async fn cmd_task_cancel_remaining(task: &str) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let cancelled = crate::lifecycle::cancel_remaining(&store, task).await?;
+    if cancelled.is_empty() {
+        println!("task {} has no pending downstream tasks", task);
+    } else {
+        println!(
+            "task {} remaining tasks cancelled: {}",
+            task,
+            cancelled.join(", ")
+        );
+    }
+    Ok(exit_ok())
+}
+
+async fn cmd_task_insert_fix(
+    task: &str,
+    file: PathBuf,
+    title: Option<String>,
+) -> Result<std::process::ExitCode> {
+    let specification = std::fs::read_to_string(&file).map_err(|e| {
+        FactoryError::user(format!("cannot read specification {}: {e}", file.display()))
+    })?;
+    let title = title.unwrap_or_else(|| derive_title(&specification, &file));
+    let store = open_store().await?;
+    let t = crate::lifecycle::insert_fix(&store, task, &title, &specification).await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "task_id": t.id,
+            "project": t.project_id,
+            "status": display_state(&t),
+            "depends_on": t.depends_on,
+        })
+    );
     Ok(exit_ok())
 }
 

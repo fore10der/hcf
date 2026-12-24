@@ -396,6 +396,52 @@ impl Git {
         self.run(Some(repo), &["worktree", "list", "--porcelain"]).await
     }
 
+    /// Registered worktree paths currently holding `branch` checked out.
+    pub async fn worktrees_on_branch(&self, repo: &Path, branch: &str) -> Result<Vec<PathBuf>> {
+        let out = self.list_worktrees(repo).await?;
+        let target = format!("branch refs/heads/{branch}");
+        let mut result = Vec::new();
+        let mut path: Option<PathBuf> = None;
+        let mut matched = false;
+        for line in out.lines().chain(std::iter::once("")) {
+            if line.trim().is_empty() {
+                if matched {
+                    if let Some(path) = path.take() {
+                        result.push(path);
+                    }
+                }
+                path = None;
+                matched = false;
+            } else if let Some(rest) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(rest.trim()));
+            } else if line.trim() == target {
+                matched = true;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Detach a worktree from its branch without touching its working files,
+    /// freeing the branch for the next task in the same chain.
+    pub async fn detach_worktree(&self, worktree: &Path, lock: &TaskLock) -> Result<()> {
+        self.run_shared_locked(lock, Some(worktree), &["checkout", "--detach", "HEAD"])
+            .await?;
+        Ok(())
+    }
+
+    /// Attach a detached worktree back to its branch, fast-forwarding to the
+    /// branch's latest commit while preserving non-conflicting local changes.
+    pub async fn checkout_branch(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        lock: &TaskLock,
+    ) -> Result<()> {
+        self.run_shared_locked(lock, Some(worktree), &["checkout", branch])
+            .await?;
+        Ok(())
+    }
+
     /// True when the worktree has tracked changes, staged changes or new
     /// files (i.e. an implementation exists). Empty implementations must not
     /// produce commits (R32).

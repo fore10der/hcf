@@ -47,6 +47,28 @@ pub struct NewTask {
     pub specification: String,
 }
 
+/// Insertion position for a follow-up task in a linear dependency chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition {
+    /// Add after the current chain tail (default).
+    Append,
+    /// Insert immediately after the running task, or before the pending
+    /// portion when no task is running.
+    Next,
+}
+
+impl InsertPosition {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "append" => Ok(InsertPosition::Append),
+            "next" => Ok(InsertPosition::Next),
+            other => Err(FactoryError::user(format!(
+                "unsupported position '{other}'; expected 'append' or 'next'"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
     pub id: String,
@@ -74,6 +96,13 @@ pub struct TaskRecord {
     /// Monotonic claim generation identifying the execution that currently
     /// owns this task row (stale finalization protection, R8).
     pub claim_generation: i64,
+    /// Direct predecessor in the linear dependency chain, when any.
+    pub depends_on: Option<String>,
+    /// Direct successor IDs in the dependency chain (empty or one element).
+    pub follow_ups: Vec<String>,
+    /// True when this task must execute on an inherited chain branch and may
+    /// never create a replacement branch from the project base branch.
+    pub branch_inherited: bool,
 }
 
 /// Outcome of an ownership-checked finalization.
@@ -271,7 +300,22 @@ const MIGRATION_V5: &str = r#"
 ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
 "#;
 
-const SCHEMA_VERSION: i64 = 5;
+const MIGRATION_V6: &str = r#"
+ALTER TABLE tasks ADD COLUMN depends_on TEXT;
+ALTER TABLE tasks ADD COLUMN branch_inherited INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_depends_on
+    ON tasks(depends_on) WHERE depends_on IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_branch
+    ON tasks(project_id, branch);
+"#;
+
+const SCHEMA_VERSION: i64 = 6;
+
+/// Every column needed to construct a [`TaskRecord`].
+const TASK_COLUMNS: &str = "id, project_id, title, specification, state, submitted_at, started_at, \
+finished_at, outcome, failure_stage, failure_detail, branch, commit_ref, workspace_path, \
+validation_json, executor_output_tail, attempts_used, max_attempts, session_id, \
+claim_generation, depends_on, branch_inherited";
 
 /// Complete the result-state -> Terminal transition inside an open
 /// transaction, inserting the terminal event at most once for the current
@@ -326,6 +370,156 @@ async fn terminalize_result(
         .await?;
     }
     Ok(())
+}
+
+/// True when a predecessor's dependency is satisfied: it completed
+/// successfully or was explicitly skipped through recovery.
+fn is_satisfied(t: &TaskRecord) -> bool {
+    matches!(display_state(t).as_str(), "completed" | "skipped")
+}
+
+/// True when the task ended in failure and is eligible for retry/insert-fix/
+/// skip recovery actions.
+fn is_failed_task(t: &TaskRecord) -> bool {
+    t.state == TaskState::Failed
+        || (t.state == TaskState::Terminal
+            && matches!(
+                t.outcome.as_deref(),
+                Some("failed")
+                    | Some("interrupted")
+                    | Some("EXHAUSTED")
+                    | Some("ERROR")
+                    | Some("exhausted")
+                    | Some("error")
+            ))
+}
+
+async fn load_task_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+) -> Result<Option<TaskRecord>> {
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
+    let row = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.map(TaskRow::into_record))
+}
+
+/// Load the full linear chain containing `task_id` in root-to-tail order and
+/// the index of `task_id` inside it. Rejects cycles and missing links.
+async fn load_chain_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: &str,
+) -> Result<(Vec<TaskRecord>, usize)> {
+    let target = load_task_tx(tx, task_id)
+        .await?
+        .ok_or_else(|| FactoryError::UnknownTask(task_id.to_string()))?;
+    let mut before: Vec<TaskRecord> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(target.id.clone());
+    let mut cursor = target.depends_on.clone();
+    while let Some(pred_id) = cursor {
+        if !seen.insert(pred_id.clone()) {
+            return Err(FactoryError::user(format!(
+                "cyclic dependency chain detected at task '{pred_id}'"
+            )));
+        }
+        let pred = load_task_tx(tx, &pred_id).await?.ok_or_else(|| {
+            FactoryError::user(format!(
+                "dependency chain is inconsistent: task '{}' references missing predecessor '{pred_id}'",
+                task_id
+            ))
+        })?;
+        cursor = pred.depends_on.clone();
+        before.push(pred);
+    }
+    before.reverse();
+    let index = before.len();
+    let mut chain = before;
+    chain.push(target);
+    let mut current_id = chain[index].id.clone();
+    loop {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE depends_on = ?");
+        let next = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+            .bind(&current_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let Some(next) = next else { break };
+        let next = next.into_record();
+        if !seen.insert(next.id.clone()) {
+            return Err(FactoryError::user(format!(
+                "cyclic dependency chain detected at task '{}'",
+                next.id
+            )));
+        }
+        current_id = next.id.clone();
+        chain.push(next);
+    }
+    Ok((chain, index))
+}
+
+/// Resolve the shared branch of a chain. All persisted branch values must
+/// agree; otherwise the chain is inconsistent and must not execute.
+fn resolve_chain_branch(chain: &[TaskRecord]) -> Result<String> {
+    let root = &chain[0];
+    let mut resolved: Option<String> = None;
+    for task in chain {
+        if let Some(branch) = task.branch.as_deref() {
+            match &resolved {
+                Some(existing) if existing != branch => {
+                    return Err(FactoryError::user(format!(
+                        "inconsistent branch metadata in dependency chain: '{}' vs '{}'",
+                        existing, branch
+                    )));
+                }
+                None => resolved = Some(branch.to_string()),
+                _ => {}
+            }
+        }
+    }
+    Ok(resolved.unwrap_or_else(|| crate::task::task_branch_name(&root.id, &root.title)))
+}
+
+async fn allocate_task_id_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<String> {
+    let max: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(CAST(substr(id, 6) AS INTEGER)), 0) FROM tasks WHERE id LIKE 'TASK-%'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(format!("TASK-{:03}", max + 1))
+}
+
+/// Promote the direct successor of `predecessor_id` from blocked to queued
+/// and record the release event. Returns the promoted task id, if any.
+async fn release_successor_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    predecessor_id: &str,
+    at: &str,
+    detail: &str,
+) -> Result<Option<String>> {
+    let successor: Option<String> =
+        sqlx::query_scalar("SELECT id FROM tasks WHERE depends_on = ?")
+            .bind(predecessor_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(successor) = successor else {
+        return Ok(None);
+    };
+    let promoted = sqlx::query("UPDATE tasks SET state = 'queued' WHERE id = ? AND state = 'blocked'")
+        .bind(&successor)
+        .execute(&mut **tx)
+        .await?;
+    if promoted.rows_affected() == 0 {
+        return Ok(None);
+    }
+    sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'dependency_released', ?)")
+        .bind(&successor)
+        .bind(at)
+        .bind(detail)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Some(successor))
 }
 
 impl Store {
@@ -459,6 +653,21 @@ impl Store {
             tracing::info!("migrated schema {version} -> 5");
             version = 5;
         }
+        if version < 6 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V6.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(6_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 6");
+            version = 6;
+        }
         let _ = version;
         Ok(())
     }
@@ -591,6 +800,9 @@ impl Store {
             max_attempts: None,
             session_id: None,
             claim_generation: 0,
+            depends_on: None,
+            follow_ups: Vec::new(),
+            branch_inherited: false,
         })
     }
 
@@ -606,17 +818,27 @@ impl Store {
     }
 
     pub async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>> {
-        let row = sqlx::query_as::<_, TaskRow>(
-            "SELECT id, project_id, title, specification, state, submitted_at, started_at,
-                    finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id, claim_generation
-             FROM tasks WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(TaskRow::into_record))
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
+        let row = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut record = row.into_record();
+        record.follow_ups = self.follow_ups_of(id).await?;
+        Ok(Some(record))
+    }
+
+    /// Direct successor IDs of a task in its linear dependency chain.
+    pub async fn follow_ups_of(&self, id: &str) -> Result<Vec<String>> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE depends_on = ? ORDER BY submitted_at, id")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
     }
 
     /// Withdraw a queued task; rejects any other current state (R18).
@@ -625,7 +847,7 @@ impl Store {
             .get_task(id)
             .await?
             .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
-        if task.state != TaskState::Queued {
+        if !matches!(task.state, TaskState::Queued | TaskState::Blocked) {
             return Err(FactoryError::WithdrawRejected {
                 task: id.to_string(),
                 state: task.state.as_str().to_string(),
@@ -640,28 +862,389 @@ impl Store {
 
     pub async fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<TaskRecord>> {
         let rows = if let Some(pid) = project_id {
-            sqlx::query_as::<_, TaskRow>(
-                "SELECT id, project_id, title, specification, state, submitted_at, started_at,
-                        finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                        workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id, claim_generation
-                 FROM tasks WHERE project_id = ? ORDER BY submitted_at, id",
-            )
-            .bind(pid)
-            .fetch_all(&self.pool)
-            .await?
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = ? ORDER BY submitted_at, id"
+            );
+            sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?
         } else {
-            sqlx::query_as::<_, TaskRow>(
-                "SELECT id, project_id, title, specification, state, submitted_at, started_at,
-                        finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                        workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id, claim_generation
-                 FROM tasks ORDER BY submitted_at, id",
-            )
-            .fetch_all(&self.pool)
-            .await?
+            let sql = format!("SELECT {TASK_COLUMNS} FROM tasks ORDER BY submitted_at, id");
+            sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&self.pool)
+                .await?
         };
-        Ok(rows.into_iter().map(TaskRow::into_record).collect())
+        let links: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, depends_on FROM tasks")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut successors: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (id, depends_on) in links {
+            if let Some(pred) = depends_on {
+                successors.entry(pred).or_default().push(id);
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(TaskRow::into_record)
+            .map(|mut t| {
+                t.follow_ups = successors.remove(&t.id).unwrap_or_default();
+                t
+            })
+            .collect())
+    }
+
+    /// Atomically allocate an id, persist a standalone task and its
+    /// initial event.
+    pub async fn insert_standalone(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+    ) -> Result<TaskRecord> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let id = allocate_task_id_tx(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO tasks
+                (id, project_id, title, specification, state, submitted_at)
+             VALUES (?, ?, ?, ?, 'queued', ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(title)
+        .bind(specification)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
+            .bind(&id)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.get_task(&id)
+            .await?
+            .ok_or_else(|| FactoryError::user(format!("inserted task '{id}' disappeared")))
+    }
+
+    /// Atomically submit a follow-up task into the linear chain of
+    /// `follow_up_to`, preserving chain consistency under concurrent
+    /// submissions (BEGIN IMMEDIATE serializes chain mutations).
+    pub async fn submit_follow_up(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        follow_up_to: &str,
+        position: InsertPosition,
+    ) -> Result<TaskRecord> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (chain, referenced) = load_chain_tx(&mut tx, follow_up_to).await?;
+        if chain[referenced].project_id != project_id {
+            return Err(FactoryError::user(format!(
+                "task '{follow_up_to}' belongs to project '{}', not '{project_id}'",
+                chain[referenced].project_id
+            )));
+        }
+        let branch = resolve_chain_branch(&chain)?;
+        let (anchor, successor) = match position {
+            InsertPosition::Append => (chain.last().cloned(), None),
+            InsertPosition::Next => {
+                if let Some(running) = chain
+                    .iter()
+                    .position(|t| matches!(t.state, TaskState::Running | TaskState::Validating))
+                {
+                    (Some(chain[running].clone()), chain.get(running + 1).cloned())
+                } else if let Some(pending) = chain.iter().position(|t| {
+                    matches!(
+                        t.state,
+                        TaskState::Blocked | TaskState::Queued | TaskState::Paused
+                    )
+                }) {
+                    let anchor = if pending == 0 {
+                        None
+                    } else {
+                        Some(chain[pending - 1].clone())
+                    };
+                    (anchor, Some(chain[pending].clone()))
+                } else {
+                    (chain.last().cloned(), None)
+                }
+            }
+        };
+        let ready = match &anchor {
+            None => true,
+            Some(pred) => is_satisfied(pred),
+        };
+        let state = if ready {
+            TaskState::Queued
+        } else {
+            TaskState::Blocked
+        };
+        let id = allocate_task_id_tx(&mut tx).await?;
+        if let Some(successor) = &successor {
+            // Detach before insert so the unique predecessor index never
+            // observes two successors pointing at the same anchor.
+            sqlx::query("UPDATE tasks SET depends_on = NULL WHERE id = ?")
+                .bind(&successor.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO tasks
+                (id, project_id, title, specification, state, submitted_at,
+                 branch, depends_on, branch_inherited)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(title)
+        .bind(specification)
+        .bind(state.as_str())
+        .bind(&at)
+        .bind(&branch)
+        .bind(anchor.as_ref().map(|a| a.id.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
+            .bind(&id)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(successor) = &successor {
+            sqlx::query(
+                "UPDATE tasks
+                 SET depends_on = ?,
+                     state = CASE WHEN state = 'queued' THEN 'blocked' ELSE state END
+                 WHERE id = ?",
+            )
+            .bind(&id)
+            .bind(&successor.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO task_events (task_id, at, kind, detail)
+                 VALUES (?, ?, 'dependency_updated', ?)",
+            )
+            .bind(&successor.id)
+            .bind(&at)
+            .bind(format!(
+                "predecessor changed from {} to {id}",
+                successor.depends_on.as_deref().unwrap_or("none")
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_task(&id)
+            .await?
+            .ok_or_else(|| FactoryError::user(format!("inserted task '{id}' disappeared")))
+    }
+
+    /// Insert a corrective task on the same inherited branch immediately
+    /// before a failed task. The corrective task is executable while the
+    /// original failure remains unresolved; the failed task keeps its state
+    /// and history until explicitly retried or skipped.
+    pub async fn insert_corrective_task(
+        &self,
+        failed_id: &str,
+        title: &str,
+        specification: &str,
+    ) -> Result<TaskRecord> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (chain, index) = load_chain_tx(&mut tx, failed_id).await?;
+        let failed = &chain[index];
+        if !is_failed_task(failed) {
+            return Err(FactoryError::TaskActionRejected {
+                action: "insert fix".to_string(),
+                task: failed_id.to_string(),
+                state: display_state(failed),
+                reason: "only failed tasks can receive a corrective task".to_string(),
+            });
+        }
+        let branch = resolve_chain_branch(&chain)?;
+        let predecessor = if index > 0 {
+            Some(chain[index - 1].clone())
+        } else {
+            None
+        };
+        let ready = match &predecessor {
+            None => true,
+            Some(pred) => is_satisfied(pred),
+        };
+        let state = if ready {
+            TaskState::Queued
+        } else {
+            TaskState::Blocked
+        };
+        let id = allocate_task_id_tx(&mut tx).await?;
+        sqlx::query("UPDATE tasks SET depends_on = NULL WHERE id = ?")
+            .bind(failed_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO tasks
+                (id, project_id, title, specification, state, submitted_at,
+                 branch, depends_on, branch_inherited)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        )
+        .bind(&id)
+        .bind(&failed.project_id)
+        .bind(title)
+        .bind(specification)
+        .bind(state.as_str())
+        .bind(&at)
+        .bind(&branch)
+        .bind(predecessor.as_ref().map(|p| p.id.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
+            .bind(&id)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE tasks SET depends_on = ? WHERE id = ?")
+            .bind(&id)
+            .bind(failed_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail)
+             VALUES (?, ?, 'corrective_task_inserted', ?)",
+        )
+        .bind(failed_id)
+        .bind(&at)
+        .bind(format!("task {id} inserted before this failed task"))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_task(&id)
+            .await?
+            .ok_or_else(|| FactoryError::user(format!("inserted task '{id}' disappeared")))
+    }
+
+    /// Explicitly skip a failed task and release its direct successor.
+    /// Failure attempts and events remain intact.
+    pub async fn skip_failed_task(&self, id: &str, detail: Option<&str>) -> Result<TaskRecord> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task = load_task_tx(&mut tx, id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+        if !is_failed_task(&task) {
+            return Err(FactoryError::TaskActionRejected {
+                action: "skip".to_string(),
+                task: id.to_string(),
+                state: display_state(&task),
+                reason: "only failed tasks can be skipped".to_string(),
+            });
+        }
+        sqlx::query(
+            "UPDATE tasks SET state = 'terminal', outcome = 'skipped'
+             WHERE id = ? AND state IN ('failed', 'terminal')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO task_events (task_id, at, kind, detail)
+             VALUES (?, ?, 'recovery_skipped', ?)",
+        )
+        .bind(id)
+        .bind(&at)
+        .bind(detail.unwrap_or("failed task explicitly skipped"))
+        .execute(&mut *tx)
+        .await?;
+        release_successor_tx(
+            &mut tx,
+            id,
+            &at,
+            &format!("predecessor {id} explicitly skipped"),
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_task(id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))
+    }
+
+    /// Cancel all pending downstream tasks in the failed task's chain.
+    /// Running tasks are never interrupted and completed history is kept.
+    pub async fn cancel_downstream_tasks(&self, id: &str) -> Result<Vec<String>> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task = load_task_tx(&mut tx, id)
+            .await?
+            .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
+        let mut cancelled = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(task.id.clone());
+        let mut cursor: Option<String> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE depends_on = ?")
+                .bind(&task.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        while let Some(next_id) = cursor {
+            if !seen.insert(next_id.clone()) {
+                break;
+            }
+            let next = load_task_tx(&mut tx, &next_id).await?.ok_or_else(|| {
+                FactoryError::user(format!(
+                    "dependency chain is inconsistent: missing task '{next_id}'"
+                ))
+            })?;
+            cursor = sqlx::query_scalar("SELECT id FROM tasks WHERE depends_on = ?")
+                .bind(&next_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if !matches!(
+                next.state,
+                TaskState::Blocked | TaskState::Queued | TaskState::Paused
+            ) {
+                continue;
+            }
+            let updated = sqlx::query(
+                "UPDATE tasks SET state = 'terminal', outcome = 'cancelled', finished_at = ?
+                 WHERE id = ? AND state IN ('blocked', 'queued', 'paused')",
+            )
+            .bind(&at)
+            .bind(&next_id)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() > 0 {
+                sqlx::query(
+                    "INSERT INTO task_events (task_id, at, kind, detail)
+                     VALUES (?, ?, 'recovery_cancelled', ?)",
+                )
+                .bind(&next_id)
+                .bind(&at)
+                .bind(format!(
+                    "pending downstream task cancelled from '{}'",
+                    task.id
+                ))
+                .execute(&mut *tx)
+                .await?;
+                cancelled.push(next_id);
+            }
+        }
+        if !cancelled.is_empty() {
+            sqlx::query(
+                "INSERT INTO task_events (task_id, at, kind, detail)
+                 VALUES (?, ?, 'remaining_cancelled', ?)",
+            )
+            .bind(&task.id)
+            .bind(&at)
+            .bind(cancelled.join(", "))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(cancelled)
     }
 
     /// Atomically claim the oldest eligible queued task (R20/R21/R32).
@@ -676,15 +1259,42 @@ impl Store {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query_as::<_, TaskRow>(
-            "SELECT id, project_id, title, specification, state, submitted_at, started_at,
-                    finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id, claim_generation
-             FROM tasks WHERE state = 'queued' ORDER BY submitted_at, id LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        // Eligibility is enforced atomically under BEGIN IMMEDIATE:
+        // - a blocked or queued follow-up runs only after its predecessor
+        //   completed successfully or was explicitly skipped;
+        // - at most one task per project branch may be running/validating,
+        //   so competing claimers can never execute two tasks on one branch.
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks t
+             WHERE t.state = 'queued'
+               AND (
+                   t.depends_on IS NULL
+                   OR EXISTS (
+                       SELECT 1 FROM tasks p
+                       WHERE p.id = t.depends_on
+                         AND (
+                             p.state = 'completed'
+                             OR p.outcome = 'SUCCEEDED'
+                             OR p.outcome = 'succeeded'
+                             OR p.outcome = 'skipped'
+                             OR p.outcome LIKE 'completed%'
+                         )
+                   )
+               )
+               AND (
+                   t.branch IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM tasks a
+                       WHERE a.project_id = t.project_id
+                         AND a.branch = t.branch
+                         AND a.state IN ('running', 'validating')
+                   )
+               )
+             ORDER BY t.submitted_at, t.id LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
@@ -900,24 +1510,14 @@ impl Store {
     /// validation and output tail) while preserving identity, specification,
     /// branch, commit and workspace refs.
     pub async fn retry_task(&self, id: &str, detail: Option<&str>) -> Result<TaskRecord> {
-        let task = self
-            .get_task(id)
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task = load_task_tx(&mut tx, id)
             .await?
             .ok_or_else(|| FactoryError::UnknownTask(id.to_string()))?;
         // Failed tasks rest at `terminal` with a recorded outcome (R17);
         // the raw `failed` state only exists transiently inside finish.
-        let failed = task.state == TaskState::Failed
-            || (task.state == TaskState::Terminal
-                && matches!(
-                    task.outcome.as_deref(),
-                    Some("failed")
-                        | Some("interrupted")
-                        | Some("EXHAUSTED")
-                        | Some("ERROR")
-                        | Some("exhausted")
-                        | Some("error")
-                ));
-        if !failed {
+        if !is_failed_task(&task) {
             return Err(FactoryError::TaskActionRejected {
                 action: "retry".to_string(),
                 task: id.to_string(),
@@ -925,9 +1525,25 @@ impl Store {
                 reason: "only failed tasks can be retried".to_string(),
             });
         }
+        if let Some(pred_id) = task.depends_on.as_deref() {
+            let pred = load_task_tx(&mut tx, pred_id).await?.ok_or_else(|| {
+                FactoryError::user(format!(
+                    "predecessor task '{pred_id}' is missing; refusing to retry task {id}"
+                ))
+            })?;
+            if !is_satisfied(&pred) {
+                return Err(FactoryError::TaskActionRejected {
+                    action: "retry".to_string(),
+                    task: id.to_string(),
+                    state: display_state(&task),
+                    reason: format!(
+                        "predecessor '{pred_id}' is {} and must complete or be skipped first",
+                        display_state(&pred)
+                    ),
+                });
+            }
+        }
         let from = task.state;
-        let at = now_iso();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query(
             "UPDATE tasks SET state = 'queued', outcome = NULL, failure_stage = NULL,
                     failure_detail = NULL, started_at = NULL, finished_at = NULL,
@@ -1163,7 +1779,9 @@ impl Store {
                 tx.commit().await?;
                 return Ok(FinalizationOutcome::Committed);
             }
-            if result == TaskState::Withdrawn && state != TaskState::Queued {
+            if result == TaskState::Withdrawn
+                && !matches!(state, TaskState::Queued | TaskState::Blocked)
+            {
                 tx.commit().await?;
                 tracing::info!(
                     "task {} {} skipped: state is {}",
@@ -1237,6 +1855,18 @@ impl Store {
         // cancellation can never strand a task in an intermediate result
         // state (R5).
         terminalize_result(&mut tx, id, &at).await?;
+        // Automatic progression: only a successful completion releases the
+        // direct successor. Failed and withdrawn predecessors keep downstream
+        // tasks blocked until an explicit recovery action.
+        if result == TaskState::Completed {
+            release_successor_tx(
+                &mut tx,
+                id,
+                &at,
+                &format!("predecessor {id} completed successfully"),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(FinalizationOutcome::Committed)
     }
@@ -1335,15 +1965,13 @@ impl Store {
             terminalize_result(&mut tx, &id, &at).await?;
             tx.commit().await?;
         }
-        let rows = sqlx::query_as::<_, TaskRow>(
-            "SELECT id, project_id, title, specification, state, submitted_at, started_at,
-                    finished_at, outcome, failure_stage, failure_detail, branch, commit_ref,
-                    workspace_path, validation_json, executor_output_tail,
-                    attempts_used, max_attempts, session_id, claim_generation
-             FROM tasks WHERE state IN ('running', 'validating') ORDER BY submitted_at, id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks
+             WHERE state IN ('running', 'validating') ORDER BY submitted_at, id"
+        );
+        let rows = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await?;
         let mut interrupted = Vec::new();
         for row in rows {
             let rec = row.into_record();
@@ -2175,7 +2803,9 @@ impl Store {
 
 fn notification_event_for(to: TaskState, outcome: Option<&str>) -> Option<&'static str> {
     match to {
-        TaskState::Queued | TaskState::Terminal | TaskState::Discarding => None,
+        TaskState::Queued | TaskState::Blocked | TaskState::Terminal | TaskState::Discarding => {
+            None
+        }
         TaskState::Running => Some("running"),
         TaskState::Validating => Some("validating"),
         TaskState::Completed => Some("completed"),
@@ -2345,6 +2975,8 @@ struct TaskRow {
     max_attempts: Option<i64>,
     session_id: Option<String>,
     claim_generation: i64,
+    depends_on: Option<String>,
+    branch_inherited: i64,
 }
 
 impl TaskRow {
@@ -2370,6 +3002,9 @@ impl TaskRow {
             max_attempts: self.max_attempts.and_then(|n| u32::try_from(n).ok()),
             session_id: self.session_id,
             claim_generation: self.claim_generation,
+            depends_on: self.depends_on,
+            follow_ups: Vec::new(),
+            branch_inherited: self.branch_inherited != 0,
         }
     }
 }
@@ -2392,6 +3027,8 @@ pub fn display_state(t: &TaskRecord) -> String {
         | Some("exhausted")
         | Some("error") => "failed".to_string(),
         Some("withdrawn by owner") => "withdrawn".to_string(),
+        Some("skipped") => "skipped".to_string(),
+        Some("cancelled") => "cancelled".to_string(),
         _ => t.state.as_str().to_string(),
     }
 }
