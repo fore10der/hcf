@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{ExecutorCatalog, ProjectConfig};
+use crate::config::ExecutorCatalog;
 use crate::error::{FactoryError, Result};
 use crate::executor::CommandExecutor;
 use crate::git::Git;
@@ -418,14 +418,7 @@ async fn cmd_executors(project: Option<String>) -> Result<std::process::ExitCode
         }
     };
     let catalog = match &project_record {
-        Some(record) => {
-            let repo = Path::new(&record.repo_path);
-            if ProjectConfig::config_path(repo).exists() {
-                ExecutorCatalog::new(&ProjectConfig::load(repo)?, &machine)?
-            } else {
-                ExecutorCatalog::global(&machine)?
-            }
-        }
+        Some(record) => ExecutorCatalog::for_repo(Path::new(&record.repo_path), &machine)?,
         None => ExecutorCatalog::global(&machine)?,
     };
     let metadata = catalog.metadata();
@@ -1338,6 +1331,7 @@ pub fn exit_for(e: &FactoryError) -> std::process::ExitCode {
     match e {
         FactoryError::User(_)
         | FactoryError::UnknownProject { .. }
+        | FactoryError::UnknownExecutor { .. }
         | FactoryError::UnknownTask(_)
         | FactoryError::UnsupportedOperation { .. }
         | FactoryError::WithdrawRejected { .. }

@@ -10,6 +10,14 @@ pub enum FactoryError {
     #[error("unknown project '{name}'; registered projects: {}", if available.is_empty() { "none".to_string() } else { available.join(", ") })]
     UnknownProject { name: String, available: Vec<String> },
 
+    #[error("unknown executor alias '{alias}' for project '{project}'; available executors: {}", if available.is_empty() { "none".to_string() } else { available.join(", ") })]
+    UnknownExecutor {
+        alias: String,
+        project: String,
+        available: Vec<String>,
+        default: Option<String>,
+    },
+
     #[error("unknown task '{0}'")]
     UnknownTask(String),
 

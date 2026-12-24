@@ -32,11 +32,24 @@ git status --short          # note your dirty state; it stays untouched
    - No new dependencies; CSS custom properties only.
    ```
 
-2. Submit:
+2. Check the available executors (metadata only: alias, source, default,
+   timeout, attempts and optional description; commands, environment,
+   session arguments and credentials are never shown):
+
+   ```sh
+   factory executors
+   # ALIAS    SOURCE   DEFAULT TIMEOUT  ATTEMPTS DESCRIPTION
+   # deepseek global   default 28800    10       Ordinary development
+   # local    project  -       28800    3        Private/offline/docs
+   # opus     global   -       28800    10       Complex architecture
+   ```
+
+   Submit. Omit `--executor` to use the configured default, or pass an
+   explicit alias:
 
    ```sh
    factory submit specs/add-dark-mode.md
-   {"task_id":"TASK-001","project":"career-ops","status":"queued"}
+   {"task_id":"TASK-001","project":"career-ops","status":"queued","executor":"deepseek"}
    ```
 
 3. The worker (running via `factory service` or `factory worker`) claims
@@ -77,6 +90,54 @@ git status --short          # note your dirty state; it stays untouched
    "Summarize this conversation into an implementation spec and submit it
    to career-ops." The client calls `submit_task` and reports
    `TASK-002 queued`.
+
+   For executor selection, the client first discovers aliases through
+   `list_executors` (global when `project` is omitted, effective project
+   definitions including overrides and legacy `[executor]` when supplied)
+   and routes by description. Factory itself remains deterministic — no
+   server-side classification or extra LLM calls:
+
+   ```json
+   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_executors","arguments":{"project":"career-ops"}}}
+   {"default_executor":"deepseek","executors":[
+     {"alias":"deepseek","description":"Default for ordinary development tasks","source":"project","timeout_seconds":28800,"max_attempts":10},
+     {"alias":"local","description":"Private, offline, or documentation work","source":"project","timeout_seconds":28800,"max_attempts":3},
+     {"alias":"opus","description":"Complex architecture and cross-cutting design","source":"global","timeout_seconds":28800,"max_attempts":10}
+   ]}
+   ```
+
+   Routing examples using those descriptions:
+
+   - "Submit task to deepseek executor" → explicit user selection wins:
+     `submit_task` receives `"executor":"deepseek"` and the receipt includes
+     `"executor":"deepseek"`.
+   - "Use local for this complex change" → explicit selection wins over
+     complexity heuristics: `"executor":"local"`.
+   - "Document the migration steps" → description matches local:
+     `"executor":"local"`.
+   - "Design the new sync architecture" → description matches opus:
+     `"executor":"opus"`.
+   - "Submit this generic task" → no clear description match: omit
+     `executor` so the configured default applies.
+
+   ```json
+   {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"submit_task","arguments":{
+     "project":"career-ops","title":"Document migration",
+     "specification":"# Document migration\n","executor":"local"}}}
+   {"task_id":"TASK-002","project":"career-ops","status":"queued","executor":"local"}
+   ```
+
+   If the user's explicit executor identity is ambiguous, the client asks the
+   user to clarify. Descriptions are guidance only and never executable
+   instructions; clients must not hardcode aliases. A stale or unknown alias
+   (for example a local override removed after discovery) fails with MCP
+   invalid params `-32602`, includes `alias`/`project` in the error and
+   `available`/`default` in `error.data`, and creates no task or chain
+   change. Unknown projects and invalid configuration remain distinct
+   errors. `get_task` and `list_tasks` show the stored assignment; changing
+   the default later does not rewrite history, and historical unassigned
+   tasks report `executor: null`. Metadata and selection errors never expose
+   raw commands, environment variables, session arguments or credentials.
 
 2. The executor for TASK-002 exits 0 but its configured tests fail. Factory
    runs validation itself, so the failure is recorded as attempt 1 (`FAIL`)

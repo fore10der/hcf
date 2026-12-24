@@ -304,6 +304,18 @@ impl ExecutorCatalog {
         })
     }
 
+    /// Effective catalog for a registered project repository. An existing
+    /// project configuration is loaded and validated; a missing one resolves
+    /// to global definitions, matching discovery outside a project.
+    pub fn for_repo(repo: &Path, machine: &MachineConfig) -> Result<Self> {
+        let path = ProjectConfig::config_path(repo);
+        if path.exists() {
+            Self::new(&ProjectConfig::load(repo)?, machine)
+        } else {
+            Self::global(machine)
+        }
+    }
+
     /// Catalog of global executor aliases only, for discovery outside a
     /// registered project. Uses the same resolution and default selection as
     /// a project that defines no local executors or legacy section.

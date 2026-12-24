@@ -133,7 +133,7 @@ impl<'a> Projects<'a> {
             return Err(FactoryError::user("specification must not be empty"));
         }
         let alias = self
-            .resolve_submission_executor(&project.repo_path, executor)
+            .resolve_submission_executor(project_id, &project.repo_path, executor)
             .await?;
         self.store
             .insert_standalone_with_executor(project_id, &title, specification, alias.as_deref())
@@ -192,7 +192,7 @@ impl<'a> Projects<'a> {
             return Err(FactoryError::user("specification must not be empty"));
         }
         let alias = self
-            .resolve_submission_executor(&project.repo_path, executor)
+            .resolve_submission_executor(project_id, &project.repo_path, executor)
             .await?;
         self.store
             .submit_follow_up_with_executor(
@@ -208,6 +208,7 @@ impl<'a> Projects<'a> {
 
     async fn resolve_submission_executor(
         &self,
+        project_id: &str,
         repo_path: &str,
         explicit: Option<&str>,
     ) -> Result<Option<String>> {
@@ -216,17 +217,13 @@ impl<'a> Projects<'a> {
         if !config_path.exists() {
             if let Some(alias) = explicit {
                 let machine = self.store.load_machine_config()?;
-                let available = machine
-                    .executors
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(FactoryError::user(format!(
-                    "unknown executor alias '{alias}': project configuration {} is missing; available global executors: {}",
-                    config_path.display(),
-                    if available.is_empty() { "none".to_string() } else { available }
-                )));
+                let catalog = ExecutorCatalog::global(&machine)?;
+                return Err(FactoryError::UnknownExecutor {
+                    alias: alias.to_string(),
+                    project: project_id.to_string(),
+                    available: catalog.aliases(),
+                    default: catalog.default_alias().map(str::to_string),
+                });
             }
             // Historical/test projects registered without a configuration
             // keep their legacy unassigned submission behavior.
@@ -235,7 +232,25 @@ impl<'a> Projects<'a> {
         let config = ProjectConfig::load(repo)?;
         let machine = self.store.load_machine_config()?;
         let catalog = ExecutorCatalog::new(&config, &machine)?;
-        let resolved = catalog.resolve(explicit)?;
+        let resolved = match catalog.resolve(explicit) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let selected = explicit
+                    .map(str::to_string)
+                    .or_else(|| catalog.default_alias().map(str::to_string));
+                if let Some(alias) = selected {
+                    if !catalog.aliases().contains(&alias) {
+                        return Err(FactoryError::UnknownExecutor {
+                            alias,
+                            project: project_id.to_string(),
+                            available: catalog.aliases(),
+                            default: catalog.default_alias().map(str::to_string),
+                        });
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok(Some(resolved.alias))
     }
 }
