@@ -1,12 +1,13 @@
 //! Machine-wide secrets: allowlist in `$FACTORY_HOME/config.toml`, values in
 //! the operating system's native credential store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ExecutorSection;
 use crate::error::{FactoryError, Result};
 use crate::paths;
 
@@ -22,11 +23,25 @@ pub const KEYRING_SERVICE: &str = "com.codefactory.secrets";
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
     #[serde(default)]
+    pub execution: ExecutionSection,
+    #[serde(default)]
+    pub executors: BTreeMap<String, ExecutorSection>,
+    #[serde(default)]
     pub secrets: SecretsSection,
     #[serde(default)]
     pub notifications: NotificationsSection,
     #[serde(default)]
     pub worker: WorkerSection,
+}
+
+/// Machine-wide execution selection defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSection {
+    /// Named executor selected when the project has no default and no
+    /// compatibility `[executor]` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_executor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -159,6 +174,15 @@ impl MachineConfig {
         Self::load_runtime_from(&paths::machine_config_path()?)
     }
 
+    /// Runtime load using the explicit override path when present, otherwise
+    /// the standard `FACTORY_HOME` location.
+    pub fn load_runtime_at(path: Option<&Path>) -> Result<Self> {
+        match path {
+            Some(path) => Self::load_runtime_from(path),
+            None => Self::load_runtime(),
+        }
+    }
+
     pub fn load_runtime_from(path: &Path) -> Result<Self> {
         let cfg: MachineConfig = match read_config_text(path)? {
             Some(text) => {
@@ -196,6 +220,34 @@ impl MachineConfig {
                 message: "worker.max_concurrent_tasks must be a positive integer, found 0"
                     .to_string(),
             });
+        }
+        if let Some(default) = &self.execution.default_executor {
+            if default.trim().is_empty() {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: "execution.default_executor must not be empty".to_string(),
+                });
+            }
+        }
+        for (alias, definition) in &self.executors {
+            if alias.trim().is_empty() {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: "executor alias must not be empty".to_string(),
+                });
+            }
+            if alias == "legacy" {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: "executor alias 'legacy' is reserved for project compatibility; define [executor] or [executors.legacy] in the project configuration".to_string(),
+                });
+            }
+            definition
+                .validate_named(&format!("executors.{alias}"))
+                .map_err(|e| FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                })?;
         }
         Ok(())
     }
@@ -730,5 +782,106 @@ mod tests {
         assert_eq!(telegram.chat_id.as_deref(), Some("-100123"));
         assert!(telegram.event_enabled("failed"));
         assert!(!telegram.event_enabled("completed"));
+    }
+
+    #[test]
+    fn global_executor_settings_round_trip_with_existing_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[worker]
+max_concurrent_tasks = 3
+
+[secrets]
+inject = ["API_KEY"]
+
+[notifications.telegram]
+enabled = true
+chat_id = "99"
+
+[execution]
+default_executor = "deepseek"
+
+[executors.deepseek]
+description = "DeepSeek backend"
+command = "deepseek-agent --run"
+timeout_seconds = 120
+max_attempts = 4
+env = { MODE = "fast" }
+[executors.deepseek.session]
+mode = "persistent"
+start_args = "--start"
+resume_args = "--resume"
+
+[executors.local]
+command = "local-agent"
+"#,
+        )
+        .unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.worker.max_concurrent_tasks, 3);
+        assert_eq!(cfg.unique_names(), vec!["API_KEY"]);
+        assert!(cfg.notifications.telegram.enabled);
+        assert_eq!(cfg.notifications.telegram.chat_id.as_deref(), Some("99"));
+        assert_eq!(cfg.execution.default_executor.as_deref(), Some("deepseek"));
+        assert_eq!(cfg.executors.len(), 2);
+        let deepseek = cfg.executors.get("deepseek").unwrap();
+        assert_eq!(deepseek.description.as_deref(), Some("DeepSeek backend"));
+        assert_eq!(deepseek.command, "deepseek-agent --run");
+        assert_eq!(deepseek.timeout_seconds, 120);
+        assert_eq!(deepseek.max_attempts, 4);
+        assert_eq!(deepseek.env.get("MODE").map(String::as_str), Some("fast"));
+        assert!(deepseek.session.is_persistent());
+        assert_eq!(deepseek.session.start_args(), "--start");
+        assert_eq!(deepseek.session.resume_args(), "--resume");
+        let local = cfg.executors.get("local").unwrap();
+        assert_eq!(local.command, "local-agent");
+        assert_eq!(local.timeout_seconds, 28_800);
+        assert_eq!(local.max_attempts, 10);
+        assert!(local.env.is_empty());
+        assert!(!local.session.is_persistent());
+
+        let serialized = toml::to_string(&cfg).unwrap();
+        let roundtrip_path = tmp.path().join("roundtrip.toml");
+        std::fs::write(&roundtrip_path, &serialized).unwrap();
+        let roundtrip = MachineConfig::load_from(&roundtrip_path).unwrap();
+        assert_eq!(roundtrip.worker.max_concurrent_tasks, 3);
+        assert_eq!(roundtrip.unique_names(), vec!["API_KEY"]);
+        assert!(roundtrip.notifications.telegram.enabled);
+        assert_eq!(roundtrip.notifications.telegram.chat_id.as_deref(), Some("99"));
+        assert_eq!(roundtrip.execution.default_executor.as_deref(), Some("deepseek"));
+        assert_eq!(roundtrip.executors, cfg.executors);
+
+        let runtime = MachineConfig::load_runtime_from(&roundtrip_path).unwrap();
+        assert_eq!(runtime.execution.default_executor.as_deref(), Some("deepseek"));
+        assert_eq!(runtime.executors, cfg.executors);
+        assert_eq!(runtime.unique_names(), vec!["API_KEY"]);
+    }
+
+    #[test]
+    fn global_executor_settings_validate_alias_reservation_and_required_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for body in [
+            "[execution]\ndefault_executor = \"\"\n",
+            "[executors.legacy]\ncommand = \"x\"\n",
+            "[executors.deepseek]\ndescription = \"missing command\"\n",
+            "[executors.deepseek]\ncommand = \"x\"\nmax_attempts = 0\n",
+            "[executors.deepseek]\ncommand = \"x\"\ntimeout_seconds = 0\n",
+            "[executors.deepseek]\ncommand = \"x\"\nunknown = true\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let err = MachineConfig::load_from(&path).unwrap_err();
+            assert!(
+                matches!(err, FactoryError::InvalidConfig { .. }),
+                "expected InvalidConfig for {body:?}, got {err:?}"
+            );
+        }
+        std::fs::write(&path, "[executors.deepseek]\ncommand = \"x\"\ntimeout_seconds = 5\n").unwrap();
+        let cfg = MachineConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.executors["deepseek"].timeout_seconds, 5);
+        assert_eq!(cfg.executors["deepseek"].max_attempts, 10);
     }
 }

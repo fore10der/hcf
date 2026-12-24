@@ -62,16 +62,17 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     let generated = std::fs::read_to_string(&config_path).unwrap();
     let parsed = ProjectConfig::load(&repo).unwrap();
     assert_eq!(parsed.project.base_branch, "main");
-    assert_eq!(parsed.executor.timeout_seconds, 28_800);
-    assert_eq!(parsed.executor.max_attempts, 10);
-    assert_eq!(parsed.executor.session.mode, SessionMode::Persistent);
-    assert!(parsed.executor.command.starts_with("omp --print"));
-    assert!(parsed.executor.command.contains("--mode=json"));
-    assert!(parsed.executor.command.contains("--model=local-llm/qfn3.8"));
-    assert!(parsed.executor.command.contains("--no-extensions"));
-    assert!(parsed.executor.command.contains("-e \"$HOME/.omp/jevstice\""));
-    assert!(parsed.executor.command.contains("--no-lsp"));
-    let command = &parsed.executor.command;
+    let executor = parsed.executor.as_ref().unwrap();
+    assert_eq!(executor.timeout_seconds, 28_800);
+    assert_eq!(executor.max_attempts, 10);
+    assert_eq!(executor.session.mode, SessionMode::Persistent);
+    assert!(executor.command.starts_with("omp --print"));
+    assert!(executor.command.contains("--mode=json"));
+    assert!(executor.command.contains("--model=local-llm/qfn3.8"));
+    assert!(executor.command.contains("--no-extensions"));
+    assert!(executor.command.contains("-e \"$HOME/.omp/jevstice\""));
+    assert!(executor.command.contains("--no-lsp"));
+    let command = &executor.command;
     assert_eq!(command.matches("--append-system-prompt=").count(), 1);
     let (_, rest) = command
         .split_once("--append-system-prompt='")
@@ -95,13 +96,12 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert!(parsed.logging.tool_results);
     assert!(parsed.logging.validation);
     assert_eq!(
-        parsed.executor.session.resume_args(),
+        executor.session.resume_args(),
         r#"--resume="$FACTORY_SESSION_PATH""#
     );
 
     // Only file operations and native Jevstice tools are allowed.
-    let tools_arg = parsed
-        .executor
+    let tools_arg = executor
         .command
         .split("--tools=")
         .nth(1)

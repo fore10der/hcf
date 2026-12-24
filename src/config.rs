@@ -4,13 +4,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FactoryError, Result};
+use crate::secrets::MachineConfig;
 
 /// Per-project configuration stored at `.factory/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub project: ProjectSection,
-    pub executor: ExecutorSection,
+    /// Compatibility executor section. Exposed as the reserved `legacy`
+    /// alias; omitted when the project relies on named executors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<ExecutorSection>,
+    /// Project-local named executor overrides. A project definition replaces
+    /// the whole matching global definition.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub executors: BTreeMap<String, ExecutorSection>,
     #[serde(default)]
     pub validation: ValidationSection,
     #[serde(default)]
@@ -26,15 +34,23 @@ pub struct ProjectSection {
     /// Local base branch. Defaults to `main`.
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
+    /// Named executor selected when a submission does not request one
+    /// explicitly. Falls back to the legacy `[executor]` section and then to
+    /// the global default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_executor: Option<String>,
 }
 
 fn default_base_branch() -> String {
     "main".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorSection {
+    /// Optional human-readable description shown by executor discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Command run as an unattended subprocess inside the worktree.
     pub command: String,
     /// Wall-clock limit for one executor invocation.
@@ -72,7 +88,7 @@ pub enum SessionMode {
     Persistent,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSection {
     #[serde(default)]
@@ -80,12 +96,12 @@ pub struct SessionSection {
     /// Optional shell arguments appended to the executor command for the
     /// initial invocation. `$FACTORY_SESSION_DIR` is set to a dedicated
     /// per-task directory.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_args: Option<String>,
     /// Optional shell arguments appended to the executor command when
     /// resuming an existing conversation. `$FACTORY_SESSION_PATH` names the
     /// persisted session artifact.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_args: Option<String>,
 }
 
@@ -100,6 +116,241 @@ impl SessionSection {
 
     pub fn resume_args(&self) -> &str {
         self.resume_args.as_deref().unwrap_or("").trim()
+    }
+}
+
+impl ExecutorSection {
+    /// Validate one executor definition using the historical `[executor]`
+    /// message prefix for project compatibility.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_named("executor")
+    }
+
+    pub fn validate_named(&self, prefix: &str) -> Result<()> {
+        if self.command.trim().is_empty() {
+            return Err(FactoryError::user(format!(
+                "{prefix}.command must not be empty"
+            )));
+        }
+        if self.max_attempts == 0 {
+            return Err(FactoryError::user(format!(
+                "{prefix}.max_attempts must be greater than 0 (at least one attempt is required)"
+            )));
+        }
+        if self.timeout_seconds == 0 {
+            return Err(FactoryError::user(format!(
+                "{prefix}.timeout_seconds must be greater than 0"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Where an effective executor alias definition came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutorSource {
+    Project,
+    Global,
+}
+
+impl ExecutorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutorSource::Project => "project",
+            ExecutorSource::Global => "global",
+        }
+    }
+}
+
+/// Shared discovery metadata for one effective executor alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecutorMetadata {
+    pub alias: String,
+    pub source: ExecutorSource,
+    pub description: Option<String>,
+    pub timeout_seconds: u64,
+    pub max_attempts: u32,
+    pub default: bool,
+}
+
+/// A selected executor alias together with its fully defaulted settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExecutor {
+    pub alias: String,
+    pub source: ExecutorSource,
+    pub description: Option<String>,
+    pub executor: ExecutorSection,
+    pub default: bool,
+}
+
+impl ResolvedExecutor {
+    pub fn metadata(&self) -> ExecutorMetadata {
+        ExecutorMetadata {
+            alias: self.alias.clone(),
+            source: self.source,
+            description: self.description.clone(),
+            timeout_seconds: self.executor.timeout_seconds,
+            max_attempts: self.executor.max_attempts,
+            default: self.default,
+        }
+    }
+}
+
+/// Effective executor aliases across global and project configuration.
+///
+/// Project aliases replace the whole matching global definition. Resolution
+/// precedence is explicit alias, project default, project `[executor]`
+/// (`legacy`), global default, then error. Unknown selected aliases never
+/// fall through.
+#[derive(Debug, Clone)]
+pub struct ExecutorCatalog {
+    aliases: BTreeMap<String, ResolvedExecutor>,
+    default_alias: Option<String>,
+}
+
+impl ExecutorCatalog {
+    pub fn new(project: &ProjectConfig, machine: &MachineConfig) -> Result<Self> {
+        let mut aliases: BTreeMap<String, ResolvedExecutor> = BTreeMap::new();
+        for (alias, definition) in &machine.executors {
+            if alias.trim().is_empty() {
+                return Err(FactoryError::user("executor alias must not be empty"));
+            }
+            if alias == "legacy" {
+                return Err(FactoryError::user(
+                    "executor alias 'legacy' is reserved for project compatibility; define [executor] or [executors.legacy] in the project configuration",
+                ));
+            }
+            definition.validate_named(&format!("executors.{alias}"))?;
+            aliases.insert(
+                alias.clone(),
+                ResolvedExecutor {
+                    alias: alias.clone(),
+                    source: ExecutorSource::Global,
+                    description: definition.description.clone(),
+                    executor: definition.clone(),
+                    default: false,
+                },
+            );
+        }
+        for (alias, definition) in &project.executors {
+            if alias.trim().is_empty() {
+                return Err(FactoryError::user("executor alias must not be empty"));
+            }
+            if alias == "legacy" && project.executor.is_some() {
+                return Err(FactoryError::user(
+                    "conflicting executor definitions: project defines both [executor] and [executors.legacy]",
+                ));
+            }
+            definition.validate_named(&format!("executors.{alias}"))?;
+            aliases.insert(
+                alias.clone(),
+                ResolvedExecutor {
+                    alias: alias.clone(),
+                    source: ExecutorSource::Project,
+                    description: definition.description.clone(),
+                    executor: definition.clone(),
+                    default: false,
+                },
+            );
+        }
+        if let Some(legacy) = &project.executor {
+            if project.executors.contains_key("legacy") {
+                return Err(FactoryError::user(
+                    "conflicting executor definitions: project defines both [executor] and [executors.legacy]",
+                ));
+            }
+            legacy.validate_named("executor")?;
+            aliases.insert(
+                "legacy".to_string(),
+                ResolvedExecutor {
+                    alias: "legacy".to_string(),
+                    source: ExecutorSource::Project,
+                    description: legacy.description.clone(),
+                    executor: legacy.clone(),
+                    default: false,
+                },
+            );
+        }
+
+        let project_default = project.project.default_executor.as_deref();
+        let global_default = machine.execution.default_executor.as_deref();
+        for (label, value) in [
+            ("project.default_executor", project_default),
+            ("execution.default_executor", global_default),
+        ] {
+            if let Some(alias) = value {
+                if alias.trim().is_empty() {
+                    return Err(FactoryError::user(format!(
+                        "{label} must not be empty"
+                    )));
+                }
+            }
+        }
+
+        let default_alias = if let Some(alias) = project_default {
+            Some(alias.to_string())
+        } else if aliases.contains_key("legacy") {
+            Some("legacy".to_string())
+        } else {
+            global_default.map(str::to_string)
+        };
+        for (alias, resolved) in aliases.iter_mut() {
+            resolved.default = default_alias.as_deref() == Some(alias.as_str());
+        }
+        Ok(Self {
+            aliases,
+            default_alias,
+        })
+    }
+
+    /// Resolve an explicit alias or the effective default selection.
+    pub fn resolve(&self, explicit: Option<&str>) -> Result<ResolvedExecutor> {
+        let alias = match explicit {
+            Some(alias) => alias.to_string(),
+            None => self.default_alias.clone().ok_or_else(|| {
+                FactoryError::user(
+                    "no executor selected: pass an executor alias or configure project.default_executor, [executor], or execution.default_executor",
+                )
+            })?,
+        };
+        self.aliases.get(&alias).cloned().ok_or_else(|| {
+            let available = self.aliases.keys().cloned().collect::<Vec<_>>().join(", ");
+            FactoryError::user(format!(
+                "unknown executor alias '{alias}'; available executors: {}",
+                if available.is_empty() { "none".to_string() } else { available }
+            ))
+        })
+    }
+
+    /// Resolve only the identifiable project legacy executor for a task
+    /// persisted without an alias. Never substitutes the configured default.
+    pub fn resolve_legacy(&self) -> Result<ResolvedExecutor> {
+        self.aliases.get("legacy").cloned().ok_or_else(|| {
+            FactoryError::user(
+                "task has no recorded executor alias and the project defines no legacy [executor] or [executors.legacy] definition; refusing to substitute a default executor",
+            )
+        })
+    }
+
+    pub fn legacy(&self) -> Option<&ResolvedExecutor> {
+        self.aliases.get("legacy")
+    }
+
+    pub fn default_alias(&self) -> Option<&str> {
+        self.default_alias.as_deref()
+    }
+
+    pub fn aliases(&self) -> Vec<String> {
+        self.aliases.keys().cloned().collect()
+    }
+
+    /// Discovery metadata for every effective alias in stable alias order.
+    pub fn metadata(&self) -> Vec<ExecutorMetadata> {
+        self.aliases
+            .values()
+            .map(ResolvedExecutor::metadata)
+            .collect()
     }
 }
 
@@ -327,18 +578,26 @@ impl ProjectConfig {
         if self.project.name.trim().is_empty() {
             return Err(FactoryError::user("project.name must not be empty"));
         }
-        if self.executor.command.trim().is_empty() {
-            return Err(FactoryError::user("executor.command must not be empty"));
+        if let Some(default) = &self.project.default_executor {
+            if default.trim().is_empty() {
+                return Err(FactoryError::user(
+                    "project.default_executor must not be empty",
+                ));
+            }
         }
-        if self.executor.max_attempts == 0 {
-            return Err(FactoryError::user(
-                "executor.max_attempts must be greater than 0 (at least one attempt is required)",
-            ));
+        if let Some(executor) = &self.executor {
+            executor.validate()?;
         }
-        if self.executor.timeout_seconds == 0 {
-            return Err(FactoryError::user(
-                "executor.timeout_seconds must be greater than 0",
-            ));
+        for (alias, executor) in &self.executors {
+            if alias.trim().is_empty() {
+                return Err(FactoryError::user("executor alias must not be empty"));
+            }
+            if alias == "legacy" && self.executor.is_some() {
+                return Err(FactoryError::user(
+                    "conflicting executor definitions: project defines both [executor] and [executors.legacy]",
+                ));
+            }
+            executor.validate_named(&format!("executors.{alias}"))?;
         }
         if self.validation.timeout_seconds == 0 {
             return Err(FactoryError::user(
@@ -445,17 +704,18 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.project.name, "demo");
         assert_eq!(config.project.base_branch, "main");
-        assert_eq!(config.executor.timeout_seconds, 28_800);
-        assert_eq!(config.executor.max_attempts, 10);
-        assert_eq!(config.executor.session.mode, SessionMode::Persistent);
+        let executor = config.executor.as_ref().unwrap();
+        assert_eq!(executor.timeout_seconds, 28_800);
+        assert_eq!(executor.max_attempts, 10);
+        assert_eq!(executor.session.mode, SessionMode::Persistent);
         assert_eq!(
-            config.executor.session.resume_args(),
+            executor.session.resume_args(),
             r#"--resume="$FACTORY_SESSION_PATH""#
         );
-        assert!(config.executor.command.starts_with("omp --print"));
-        assert!(config.executor.command.contains("--no-extensions"));
-        assert!(config.executor.command.contains("--no-lsp"));
-        assert!(config.executor.command.contains("-e \"$HOME/.omp/jevstice\""));
+        assert!(executor.command.starts_with("omp --print"));
+        assert!(executor.command.contains("--no-extensions"));
+        assert!(executor.command.contains("--no-lsp"));
+        assert!(executor.command.contains("-e \"$HOME/.omp/jevstice\""));
         for tool in [
             "read",
             "write",
@@ -479,18 +739,15 @@ mod tests {
             "jev_todo",
         ] {
             assert!(
-                config
-                    .executor
-                    .command
-                    .contains(&format!("{tool},"))
-                    || config.executor.command.contains(&format!("{tool}\n"))
-                    || config.executor.command.contains(&format!("{tool} "))
-                    || config.executor.command.ends_with(tool),
+                executor.command.contains(&format!("{tool},"))
+                    || executor.command.contains(&format!("{tool}\n"))
+                    || executor.command.contains(&format!("{tool} "))
+                    || executor.command.ends_with(tool),
                 "missing tool {tool} in {}",
-                config.executor.command
+                executor.command
             );
         }
-        let (_, tools) = config.executor.command.split_once("--tools=").unwrap();
+        let (_, tools) = executor.command.split_once("--tools=").unwrap();
         for forbidden in ["bash", "shell", "eval", "python", "task", "subagent"] {
             assert!(
                 !tools.trim().split(',').any(|name| name == forbidden),
@@ -505,7 +762,7 @@ mod tests {
         assert!(config.logging.tools);
         assert!(config.logging.tool_results);
         assert!(config.logging.validation);
-        assert!(config.executor.command.contains("--mode=json"));
+        assert!(executor.command.contains("--mode=json"));
     }
 
     #[test]
@@ -521,9 +778,10 @@ commands = ["make test"]
         let config: ProjectConfig = toml::from_str(text).unwrap();
         config.validate().unwrap();
         assert_eq!(config.project.base_branch, "main");
-        assert_eq!(config.executor.timeout_seconds, 28_800);
-        assert_eq!(config.executor.max_attempts, 10);
-        assert_eq!(config.executor.session.mode, SessionMode::Stateless);
+        let executor = config.executor.as_ref().unwrap();
+        assert_eq!(executor.timeout_seconds, 28_800);
+        assert_eq!(executor.max_attempts, 10);
+        assert_eq!(executor.session.mode, SessionMode::Stateless);
         assert_eq!(config.validation.timeout_seconds, 3_600);
         assert_eq!(config.validation.runner, ValidationRunner::Auto);
         assert_eq!(config.permissions.allow, vec!["file_write", "network"]);
@@ -565,7 +823,291 @@ timeout_seconds = 3600
 "#;
         let config: ProjectConfig = toml::from_str(text).unwrap();
         config.validate().unwrap();
-        assert_eq!(config.executor.command, "my-coding-agent --non-interactive");
-        assert!(!config.executor.session.is_persistent());
+        let executor = config.executor.as_ref().unwrap();
+        assert_eq!(executor.command, "my-coding-agent --non-interactive");
+        assert!(!executor.session.is_persistent());
+    }
+
+    fn parse_configs(project_text: &str, machine_text: &str) -> (ProjectConfig, MachineConfig) {
+        let project: ProjectConfig = toml::from_str(project_text).unwrap();
+        project.validate().unwrap();
+        let machine: MachineConfig = toml::from_str(machine_text).unwrap();
+        machine.validate(Path::new("machine.toml")).unwrap();
+        (project, machine)
+    }
+
+    #[test]
+    fn precedence_covers_explicit_project_default_legacy_global_default() {
+        let machine_text = r#"
+[execution]
+default_executor = "global"
+
+[executors.global]
+command = "global-cmd"
+[executors.shared]
+description = "Shared global"
+command = "global-shared"
+timeout_seconds = 11
+max_attempts = 2
+env = { GLOBAL_ONLY = "1" }
+[executors.shared.session]
+mode = "persistent"
+start_args = "--start"
+"#;
+        let legacy_project = r#"
+[project]
+name = "p"
+[executor]
+command = "legacy-cmd"
+"#;
+        let (project, machine) = parse_configs(legacy_project, machine_text);
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        assert_eq!(catalog.resolve(None).unwrap().alias, "legacy");
+        assert_eq!(catalog.resolve(Some("shared")).unwrap().alias, "shared");
+        assert_eq!(catalog.default_alias(), Some("legacy"));
+        let metadata = catalog.metadata();
+        let by_alias = |alias: &str| {
+            metadata
+                .iter()
+                .find(|m| m.alias == alias)
+                .unwrap_or_else(|| panic!("missing alias {alias}"))
+        };
+        assert!(by_alias("legacy").default);
+        assert_eq!(by_alias("legacy").source, ExecutorSource::Project);
+        assert!(!by_alias("global").default);
+        assert_eq!(by_alias("global").source, ExecutorSource::Global);
+        assert_eq!(by_alias("global").timeout_seconds, 28_800);
+        assert_eq!(by_alias("global").max_attempts, 10);
+        assert_eq!(by_alias("shared").description.as_deref(), Some("Shared global"));
+        assert_eq!(by_alias("shared").timeout_seconds, 11);
+        assert_eq!(by_alias("shared").max_attempts, 2);
+
+        let (project, machine) = parse_configs(
+            r#"
+[project]
+name = "p"
+default_executor = "local"
+[executor]
+command = "legacy-cmd"
+[executors.local]
+description = "Local executor"
+command = "local-cmd"
+"#,
+            machine_text,
+        );
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        let resolved = catalog.resolve(None).unwrap();
+        assert_eq!(resolved.alias, "local");
+        assert!(resolved.default);
+        assert_eq!(resolved.source, ExecutorSource::Project);
+        assert_eq!(resolved.description.as_deref(), Some("Local executor"));
+        assert_eq!(catalog.resolve(Some("global")).unwrap().alias, "global");
+        assert_eq!(catalog.resolve(Some("legacy")).unwrap().alias, "legacy");
+
+        let (project, machine) = parse_configs(
+            r#"
+[project]
+name = "p"
+"#,
+            r#"
+[execution]
+default_executor = "alpha"
+[executors.alpha]
+command = "alpha-cmd"
+"#,
+        );
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        let resolved = catalog.resolve(None).unwrap();
+        assert_eq!(resolved.alias, "alpha");
+        assert_eq!(resolved.source, ExecutorSource::Global);
+    }
+
+    #[test]
+    fn unknown_selected_aliases_never_fall_through_and_explicit_works_without_default() {
+        let (project, machine) = parse_configs(
+            r#"
+[project]
+name = "p"
+default_executor = "missing"
+[executor]
+command = "legacy-cmd"
+"#,
+            r#"
+[execution]
+default_executor = "global"
+[executors.global]
+command = "global-cmd"
+"#,
+        );
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        let err = catalog.resolve(None).unwrap_err().to_string();
+        assert!(err.contains("unknown executor alias 'missing'"), "{err}");
+        assert!(!catalog.metadata().iter().any(|m| m.default));
+        assert_eq!(catalog.resolve(Some("global")).unwrap().alias, "global");
+        assert_eq!(catalog.resolve(Some("legacy")).unwrap().alias, "legacy");
+
+        let (project, machine) = parse_configs(
+            r#"
+[project]
+name = "p"
+[executors.alpha]
+command = "alpha-cmd"
+[executors.beta]
+command = "beta-cmd"
+"#,
+            "",
+        );
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        assert!(catalog.resolve(None).is_err());
+        assert_eq!(catalog.resolve(Some("beta")).unwrap().alias, "beta");
+        let err = catalog.resolve(Some("missing")).unwrap_err().to_string();
+        assert!(err.contains("unknown executor alias 'missing'"), "{err}");
+        assert!(!err.contains("beta-cmd"));
+    }
+
+    #[test]
+    fn project_alias_replaces_whole_global_definition_with_ordinary_defaults() {
+        let machine_text = r#"
+[executors.shared]
+description = "Global shared"
+command = "global-cmd"
+timeout_seconds = 5
+max_attempts = 3
+env = { GLOBAL_ONLY = "1", SHARED = "global" }
+[executors.shared.session]
+mode = "persistent"
+start_args = "--global-start"
+resume_args = "--global-resume"
+[executors.other]
+description = "Other global"
+command = "other-cmd"
+"#;
+        let (project, machine) = parse_configs(
+            r#"
+[project]
+name = "p"
+[executors.shared]
+description = "Project shared"
+command = "project-cmd"
+"#,
+            machine_text,
+        );
+        let catalog = ExecutorCatalog::new(&project, &machine).unwrap();
+        let resolved = catalog.resolve(Some("shared")).unwrap();
+        assert_eq!(resolved.source, ExecutorSource::Project);
+        assert_eq!(resolved.description.as_deref(), Some("Project shared"));
+        assert_eq!(resolved.executor.command, "project-cmd");
+        assert_eq!(resolved.executor.timeout_seconds, 28_800);
+        assert_eq!(resolved.executor.max_attempts, 10);
+        assert!(resolved.executor.env.is_empty());
+        assert!(!resolved.executor.session.is_persistent());
+        assert!(resolved.executor.session.start_args.is_none());
+        assert!(resolved.executor.session.resume_args.is_none());
+
+        let other = catalog.resolve(Some("other")).unwrap();
+        assert_eq!(other.source, ExecutorSource::Global);
+        assert_eq!(other.description.as_deref(), Some("Other global"));
+        assert_eq!(other.executor.command, "other-cmd");
+    }
+
+    #[test]
+    fn legacy_alias_is_reserved_and_conflicting_project_definitions_are_rejected() {
+        let machine: MachineConfig = toml::from_str(
+            r#"
+[executors.legacy]
+command = "global-legacy"
+"#,
+        )
+        .unwrap();
+        let err = machine
+            .validate(Path::new("machine.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("legacy"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+
+        let conflict: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "p"
+[executor]
+command = "legacy-cmd"
+[executors.legacy]
+command = "converted-cmd"
+"#,
+        )
+        .unwrap();
+        let err = conflict.validate().unwrap_err().to_string();
+        assert!(err.contains("conflicting executor definitions"), "{err}");
+        let machine = MachineConfig::default();
+        assert!(ExecutorCatalog::new(&conflict, &machine).is_err());
+
+        let (project, _) = parse_configs(
+            r#"
+[project]
+name = "p"
+[executors.legacy]
+description = "Converted legacy"
+command = "converted-cmd"
+"#,
+            "",
+        );
+        let catalog = ExecutorCatalog::new(&project, &MachineConfig::default()).unwrap();
+        let legacy = catalog.resolve(None).unwrap();
+        assert_eq!(legacy.alias, "legacy");
+        assert_eq!(legacy.source, ExecutorSource::Project);
+        assert!(legacy.default);
+        assert_eq!(legacy.description.as_deref(), Some("Converted legacy"));
+        assert_eq!(legacy.executor.command, "converted-cmd");
+    }
+
+    #[test]
+    fn old_project_resolves_legacy_with_missing_global_config_and_global_only_projects_work() {
+        let legacy_project: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "old"
+[executor]
+command = "old-agent"
+"#,
+        )
+        .unwrap();
+        legacy_project.validate().unwrap();
+        let catalog = ExecutorCatalog::new(&legacy_project, &MachineConfig::default()).unwrap();
+        let resolved = catalog.resolve(None).unwrap();
+        assert_eq!(resolved.alias, "legacy");
+        assert_eq!(resolved.source, ExecutorSource::Project);
+        assert!(resolved.default);
+        assert_eq!(resolved.executor.command, "old-agent");
+
+        let global_only: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "new"
+"#,
+        )
+        .unwrap();
+        global_only.validate().unwrap();
+        let machine: MachineConfig = toml::from_str(
+            r#"
+[execution]
+default_executor = "deepseek"
+[executors.deepseek]
+description = "DeepSeek"
+command = "deepseek-agent"
+timeout_seconds = 120
+max_attempts = 4
+"#,
+        )
+        .unwrap();
+        machine.validate(Path::new("machine.toml")).unwrap();
+        let catalog = ExecutorCatalog::new(&global_only, &machine).unwrap();
+        let resolved = catalog.resolve(None).unwrap();
+        assert_eq!(resolved.alias, "deepseek");
+        assert_eq!(resolved.source, ExecutorSource::Global);
+        assert_eq!(resolved.description.as_deref(), Some("DeepSeek"));
+        assert_eq!(resolved.executor.timeout_seconds, 120);
+        assert_eq!(resolved.executor.max_attempts, 4);
+        assert!(resolved.executor.session.mode == SessionMode::Stateless);
     }
 }

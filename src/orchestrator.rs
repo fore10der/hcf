@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::ProjectConfig;
+use crate::config::{ExecutorCatalog, ExecutorSection, ProjectConfig};
 use crate::error::{FactoryError, Result};
 use crate::executor::{
     build_executor_prompt, build_follow_up_prompt, build_repair_prompt, ExecutionOutcome,
@@ -357,12 +357,82 @@ impl Orchestrator {
                     format!("registered project '{}' no longer exists", task.project_id),
                 )
             })?;
-        let config = ProjectConfig::load(Path::new(&project.repo_path)).map_err(|e| {
+        let mut config = ProjectConfig::load(Path::new(&project.repo_path)).map_err(|e| {
             setup(
                 Stage::WorkspaceCreation,
                 format!("invalid configuration: {e}"),
             )
         })?;
+        let machine = self
+            .store
+            .load_machine_config()
+            .map_err(|e| setup(Stage::ExecutorStartup, format!("invalid machine configuration: {e}")))?;
+        let catalog = ExecutorCatalog::new(&config, &machine)
+            .map_err(|e| setup(Stage::ExecutorStartup, e.to_string()))?;
+        let (resolved, historical_unassigned) = match task.executor_alias.as_deref() {
+            Some(alias) => (
+                catalog.resolve(Some(alias)).map_err(|e| {
+                    setup(
+                        Stage::ExecutorStartup,
+                        format!("assigned executor '{alias}' is unavailable: {e}"),
+                    )
+                })?,
+                false,
+            ),
+            None => (
+                catalog.resolve_legacy().map_err(|e| {
+                    setup(
+                        Stage::ExecutorStartup,
+                        format!("task {} cannot run: {e}", task.id),
+                    )
+                })?,
+                true,
+            ),
+        };
+        if historical_unassigned {
+            let persisted = self
+                .store
+                .set_executor_alias_owned(&task.id, task.claim_generation, &resolved.alias)
+                .await
+                .map_err(|e| setup(Stage::ExecutorStartup, e.to_string()))?;
+            if !persisted {
+                return Ok(());
+            }
+        }
+        let session_fingerprint = session_backend_fingerprint(&resolved.executor);
+        if resolved.executor.session.is_persistent() && task.session_id.is_some() {
+            let events = self
+                .store
+                .task_events(&task.id)
+                .await
+                .map_err(|e| setup(Stage::Session, e.to_string()))?;
+            if let Some(recorded) = latest_session_backend(&events) {
+                if recorded != session_fingerprint {
+                    return Err(setup(
+                        Stage::Session,
+                        format!(
+                            "cannot resume persistent session for task {} with executor alias '{}': the recorded session belongs to incompatible executor settings; retry the task to reset the session or restore compatible settings",
+                            task.id, resolved.alias
+                        ),
+                    ));
+                }
+            }
+        }
+        let executor = resolved.executor.clone();
+        config.executor = Some(executor.clone());
+        let _ = self
+            .store
+            .record_event_owned(
+                &task.id,
+                task.claim_generation,
+                "executor_selected",
+                &format!(
+                    "alias={} source={}",
+                    resolved.alias,
+                    resolved.source.as_str()
+                ),
+            )
+            .await;
 
         let mut ws = TaskWorkspace::new(&project.id, &task.id, &task.title)
             .map_err(|e| setup(Stage::WorkspaceCreation, e.to_string()))?;
@@ -914,7 +984,7 @@ impl Orchestrator {
         }
         drop(prep_lock);
 
-        let max_attempts = config.executor.max_attempts.max(1);
+        let max_attempts = executor.max_attempts.max(1);
         let mut attempts_used = task.attempts_used;
         let mut session_id = task.session_id.clone();
         let mut latest_validation_json = task.validation_json.clone();
@@ -943,7 +1013,7 @@ impl Orchestrator {
             }
             let attempt = attempts_used + 1;
             let started_at = now_iso();
-            let is_persistent = config.executor.session.is_persistent();
+            let is_persistent = executor.session.is_persistent();
 
             let prompt = if attempt == 1 {
                 let mut prompt = initial_prompt.clone();
@@ -977,6 +1047,7 @@ impl Orchestrator {
                     serde_json::json!({
                         "attempt": attempt,
                         "max_attempts": max_attempts,
+                        "executor_alias": resolved.alias.clone(),
                     }),
                 )
                 .await?;
@@ -1030,7 +1101,7 @@ impl Orchestrator {
                 attempt,
                 max_attempts,
                 session: SessionRequest {
-                    mode: config.executor.session.mode,
+                    mode: executor.session.mode,
                     session_dir: ws.session_dir(),
                     session_id: session_id.clone(),
                 },
@@ -1073,6 +1144,21 @@ impl Orchestrator {
             if self.task_stopped(task).await? {
                 return Ok(());
             }
+            if executor.session.is_persistent() && outcome.session_id.is_some() {
+                let detail = format!(
+                    "alias={} backend={}",
+                    resolved.alias, session_fingerprint
+                );
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
+                        "session_backend",
+                        &detail,
+                    )
+                    .await?;
+            }
             let _ = self
                 .store
                 .record_event_owned(
@@ -1080,8 +1166,9 @@ impl Orchestrator {
                     task.claim_generation,
                     "executor_finished",
                     &format!(
-                        "attempt={} success={} timed_out={} exit={:?}",
+                        "attempt={} alias={} success={} timed_out={} exit={:?}",
                         attempt,
+                        resolved.alias,
                         outcome.success,
                         outcome.timed_out,
                         outcome.exit_code
@@ -1185,8 +1272,8 @@ impl Orchestrator {
 
             if outcome.timed_out {
                 let detail = format!(
-                    "executor exceeded {}s and was terminated",
-                    config.executor.timeout_seconds
+                    "executor alias '{}' exceeded {}s and was terminated",
+                    resolved.alias, executor.timeout_seconds
                 );
                 self.persist_attempt_outcome(
                     task,
@@ -1770,6 +1857,46 @@ impl Orchestrator {
         );
         Ok(())
     }
+}
+
+fn session_backend_fingerprint(executor: &ExecutorSection) -> String {
+    let mut material = String::new();
+    material.push_str(executor.command.trim_end());
+    material.push('\0');
+    material.push_str(executor.session.start_args());
+    material.push('\0');
+    material.push_str(executor.session.resume_args());
+    material.push('\0');
+    for (key, value) in &executor.env {
+        material.push_str(key);
+        material.push('=');
+        material.push_str(value);
+        material.push('\0');
+    }
+    format!("{:016x}", fnv1a64(material.as_bytes()))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn latest_session_backend(events: &[crate::storage::TaskEvent]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "session_backend")
+        .and_then(|event| event.detail.as_deref())
+        .and_then(|detail| {
+            detail
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix("backend="))
+                .map(str::to_string)
+        })
 }
 
 fn classify_executor_error(e: &FactoryError) -> (Stage, String) {

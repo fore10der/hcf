@@ -62,11 +62,20 @@ fn git_fails(dir: &Path, args: &[&str]) -> bool {
         .eq(&false)
 }
 
+/// All controller cases share the process-global `FACTORY_HOME` (and task ids
+/// reset per fresh database), so their per-task lock files, pid files and
+/// task logs would collide across parallel tests. A parallel case holding the
+/// shared `TASK-001` lock can delay another case's post-cancellation lock
+/// acquisition past its 1 s budget, and a foreign pid file can be signalled
+/// by `stop_executor`. Serialize cases for the whole test lifetime.
+static CONTROLLER_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Case {
     _tmp: tempfile::TempDir,
     repo: PathBuf,
     store: Store,
     project_id: String,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
 fn build_config(
@@ -112,6 +121,7 @@ allow = ["file_write", "network", "subprocess"]
 }
 
 async fn setup_with_config(config_template: &str, files: &[(&str, &str)]) -> Case {
+    let serial = CONTROLLER_SERIAL.lock().await;
     touch_factory_home();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -149,6 +159,7 @@ async fn setup_with_config(config_template: &str, files: &[(&str, &str)]) -> Cas
         repo,
         store,
         project_id,
+        _serial: serial,
     }
 }
 
@@ -2907,6 +2918,7 @@ async fn d4_t5_git_inspection_failure_propagates_without_recovery_side_effects()
 }
 
 async fn d2_setup_case() -> Case {
+    let serial = CONTROLLER_SERIAL.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -2941,6 +2953,7 @@ async fn d2_setup_case() -> Case {
         repo,
         store,
         project_id,
+        _serial: serial,
     }
 }
 

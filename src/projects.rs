@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::config::ProjectConfig;
+use crate::config::{ExecutorCatalog, ProjectConfig};
 use crate::error::{FactoryError, Result};
 use crate::git::Git;
 use crate::storage::{Store, TaskRecord};
@@ -100,13 +100,27 @@ impl<'a> Projects<'a> {
         title: &str,
         specification: &str,
     ) -> Result<TaskRecord> {
-        if self.store.get_project(project_id).await?.is_none() {
+        self.submit_with_executor(project_id, title, specification, None)
+            .await
+    }
+
+    /// Persist a submitted task with an explicit executor alias or the
+    /// configuration's default selection. Selection is validated before the
+    /// task row is inserted.
+    pub async fn submit_with_executor(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        executor: Option<&str>,
+    ) -> Result<TaskRecord> {
+        let Some(project) = self.store.get_project(project_id).await? else {
             let projects = self.store.list_projects().await?;
             return Err(FactoryError::UnknownProject {
                 name: project_id.to_string(),
                 available: projects.into_iter().map(|p| p.id).collect(),
             });
-        }
+        };
         let title = title.trim().to_string();
         if title.is_empty() {
             return Err(FactoryError::user("task title must not be empty"));
@@ -114,8 +128,11 @@ impl<'a> Projects<'a> {
         if specification.trim().is_empty() {
             return Err(FactoryError::user("specification must not be empty"));
         }
+        let alias = self
+            .resolve_submission_executor(&project.repo_path, executor)
+            .await?;
         self.store
-            .insert_standalone(project_id, &title, specification)
+            .insert_standalone_with_executor(project_id, &title, specification, alias.as_deref())
             .await
     }
 
@@ -129,17 +146,40 @@ impl<'a> Projects<'a> {
         follow_up_to: &str,
         position: Option<&str>,
     ) -> Result<TaskRecord> {
+        self.submit_follow_up_with_executor(
+            project_id,
+            title,
+            specification,
+            follow_up_to,
+            position,
+            None,
+        )
+        .await
+    }
+
+    /// Submit a follow-up with an explicit executor alias or the
+    /// configuration's default selection. Validation happens before any
+    /// queue or chain mutation.
+    pub async fn submit_follow_up_with_executor(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        follow_up_to: &str,
+        position: Option<&str>,
+        executor: Option<&str>,
+    ) -> Result<TaskRecord> {
         let position = match position {
             None => crate::storage::InsertPosition::Append,
             Some(p) => crate::storage::InsertPosition::parse(p)?,
         };
-        if self.store.get_project(project_id).await?.is_none() {
+        let Some(project) = self.store.get_project(project_id).await? else {
             let projects = self.store.list_projects().await?;
             return Err(FactoryError::UnknownProject {
                 name: project_id.to_string(),
                 available: projects.into_iter().map(|p| p.id).collect(),
             });
-        }
+        };
         let title = title.trim().to_string();
         if title.is_empty() {
             return Err(FactoryError::user("task title must not be empty"));
@@ -147,14 +187,43 @@ impl<'a> Projects<'a> {
         if specification.trim().is_empty() {
             return Err(FactoryError::user("specification must not be empty"));
         }
+        let alias = self
+            .resolve_submission_executor(&project.repo_path, executor)
+            .await?;
         self.store
-            .submit_follow_up(
+            .submit_follow_up_with_executor(
                 project_id,
                 &title,
                 specification,
                 follow_up_to,
                 position,
+                alias.as_deref(),
             )
             .await
+    }
+
+    async fn resolve_submission_executor(
+        &self,
+        repo_path: &str,
+        explicit: Option<&str>,
+    ) -> Result<Option<String>> {
+        let repo = Path::new(repo_path);
+        let config_path = ProjectConfig::config_path(repo);
+        if !config_path.exists() {
+            if let Some(alias) = explicit {
+                return Err(FactoryError::user(format!(
+                    "unknown executor alias '{alias}': project configuration {} is missing",
+                    config_path.display()
+                )));
+            }
+            // Historical/test projects registered without a configuration
+            // keep their legacy unassigned submission behavior.
+            return Ok(None);
+        }
+        let config = ProjectConfig::load(repo)?;
+        let machine = self.store.load_machine_config()?;
+        let catalog = ExecutorCatalog::new(&config, &machine)?;
+        let resolved = catalog.resolve(explicit)?;
+        Ok(Some(resolved.alias))
     }
 }

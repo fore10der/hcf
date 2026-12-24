@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use crate::config::{ExecutorCatalog, ProjectConfig};
 use crate::error::{FactoryError, Result};
 use crate::git::Git;
 use crate::orchestrator::TaskWorkspace;
@@ -182,8 +183,28 @@ pub async fn insert_fix(
     if specification.trim().is_empty() {
         return Err(FactoryError::user("specification must not be empty"));
     }
+    let executor_alias = match store.get_project(&task.project_id).await? {
+        Some(project) => {
+            let repo = Path::new(&project.repo_path);
+            let config_path = ProjectConfig::config_path(repo);
+            if config_path.exists() {
+                let config = ProjectConfig::load(repo)?;
+                let machine = store.load_machine_config()?;
+                let catalog = ExecutorCatalog::new(&config, &machine)?;
+                Some(catalog.resolve(None)?.alias)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let record = match store
-        .insert_corrective_task(failed_id, &title, specification)
+        .insert_corrective_task_with_executor(
+            failed_id,
+            &title,
+            specification,
+            executor_alias.as_deref(),
+        )
         .await
     {
         Ok(record) => record,

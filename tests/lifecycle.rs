@@ -737,6 +737,7 @@ async fn discard_prompt_asks_confirmation() {
         depends_on: None,
         follow_ups: Vec::new(),
         branch_inherited: false,
+        executor_alias: None,
     };
     let prompt = lifecycle::discard_prompt(&task);
     assert!(prompt.contains("TASK-L9"), "{prompt}");

@@ -103,6 +103,11 @@ pub struct TaskRecord {
     /// True when this task must execute on an inherited chain branch and may
     /// never create a replacement branch from the project base branch.
     pub branch_inherited: bool,
+    /// Assigned named executor alias. `None` identifies a historical record
+    /// created before executor aliases existed (or a low-level direct insert)
+    /// that must be resolved to an identifiable legacy executor before
+    /// execution.
+    pub executor_alias: Option<String>,
 }
 
 /// Outcome of an ownership-checked finalization.
@@ -309,13 +314,17 @@ CREATE INDEX IF NOT EXISTS idx_tasks_branch
     ON tasks(project_id, branch);
 "#;
 
-const SCHEMA_VERSION: i64 = 6;
+const MIGRATION_V7: &str = r#"
+ALTER TABLE tasks ADD COLUMN executor_alias TEXT;
+"#;
+
+const SCHEMA_VERSION: i64 = 7;
 
 /// Every column needed to construct a [`TaskRecord`].
 const TASK_COLUMNS: &str = "id, project_id, title, specification, state, submitted_at, started_at, \
 finished_at, outcome, failure_stage, failure_detail, branch, commit_ref, workspace_path, \
 validation_json, executor_output_tail, attempts_used, max_attempts, session_id, \
-claim_generation, depends_on, branch_inherited";
+claim_generation, depends_on, branch_inherited, executor_alias";
 
 /// Complete the result-state -> Terminal transition inside an open
 /// transaction, inserting the terminal event at most once for the current
@@ -668,8 +677,33 @@ impl Store {
             tracing::info!("migrated schema {version} -> 6");
             version = 6;
         }
+        if version < 7 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V7.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(7_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 7");
+            version = 7;
+        }
         let _ = version;
         Ok(())
+    }
+
+    /// Runtime machine configuration using the store's test/alternate path
+    /// when configured, otherwise the standard `FACTORY_HOME` path.
+    pub fn load_machine_config(&self) -> Result<crate::secrets::MachineConfig> {
+        crate::secrets::MachineConfig::load_runtime_at(self.machine_config_path.as_deref())
+    }
+
+    pub fn machine_config_path(&self) -> Option<&Path> {
+        self.machine_config_path.as_deref()
     }
 
     // ----- projects -----
@@ -803,6 +837,7 @@ impl Store {
             depends_on: None,
             follow_ups: Vec::new(),
             branch_inherited: false,
+            executor_alias: None,
         })
     }
 
@@ -904,19 +939,33 @@ impl Store {
         title: &str,
         specification: &str,
     ) -> Result<TaskRecord> {
+        self.insert_standalone_with_executor(project_id, title, specification, None)
+            .await
+    }
+
+    /// Atomically allocate an id, persist a standalone task, its assigned
+    /// executor alias and its initial event.
+    pub async fn insert_standalone_with_executor(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        executor_alias: Option<&str>,
+    ) -> Result<TaskRecord> {
         let at = now_iso();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = allocate_task_id_tx(&mut tx).await?;
         sqlx::query(
             "INSERT INTO tasks
-                (id, project_id, title, specification, state, submitted_at)
-             VALUES (?, ?, ?, ?, 'queued', ?)",
+                (id, project_id, title, specification, state, submitted_at, executor_alias)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?)",
         )
         .bind(&id)
         .bind(project_id)
         .bind(title)
         .bind(specification)
         .bind(&at)
+        .bind(executor_alias)
         .execute(&mut *tx)
         .await?;
         sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
@@ -940,6 +989,29 @@ impl Store {
         specification: &str,
         follow_up_to: &str,
         position: InsertPosition,
+    ) -> Result<TaskRecord> {
+        self.submit_follow_up_with_executor(
+            project_id,
+            title,
+            specification,
+            follow_up_to,
+            position,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically submit a follow-up task into the linear chain of
+    /// `follow_up_to`, persisting its assigned executor alias with the
+    /// blocking/queued state.
+    pub async fn submit_follow_up_with_executor(
+        &self,
+        project_id: &str,
+        title: &str,
+        specification: &str,
+        follow_up_to: &str,
+        position: InsertPosition,
+        executor_alias: Option<&str>,
     ) -> Result<TaskRecord> {
         let at = now_iso();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -997,8 +1069,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO tasks
                 (id, project_id, title, specification, state, submitted_at,
-                 branch, depends_on, branch_inherited)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                 branch, depends_on, branch_inherited, executor_alias)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
         )
         .bind(&id)
         .bind(project_id)
@@ -1008,6 +1080,7 @@ impl Store {
         .bind(&at)
         .bind(&branch)
         .bind(anchor.as_ref().map(|a| a.id.as_str()))
+        .bind(executor_alias)
         .execute(&mut *tx)
         .await?;
         sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
@@ -1055,6 +1128,19 @@ impl Store {
         title: &str,
         specification: &str,
     ) -> Result<TaskRecord> {
+        self.insert_corrective_task_with_executor(failed_id, title, specification, None)
+            .await
+    }
+
+    /// Atomically insert a corrective task before a failed task, persisting
+    /// its assigned executor alias with its chain state.
+    pub async fn insert_corrective_task_with_executor(
+        &self,
+        failed_id: &str,
+        title: &str,
+        specification: &str,
+        executor_alias: Option<&str>,
+    ) -> Result<TaskRecord> {
         let at = now_iso();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (chain, index) = load_chain_tx(&mut tx, failed_id).await?;
@@ -1090,8 +1176,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO tasks
                 (id, project_id, title, specification, state, submitted_at,
-                 branch, depends_on, branch_inherited)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                 branch, depends_on, branch_inherited, executor_alias)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
         )
         .bind(&id)
         .bind(&failed.project_id)
@@ -1101,6 +1187,7 @@ impl Store {
         .bind(&at)
         .bind(&branch)
         .bind(predecessor.as_ref().map(|p| p.id.as_str()))
+        .bind(executor_alias)
         .execute(&mut *tx)
         .await?;
         sqlx::query("INSERT INTO task_events (task_id, at, kind, detail) VALUES (?, ?, 'submitted', NULL)")
@@ -2009,6 +2096,29 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Resolve and persist the legacy executor alias for a historical task
+    /// that has no recorded alias. Only the current claiming execution may
+    /// assign it, and an existing alias is never overwritten.
+    pub async fn set_executor_alias_owned(
+        &self,
+        id: &str,
+        claim_generation: i64,
+        alias: &str,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE tasks SET executor_alias = ?
+             WHERE id = ? AND claim_generation = ?
+               AND state IN ('running', 'validating')
+               AND executor_alias IS NULL",
+        )
+        .bind(alias)
+        .bind(id)
+        .bind(claim_generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() > 0)
     }
 
     /// Persist workspace/branch evidence only while the current execution
@@ -2977,6 +3087,7 @@ struct TaskRow {
     claim_generation: i64,
     depends_on: Option<String>,
     branch_inherited: i64,
+    executor_alias: Option<String>,
 }
 
 impl TaskRow {
@@ -3005,6 +3116,7 @@ impl TaskRow {
             depends_on: self.depends_on,
             follow_ups: Vec::new(),
             branch_inherited: self.branch_inherited != 0,
+            executor_alias: self.executor_alias,
         }
     }
 }

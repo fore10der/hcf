@@ -460,6 +460,9 @@ impl CommandExecutor {
             });
         }
 
+        let executor = config.executor.as_ref().ok_or_else(|| {
+            FactoryError::user("no executor is configured for this execution")
+        })?;
         let persistent = session.mode == SessionMode::Persistent;
         let restoring = persistent && session.session_id.is_some();
 
@@ -468,12 +471,12 @@ impl CommandExecutor {
         // whitespace would make /bin/sh run them as a separate command
         // (exit 127). Trailing whitespace is shell-insignificant, so trim
         // before appending for both start and resume.
-        let mut effective_command = config.executor.command.trim_end().to_owned();
+        let mut effective_command = executor.command.trim_end().to_owned();
         if persistent {
             let args = if restoring {
-                config.executor.session.resume_args()
+                executor.session.resume_args()
             } else {
-                config.executor.session.start_args()
+                executor.session.start_args()
             };
             if !args.is_empty() {
                 effective_command.push(' ');
@@ -527,7 +530,7 @@ impl CommandExecutor {
             .env("CI", "1");
         // Applicable project environment (R28): ambient environment plus
         // configured additions; credentials stay ambient, never in config.
-        for (k, v) in &config.executor.env {
+        for (k, v) in &executor.env {
             cmd.env(k, v);
         }
         // Factory-owned session context cannot be overridden by project env.
@@ -566,7 +569,7 @@ impl CommandExecutor {
         let meta_path = self.task_pid_meta_path(&task_id)?;
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
-            command: config.executor.command.clone(),
+            command: executor.command.clone(),
             message: e.to_string(),
         })?;
         launch.close_inherited_fds();
@@ -576,7 +579,7 @@ impl CommandExecutor {
                 // Still our unreaped child; do not leave an untracked tree.
                 unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 FactoryError::ExecutorStartup {
-                    command: config.executor.command.clone(),
+                    command: executor.command.clone(),
                     message: format!("cannot register executor group: {e}"),
                 }
             })?;
@@ -605,7 +608,7 @@ impl CommandExecutor {
             capture_stream(&mut rx, reporter, logging, secret_values).await
         });
 
-        let timeout = Duration::from_secs(config.executor.timeout_seconds.max(1));
+        let timeout = Duration::from_secs(executor.timeout_seconds.max(1));
         let run = async {
             let status = child
                 .wait()
@@ -658,7 +661,7 @@ impl CommandExecutor {
                     exit_code: None,
                     output: format!(
                         "executor timed out after {}s; process group terminated",
-                        config.executor.timeout_seconds
+                        executor.timeout_seconds
                     ),
                     session_id: None,
                 }
@@ -787,14 +790,17 @@ mod tests {
             project: ProjectSection {
                 name: "p".into(),
                 base_branch: "main".into(),
+                default_executor: None,
             },
-            executor: ExecutorSection {
+            executor: Some(ExecutorSection {
+                description: None,
                 command: command.into(),
                 timeout_seconds: 10,
                 max_attempts: 10,
                 env: Default::default(),
                 session: SessionSection::default(),
-            },
+            }),
+            executors: Default::default(),
             validation: Default::default(),
             permissions: PermissionSection {
                 allow: vec!["file_write".into(), "git_read".into()],
@@ -1297,6 +1303,8 @@ mod tests {
         // Repository config cannot override a machine-managed secret.
         config
             .executor
+            .as_mut()
+            .unwrap()
             .env
             .insert(name_a.clone(), "repo-value".into());
 
@@ -1506,7 +1514,7 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let mut config = test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
-        config.executor.timeout_seconds = 1;
+        config.executor.as_mut().unwrap().timeout_seconds = 1;
         config.permissions.allow.push("subprocess".into());
         let started = std::time::Instant::now();
         let outcome = execute_with_task_log(
@@ -1667,7 +1675,7 @@ printf 'work\n' > made.txt
             shell_quote(&script.to_string_lossy())
         ));
         config.permissions.allow.push("subprocess".into());
-        config.executor.session = SessionSection {
+        config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Persistent,
             start_args: None,
             resume_args: None,
@@ -1721,7 +1729,7 @@ printf 'work\n' > work.txt
                 shell_quote(&script.to_string_lossy())
             ));
             config.permissions.allow.push("subprocess".into());
-            config.executor.session = SessionSection {
+            config.executor.as_mut().unwrap().session = SessionSection {
                 mode: SessionMode::Persistent,
                 start_args: Some("--start".into()),
                 resume_args: Some("--resume".into()),
@@ -1885,7 +1893,7 @@ inject = ["TYPESAFE_API_KEY"]
         let mut config = base_config(
             "printf '%s|%s' \"${FACTORY_SESSION_DIR-unset}\" \"${FACTORY_SESSION_PATH-unset}\" > env.txt",
         );
-        config.executor.session = SessionSection {
+        config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Stateless,
             start_args: Some("--should-not-appear".into()),
             resume_args: Some("--should-not-appear-resume".into()),
@@ -1936,7 +1944,7 @@ printf 'ok\n' > done.txt
         .unwrap();
         let mut config = base_config(&format!("sh {}", shell_quote(&script.to_string_lossy())));
         config.permissions.allow.push("subprocess".into());
-        config.executor.session = SessionSection {
+        config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Persistent,
             start_args: Some(r#"--session-dir="$FACTORY_SESSION_DIR""#.into()),
             resume_args: Some(r#"--resume="$FACTORY_SESSION_PATH""#.into()),
@@ -1999,7 +2007,7 @@ printf 'ok\n' > done.txt
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let mut config = base_config("touch should-not-run");
-        config.executor.session = SessionSection {
+        config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Persistent,
             start_args: Some("--start".into()),
             resume_args: Some("--resume".into()),
@@ -2078,7 +2086,7 @@ fi
     ) {
         let mut config: ProjectConfig = toml::from_str(config_text).unwrap();
         config.validate().unwrap();
-        assert!(config.executor.session.is_persistent());
+        assert!(config.executor.as_ref().unwrap().session.is_persistent());
         config.permissions.allow.push("subprocess".into());
         let worktree = tmp.join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
@@ -2144,10 +2152,11 @@ fi
         let mock = write_mock_agent(tmp.path());
         let config_text = template_with_mock_command(&template, &mock);
         let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
+        let parsed_executor = parsed.executor.as_ref().unwrap();
         assert!(
-            parsed.executor.command.ends_with(" \n"),
+            parsed_executor.command.ends_with(" \n"),
             "fixture must keep the template trailing whitespace: {:?}",
-            parsed.executor.command
+            parsed_executor.command
         );
         persistent_multiline_command_delivers_session_args(&config_text, "ML", tmp.path())
             .await;
@@ -2161,10 +2170,11 @@ fi
         let config_text =
             template_with_mock_command(&template, &mock).replace('\n', "\r\n");
         let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
+        let parsed_executor = parsed.executor.as_ref().unwrap();
         assert!(
-            parsed.executor.command.ends_with(" \r\n"),
+            parsed_executor.command.ends_with(" \r\n"),
             "CRLF fixture must keep trailing whitespace: {:?}",
-            parsed.executor.command
+            parsed_executor.command
         );
         persistent_multiline_command_delivers_session_args(&config_text, "MLCRLF", tmp.path())
             .await;
@@ -2177,7 +2187,7 @@ fi
         let config_text =
             template_with_mock_command(&ProjectConfig::template("demo"), &mock);
         let mut config: ProjectConfig = toml::from_str(&config_text).unwrap();
-        config.executor.session = SessionSection::default();
+        config.executor.as_mut().unwrap().session = SessionSection::default();
         config.permissions.allow.push("subprocess".into());
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();

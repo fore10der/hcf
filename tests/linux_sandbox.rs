@@ -59,14 +59,17 @@ fn config(command: &str, allow: &[&str]) -> ProjectConfig {
         project: ProjectSection {
             name: "p".into(),
             base_branch: "main".into(),
+            default_executor: None,
         },
-        executor: ExecutorSection {
+        executor: Some(ExecutorSection {
+            description: None,
             command: command.into(),
             timeout_seconds: 20,
             max_attempts: 10,
             env: BTreeMap::new(),
             session: SessionSection::default(),
-        },
+        }),
+        executors: Default::default(),
         validation: Default::default(),
         permissions: PermissionSection {
             allow: allow.iter().map(|s| s.to_string()).collect(),
@@ -356,7 +359,7 @@ esac
         &format!("TEST_ASSIGNMENT='a b' {} 2>&1", factory::executor::shell_quote(&script.to_string_lossy())),
         &["file_write", "network"],
     );
-    cfg.executor.session = SessionSection {
+    cfg.executor.as_mut().unwrap().session = SessionSection {
         mode: SessionMode::Persistent,
         start_args: Some(r#"--session-dir="$FACTORY_SESSION_DIR""#.into()),
         resume_args: Some(r#"--resume="$FACTORY_SESSION_PATH""#.into()),
@@ -478,7 +481,7 @@ async fn sandbox_timeout_terminates_descendants() {
         "sleep 30 & echo $! > child.pid; wait",
         &["file_write", "network", "subprocess"],
     );
-    cfg.executor.timeout_seconds = 1;
+    cfg.executor.as_mut().unwrap().timeout_seconds = 1;
     let outcome = executor
         .execute(ExecutionRequest {
             task_id: format!("TASK-LINUX-TIMEOUT-{id}"),
