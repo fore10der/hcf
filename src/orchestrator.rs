@@ -1328,7 +1328,10 @@ impl Orchestrator {
                 ));
             }
 
-            // Verify that the attempt produced an implementation.
+            // Record whether the attempt produced an implementation. Independent
+            // validation must still run for an unchanged workspace so a failing
+            // suite is classified as FAILED/EXHAUSTED; only a passing or skipped
+            // validation with no changes is a ChangeVerification error.
             let changed = match self.git.has_changes(&ws.worktree).await {
                 Ok(changed) => changed,
                 Err(e) => {
@@ -1359,33 +1362,6 @@ impl Orchestrator {
                     ));
                 }
             };
-            if !changed {
-                let detail = "executor produced no implementation changes".to_string();
-                self.persist_attempt_outcome(
-                    task,
-                    reporter,
-                    &ws,
-                    attempt,
-                    max_attempts,
-                    &started_at,
-                    Some(&outcome),
-                    evidence_tail.clone(),
-                    None,
-                    None,
-                    session_id.clone(),
-                    "ERROR",
-                    Some(detail.clone()),
-                )
-                .await?;
-                return Err(stage_fail_full(
-                    FailureOutcome::Error,
-                    Stage::ChangeVerification,
-                    detail,
-                    &ws,
-                    latest_validation_json.clone(),
-                    evidence_tail,
-                ));
-            }
 
             if self.task_stopped(task).await? {
                 return Ok(());
@@ -1406,6 +1382,23 @@ impl Orchestrator {
                     .await?;
                 if self.task_stopped(task).await? {
                     return Ok(());
+                }
+                if !changed {
+                    return self
+                        .fail_without_implementation_changes(
+                            task,
+                            reporter,
+                            &ws,
+                            attempt,
+                            max_attempts,
+                            &started_at,
+                            &outcome,
+                            evidence_tail,
+                            report_json,
+                            Some("SKIPPED"),
+                            session_id,
+                        )
+                        .await;
                 }
                 return self
                     .commit_and_finish(
@@ -1483,6 +1476,23 @@ impl Orchestrator {
                 (_, Some(ValidationVerdict::Pass)) => {
                     if self.task_stopped(task).await? {
                         return Ok(());
+                    }
+                    if !changed {
+                        return self
+                            .fail_without_implementation_changes(
+                                task,
+                                reporter,
+                                &ws,
+                                attempt,
+                                max_attempts,
+                                &started_at,
+                                &outcome,
+                                evidence_tail,
+                                validation_json,
+                                Some(&verdict_str),
+                                session_id,
+                            )
+                            .await;
                     }
                     return self
                         .commit_and_finish(
@@ -1695,6 +1705,48 @@ impl Orchestrator {
             stage: Stage::Execution,
             detail: e.to_string(),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_without_implementation_changes(
+        &self,
+        task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
+        ws: &TaskWorkspace,
+        attempt: u32,
+        max_attempts: u32,
+        started_at: &str,
+        outcome: &ExecutionOutcome,
+        evidence_tail: Option<String>,
+        validation_json: Option<String>,
+        validation_verdict: Option<&str>,
+        session_id: Option<String>,
+    ) -> std::result::Result<(), PipelineFailure> {
+        let detail = "executor produced no implementation changes".to_string();
+        self.persist_attempt_outcome(
+            task,
+            reporter,
+            ws,
+            attempt,
+            max_attempts,
+            started_at,
+            Some(outcome),
+            evidence_tail.clone(),
+            validation_json.clone(),
+            validation_verdict,
+            session_id,
+            "ERROR",
+            Some(detail.clone()),
+        )
+        .await?;
+        Err(stage_fail_full(
+            FailureOutcome::Error,
+            Stage::ChangeVerification,
+            detail,
+            ws,
+            validation_json,
+            evidence_tail,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

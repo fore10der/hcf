@@ -127,6 +127,8 @@ Named executors and machine-wide defaults live in `$FACTORY_HOME/config.toml` (d
 ```sh
 factory executors                     # global definitions outside a project
 factory executors --project career-ops # effective definitions for one project
+factory config migrate --dry-run       # preview optional [executor] -> [executors.legacy] conversion
+factory config migrate                 # apply validated conversion with a byte-identical backup
 ```
 
 Submit an existing specification and start the foreground worker. `--executor` / `-e` selects a configured alias for that task; omitting it uses the shared configured default. The JSON receipt reports the committed executor.

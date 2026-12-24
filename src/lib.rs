@@ -6,6 +6,7 @@
 //! (executor trait), per R3.
 pub mod cli;
 pub mod config;
+pub mod config_migrate;
 pub mod error;
 pub mod executor;
 mod executor_group;

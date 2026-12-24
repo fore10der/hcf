@@ -141,6 +141,68 @@ A machine with no global executors still initializes usable projects: the
 generated configuration contains the self-contained `[executor]` template
 shown above.
 
+### Optional migration from `[executor]` to `[executors.legacy]`
+
+Runtime support for `[executor]` remains; conversion is optional and never
+runs automatically. Preview and apply it explicitly for the resolved project:
+
+```sh
+factory config migrate --dry-run   # proposed alias, effective default, conflicts; writes nothing
+factory config migrate             # validated conversion with byte-identical backup
+factory config migrate --project career-ops
+```
+
+The conversion rewrites `.factory/config.toml` only:
+
+- `[executor]` becomes `[executors.legacy]`, with nested `[executor.env]`
+  and `[executor.session]` becoming `[executors.legacy.env]` and
+  `[executors.legacy.session]`. Command content and quoting, timeout,
+  attempts, environment and session arguments are preserved, as are named
+  executors and unrelated `[project]`, `[validation]`, `[permissions]` and
+  `[logging]` settings.
+- An explicit `[project] default_executor` is preserved. Without one,
+  `default_executor = "legacy"` is added so a global default cannot redirect
+  the project.
+- Original and proposed files are validated and must resolve equivalently.
+  Invalid TOML/settings, unreadable files, `[executor]` +
+  `[executors.legacy]` conflicts, and unsafe conversions fail with exit 2
+  and a diagnostic that does not echo command or environment values.
+- Already converted files and named-executor-only files succeed unchanged:
+  no rewrite, no backup.
+- Before replacement, a byte-identical backup is created next to the file
+  (`config.toml.backup`, then `config.toml.backup.1`, …) without
+  overwriting existing backups, and original access permissions are kept.
+  Replacement is atomic; concurrent edits are detected and never
+  overwritten; backup failure prevents replacement; install failure leaves
+  the original active and report the backup path. Recover by copying the
+  reported backup back to `.factory/config.toml`.
+
+```toml
+# before
+[project]
+name = "career-ops"
+[executor]
+command = "my-agent --run"
+[executor.env]
+PROFILE = "local"
+
+# after
+[project]
+name = "career-ops"
+default_executor = "legacy"
+[executors.legacy]
+command = "my-agent --run"
+[executors.legacy.env]
+PROFILE = "local"
+```
+
+This is a project TOML cleanup only: it does not move or edit
+`$FACTORY_HOME/config.toml`, does not rewrite database task rows, and has no
+automatic database migration. Previously assigned `legacy` tasks, pending
+historical tasks lacking an alias, paused/retryable tasks and compatible
+persistent sessions continue to use the same legacy executor and never
+switch to another configured default.
+
 ### `[project]`
 
 - `name` — display name; the slugified form is the project id used by

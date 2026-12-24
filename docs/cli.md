@@ -67,6 +67,93 @@ factory executors
 factory executors --project hcf
 ```
 
+### `factory config migrate [--dry-run] [--project <id>]`
+
+Optionally convert the resolved project's legacy `[executor]` section into
+the named `[executors.legacy]` form in `.factory/config.toml`.
+
+- Project resolution matches `factory executors`: `--project <id>` selects a
+  registered project explicitly; otherwise the registered repository of the
+  current directory is used.
+- The command converts `[executor]` to `[executors.legacy]`, including
+  `[executor.env]` and `[executor.session]` into
+  `[executors.legacy.env]` and `[executors.legacy.session]`. Command text
+  and quoting semantics, timeout, attempts, environment, session arguments,
+  named executors, and unrelated `[project]`, `[validation]`,
+  `[permissions]` and `[logging]` settings are preserved.
+- An explicit `[project] default_executor` is kept unchanged. Without one,
+  `default_executor = "legacy"` is written so the global
+  `[execution] default_executor` cannot redirect this project.
+- Original and proposed files are both validated, and effective executor
+  resolution must remain equivalent. Invalid TOML or settings, unreadable
+  files, conflicting `[executor]` + `[executors.legacy]` definitions, and
+  conversions that cannot be proven equivalent fail with exit 2 and an
+  actionable diagnostic. Diagnostics never echo command or environment
+  values. No replacement template is generated.
+- `--dry-run` prints the proposed alias (`legacy`), the effective default,
+  conflicts (`none` on a valid plan) and the backup path that would be used.
+  It writes no files, creates no backup, and never changes tasks or the
+  database.
+- A real run creates a byte-identical backup next to the configuration
+  (`config.toml.backup`, then `config.toml.backup.1`, … without overwriting
+  existing backups), preserves the original file access permissions on the
+  backup and replacement, refuses to overwrite a concurrently edited file,
+  and installs the validated configuration by atomic replacement in the
+  same directory. Backup creation failure prevents replacement; install
+  failure leaves the original active and the backup recoverable. The backup
+  location is reported. Backups are ordinary files: restore one by copying
+  it back to `.factory/config.toml`.
+- Files already using `[executors.legacy]` and named-executor-only files are
+  successful no-ops: nothing is rewritten and no backup is created.
+
+```sh
+factory config migrate --dry-run
+factory config migrate
+factory config migrate --project career-ops --dry-run
+```
+
+Example conversion:
+
+```toml
+# before
+[project]
+name = "career-ops"
+
+[executor]
+command = "my-agent --run"
+timeout_seconds = 3600
+max_attempts = 4
+[executor.env]
+PROFILE = "local"
+[executor.session]
+mode = "persistent"
+resume_args = '--resume="$FACTORY_SESSION_PATH"'
+```
+
+```toml
+# after
+[project]
+name = "career-ops"
+default_executor = "legacy"
+
+[executors.legacy]
+command = "my-agent --run"
+timeout_seconds = 3600
+max_attempts = 4
+[executors.legacy.env]
+PROFILE = "local"
+[executors.legacy.session]
+mode = "persistent"
+resume_args = '--resume="$FACTORY_SESSION_PATH"'
+```
+
+This is an optional project-file cleanup only. Runtime legacy `[executor]`
+support remains, no automatic conversion runs, global configuration is not
+moved or edited, and task rows are never rewritten: existing tasks assigned
+to `legacy`, pending historical tasks with no alias, paused tasks and
+retryable tasks keep resolving the same `legacy` definition and compatible
+persistent sessions.
+
 ### `factory list [--project <id>] [--json]`
 
 Show the inbox. `--json` emits an array with id, project, title, state,

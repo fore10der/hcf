@@ -120,6 +120,17 @@ pub enum Commands {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Inspect or convert a project's legacy [executor] section to [executors.legacy]
+    ///
+    /// Operates on .factory/config.toml of the project resolved from the
+    /// current repository (or --project). Preview with --dry-run. Runtime
+    /// legacy support remains, and tasks, the database and the global
+    /// machine configuration are never modified or rewritten.
+    #[command(after_help = "Examples:\n  factory config migrate --dry-run\n  factory config migrate\n  factory config migrate --project hcf --dry-run")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// List tasks in the inbox
     List {
         /// Filter by project
@@ -207,6 +218,19 @@ pub enum Commands {
 }
 
 #[derive(Subcommand)]
+pub enum ConfigAction {
+    /// Convert [executor] and [executor.env]/[executor.session] into [executors.legacy]
+    Migrate {
+        /// Report the proposed alias, effective default and conflicts without writing or creating backups
+        #[arg(long)]
+        dry_run: bool,
+        /// Project id (defaults to the registered repository of the current directory)
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum NotificationsAction {
     /// Send a test Telegram message using the configured chat and credentials
     Test,
@@ -263,6 +287,11 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
             executor,
         } => cmd_submit(file, project, title, executor).await,
         Commands::Executors { project } => cmd_executors(project).await,
+        Commands::Config { action } => match action {
+            ConfigAction::Migrate { dry_run, project } => {
+                cmd_config_migrate(dry_run, project).await
+            }
+        },
         Commands::List { project, json } => cmd_list(project, json).await,
         Commands::Show { task, json } => cmd_show(&task, json).await,
         Commands::Remove { task } => cmd_remove(&task).await,
@@ -304,6 +333,10 @@ async fn open_store() -> Result<Store> {
         Err(e) => tracing::warn!("legacy task log migration failed: {e}"),
     }
     Ok(store)
+}
+
+async fn open_store_read_only() -> Result<Store> {
+    Store::open_read_only(&paths::database_path()?).await
 }
 
 fn init_tracing() {
@@ -450,6 +483,103 @@ async fn cmd_executors(project: Option<String>) -> Result<std::process::ExitCode
             }
         }
         println!("{}", line.trim_end());
+    }
+    Ok(exit_ok())
+}
+
+async fn cmd_config_migrate(
+    dry_run: bool,
+    project: Option<String>,
+) -> Result<std::process::ExitCode> {
+    let store = open_store_read_only().await?;
+    let record = match project {
+        Some(id) => match store.get_project(&id).await? {
+            Some(record) => record,
+            None => {
+                let all = store.list_projects().await?;
+                return Err(FactoryError::UnknownProject {
+                    name: id,
+                    available: all.into_iter().map(|p| p.id).collect(),
+                });
+            }
+        },
+        None => {
+            let cwd = std::env::current_dir()?;
+            let projects = Projects::new(&store);
+            projects.resolve_cwd_project(&cwd).await?
+        }
+    };
+    let machine = store.load_machine_config().map_err(|e| {
+        FactoryError::user(format!(
+            "invalid machine configuration: {}",
+            crate::config_migrate::sanitize_diagnostic(&e.to_string())
+        ))
+    })?;
+    let plan = crate::config_migrate::ConfigMigrationPlan::plan_project(
+        Path::new(&record.repo_path),
+        &machine,
+    )?;
+    if let Some(reason) = plan.unchanged_reason() {
+        println!(
+            "config migration: no changes needed for {}",
+            plan.config_path().display()
+        );
+        println!("action: none");
+        println!("reason: {}", reason.as_str());
+        println!("proposed alias: {}", plan.proposed_alias().unwrap_or("none"));
+        println!(
+            "effective default: {}",
+            plan.effective_default().unwrap_or("none")
+        );
+        println!("conflicts: none");
+        if dry_run {
+            println!("mode: dry-run (no files modified)");
+        }
+        return Ok(exit_ok());
+    }
+    if dry_run {
+        println!(
+            "config migration preview (dry-run): {}",
+            plan.config_path().display()
+        );
+        println!("action: convert [executor] to [executors.legacy]");
+        println!("proposed alias: {}", plan.proposed_alias().unwrap_or("legacy"));
+        println!(
+            "effective default: {}",
+            plan.effective_default().unwrap_or("none")
+        );
+        println!(
+            "conflicts: {}",
+            if plan.conflicts().is_empty() {
+                "none".to_string()
+            } else {
+                plan.conflicts().join("; ")
+            }
+        );
+        match plan.next_backup_path() {
+            Some(path) => println!("backup: would create {}", path.display()),
+            None => println!("backup: no unused backup filename available"),
+        }
+        println!("no files were modified and no backup was created; re-run without --dry-run to apply");
+        return Ok(exit_ok());
+    }
+    let outcome = plan.apply()?;
+    println!(
+        "migrated configuration: {}",
+        outcome.config_path.display()
+    );
+    println!("action: convert [executor] to [executors.legacy]");
+    println!(
+        "proposed alias: {}",
+        outcome.proposed_alias.as_deref().unwrap_or("legacy")
+    );
+    println!(
+        "effective default: {}",
+        outcome.effective_default.as_deref().unwrap_or("none")
+    );
+    println!("conflicts: none");
+    if let Some(backup) = &outcome.backup {
+        println!("backup: {}", backup.display());
     }
     Ok(exit_ok())
 }

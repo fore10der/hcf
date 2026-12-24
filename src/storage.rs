@@ -558,6 +558,57 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an existing database without creating or migrating it. Used by
+    /// inspection-only commands such as configuration migration previews so
+    /// they never mutate storage.
+    pub async fn open_read_only(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Err(FactoryError::user(format!(
+                "factory storage database {} does not exist; run `factory init` in your repository first",
+                path.display()
+            )));
+        }
+        let options = || {
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false)
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(10))
+        };
+        let mut wal_name = path.as_os_str().to_os_string();
+        wal_name.push("-wal");
+        let has_wal = PathBuf::from(wal_name).exists();
+        let pool = if has_wal {
+            // A live/uncheckpointed WAL requires shared-memory access.
+            match SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options())
+                .await
+            {
+                Ok(pool) => pool,
+                Err(_) => {
+                    SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(options().immutable(true))
+                        .await?
+                }
+            }
+        } else {
+            // No WAL: open immutably so SQLite never creates -wal/-shm files
+            // during an inspection-only command.
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options().immutable(true))
+                .await?
+        };
+        Ok(Store {
+            pool,
+            machine_config_path: None,
+            fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        })
+    }
+
     /// Test/alternate machine configuration path; defaults to FACTORY_HOME.
     pub fn with_machine_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.machine_config_path = Some(path.into());

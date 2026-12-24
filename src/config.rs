@@ -7,7 +7,7 @@ use crate::error::{FactoryError, Result};
 use crate::secrets::MachineConfig;
 
 /// Per-project configuration stored at `.factory/config.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub project: ProjectSection,
@@ -27,7 +27,7 @@ pub struct ProjectConfig {
     pub logging: LoggingSection,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSection {
     pub name: String,
@@ -402,7 +402,7 @@ pub enum ValidationRunner {
     GoTest,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationSection {
     /// Commands run after every implementation or repair attempt.
@@ -541,7 +541,7 @@ impl Default for ValidationSection {
 }
 
 /// Permitted operations for the executor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionSection {
     /// Operations the executor may perform. Unsupported operations fail
