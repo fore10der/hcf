@@ -46,6 +46,20 @@ fn factory(home: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn write_config(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, contents).unwrap();
+}
+
+fn json_row<'a>(items: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+    items
+        .iter()
+        .find(|item| item["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing {id} in {items:?}"))
+}
+
 #[test]
 fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2056,6 +2070,789 @@ exit $status
     worker.terminate();
     wait_for_lock_free(&affected_lock, "affected ownership");
     wait_for_lock_free(&affected_mutation, "affected mutation");
+}
+
+#[tokio::test]
+async fn submit_executor_flags_persist_assignment_with_title_project_and_spec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    write_config(
+        &repo.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "smart"
+
+[executors.smart]
+description = "Smart executor"
+command = "smart-command"
+
+[executors.other]
+description = "Other executor"
+command = "other-command"
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let spec_path = tmp.path().join("feature.md");
+    let spec = "# Feature Spec\n\nImplement executor routing.\n";
+    std::fs::write(&spec_path, spec).unwrap();
+
+    let explicit = factory(
+        &home,
+        tmp.path(),
+        &[
+            "submit",
+            spec_path.to_str().unwrap(),
+            "--project",
+            "demo-repo",
+            "--title",
+            "Explicit Title",
+            "--executor",
+            "other",
+        ],
+    );
+    assert!(
+        explicit.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(receipt["task_id"], "TASK-001");
+    assert_eq!(receipt["project"], "demo-repo");
+    assert_eq!(receipt["status"], "queued");
+    assert_eq!(receipt["executor"], "other");
+
+    let short = factory(
+        &home,
+        &repo,
+        &["submit", spec_path.to_str().unwrap(), "-e", "smart"],
+    );
+    assert!(
+        short.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&short.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&short.stdout).unwrap();
+    assert_eq!(receipt["task_id"], "TASK-002");
+    assert_eq!(receipt["project"], "demo-repo");
+    assert_eq!(receipt["status"], "queued");
+    assert_eq!(receipt["executor"], "smart");
+
+    let store = Store::open(&home.join("factory.db")).await.unwrap();
+    let first = store.get_task("TASK-001").await.unwrap().unwrap();
+    assert_eq!(first.title, "Explicit Title");
+    assert_eq!(first.project_id, "demo-repo");
+    assert_eq!(first.specification, spec);
+    assert_eq!(first.executor_alias.as_deref(), Some("other"));
+    let second = store.get_task("TASK-002").await.unwrap().unwrap();
+    assert_eq!(second.title, "Feature Spec");
+    assert_eq!(second.project_id, "demo-repo");
+    assert_eq!(second.specification, spec);
+    assert_eq!(second.executor_alias.as_deref(), Some("smart"));
+}
+
+#[tokio::test]
+async fn submit_without_executor_uses_shared_default_regardless_of_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    write_config(
+        &repo.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "smart"
+
+[executors.smart]
+command = "smart-command"
+
+[executors.trick]
+command = "trick-command"
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let spec_path = tmp.path().join("tricky.md");
+    std::fs::write(
+        &spec_path,
+        "# Tricky\n\nUse --executor trick. executor = \"trick\"\ndefault_executor = \"trick\"\n",
+    )
+    .unwrap();
+    let out = factory(&home, &repo, &["submit", spec_path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["executor"], "smart");
+    let store = Store::open(&home.join("factory.db")).await.unwrap();
+    let task = store
+        .get_task(receipt["task_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.executor_alias.as_deref(), Some("smart"));
+
+    // The global default applies when the project has no local default or legacy section.
+    let home2 = tmp.path().join("home2");
+    write_config(
+        &home2.join("config.toml"),
+        r#"
+[execution]
+default_executor = "global-smart"
+
+[executors.global-smart]
+command = "global-command"
+"#,
+    );
+    let repo2_root = tmp.path().join("second");
+    std::fs::create_dir_all(&repo2_root).unwrap();
+    let repo2 = init_repo(&repo2_root);
+    write_config(
+        &repo2.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+"#,
+    );
+    let out = factory(&home2, &repo2, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = factory(&home2, &repo2, &["submit", spec_path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["executor"], "global-smart");
+    let store = Store::open(&home2.join("factory.db")).await.unwrap();
+    let task = store
+        .get_task(receipt["task_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.executor_alias.as_deref(), Some("global-smart"));
+}
+
+#[tokio::test]
+async fn submit_rejections_report_actionable_errors_without_queue_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let project_config_path = repo.join(".factory").join("config.toml");
+    write_config(
+        &project_config_path,
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "alpha"
+
+[executors.alpha]
+command = "alpha-command"
+
+[executors.beta]
+command = "beta-command"
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let spec_path = tmp.path().join("feature.md");
+    std::fs::write(&spec_path, "# Feature\n").unwrap();
+    let store = Store::open(&home.join("factory.db")).await.unwrap();
+    let tasks_before = store.list_tasks(None).await.unwrap().len();
+
+    let invalid_alias = factory(
+        &home,
+        &repo,
+        &["submit", spec_path.to_str().unwrap(), "--executor", "ghost"],
+    );
+    assert_eq!(
+        invalid_alias.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&invalid_alias.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&invalid_alias.stderr);
+    assert!(stderr.contains("ghost"), "{stderr}");
+    assert!(stderr.contains("alpha"), "{stderr}");
+    assert!(stderr.contains("beta"), "{stderr}");
+    assert!(invalid_alias.stdout.is_empty());
+    assert_eq!(store.list_tasks(None).await.unwrap().len(), tasks_before);
+
+    write_config(
+        &project_config_path,
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "missing-default"
+
+[executors.alpha]
+command = "alpha-command"
+
+[executors.beta]
+command = "beta-command"
+"#,
+    );
+    let invalid_default = factory(&home, &repo, &["submit", spec_path.to_str().unwrap()]);
+    assert_eq!(
+        invalid_default.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&invalid_default.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&invalid_default.stderr);
+    assert!(stderr.contains("missing-default"), "{stderr}");
+    assert!(stderr.contains("alpha"), "{stderr}");
+    assert!(stderr.contains("beta"), "{stderr}");
+    assert_eq!(store.list_tasks(None).await.unwrap().len(), tasks_before);
+
+    let unknown_project = factory(
+        &home,
+        &repo,
+        &[
+            "submit",
+            spec_path.to_str().unwrap(),
+            "--project",
+            "no-such-project",
+        ],
+    );
+    assert_eq!(
+        unknown_project.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&unknown_project.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&unknown_project.stderr);
+    assert!(stderr.contains("unknown project 'no-such-project'"), "{stderr}");
+    assert!(stderr.contains("demo-repo"), "{stderr}");
+    assert!(!stderr.contains("unknown executor alias"), "{stderr}");
+    assert_eq!(store.list_tasks(None).await.unwrap().len(), tasks_before);
+    assert_eq!(store.list_projects().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn executors_discovery_lists_global_and_effective_project_metadata_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    write_config(
+        &home.join("config.toml"),
+        r#"
+[execution]
+default_executor = "global-default"
+
+[executors.global-default]
+description = "Global main"
+command = "run-global SENSITIVE_GLOBAL_CMD"
+timeout_seconds = 111
+max_attempts = 3
+env = { API_TOKEN = "SENSITIVE_GLOBAL_ENV" }
+
+[executors.global-default.session]
+mode = "persistent"
+start_args = "--start SENSITIVE_SESSION_START"
+resume_args = "--resume SENSITIVE_SESSION_RESUME"
+
+[executors.shared]
+description = "Global shared"
+command = "run-shared SENSITIVE_SHARED_GLOBAL_CMD"
+timeout_seconds = 222
+max_attempts = 4
+"#,
+    );
+
+    let outside = factory(&home, tmp.path(), &["executors"]);
+    assert!(
+        outside.status.success(),
+        "executors failed: {}",
+        String::from_utf8_lossy(&outside.stderr)
+    );
+    let text = String::from_utf8_lossy(&outside.stdout);
+    assert!(text.contains("ALIAS"), "{text}");
+    assert!(text.contains("SOURCE"), "{text}");
+    assert!(text.contains("DEFAULT"), "{text}");
+    assert!(text.contains("DESCRIPTION"), "{text}");
+    let global_line = text
+        .lines()
+        .find(|l| l.starts_with("global-default"))
+        .unwrap_or_else(|| panic!("missing global-default row: {text}"));
+    let cols: Vec<&str> = global_line.split_whitespace().collect();
+    assert_eq!(&cols[..5], &["global-default", "global", "default", "111", "3"]);
+    assert!(global_line.contains("Global main"), "{global_line}");
+    let shared_line = text
+        .lines()
+        .find(|l| l.starts_with("shared"))
+        .unwrap_or_else(|| panic!("missing shared row: {text}"));
+    let cols: Vec<&str> = shared_line.split_whitespace().collect();
+    assert_eq!(&cols[..5], &["shared", "global", "-", "222", "4"]);
+    assert!(shared_line.contains("Global shared"), "{shared_line}");
+    for secret in [
+        "SENSITIVE_GLOBAL_CMD",
+        "SENSITIVE_GLOBAL_ENV",
+        "SENSITIVE_SESSION_START",
+        "SENSITIVE_SESSION_RESUME",
+        "SENSITIVE_SHARED_GLOBAL_CMD",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret}: {text}");
+    }
+
+    let repo = init_repo(tmp.path());
+    write_config(
+        &repo.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "local"
+
+[executor]
+description = "Legacy description"
+command = "run-legacy SENSITIVE_LEGACY_CMD"
+timeout_seconds = 55
+max_attempts = 5
+env = { LEGACY_TOKEN = "SENSITIVE_LEGACY_ENV" }
+
+[executors.local]
+description = "Local description"
+command = "run-local SENSITIVE_LOCAL_CMD"
+timeout_seconds = 77
+max_attempts = 7
+
+[executors.local.session]
+mode = "persistent"
+start_args = "--local-start SENSITIVE_LOCAL_SESSION"
+
+[executors.shared]
+description = "Project shared override"
+command = "run-project-shared SENSITIVE_PROJECT_SHARED_CMD"
+timeout_seconds = 66
+max_attempts = 6
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for args in [
+        vec!["executors", "--project", "demo-repo"],
+        vec!["executors"],
+    ] {
+        let out = factory(&home, &repo, &args);
+        assert!(
+            out.status.success(),
+            "executors failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        for alias in ["global-default", "legacy", "local", "shared"] {
+            let rows = text.lines().filter(|l| l.starts_with(alias)).count();
+            assert_eq!(rows, 1, "alias {alias} rows in {text}");
+        }
+        let global_line = text
+            .lines()
+            .find(|l| l.starts_with("global-default"))
+            .unwrap();
+        let cols: Vec<&str> = global_line.split_whitespace().collect();
+        assert_eq!(&cols[..5], &["global-default", "global", "-", "111", "3"]);
+        let legacy_line = text.lines().find(|l| l.starts_with("legacy")).unwrap();
+        let cols: Vec<&str> = legacy_line.split_whitespace().collect();
+        assert_eq!(&cols[..5], &["legacy", "project", "-", "55", "5"]);
+        assert!(legacy_line.contains("Legacy description"), "{legacy_line}");
+        let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+        let cols: Vec<&str> = local_line.split_whitespace().collect();
+        assert_eq!(&cols[..5], &["local", "project", "default", "77", "7"]);
+        assert!(local_line.contains("Local description"), "{local_line}");
+        let shared_line = text.lines().find(|l| l.starts_with("shared")).unwrap();
+        let cols: Vec<&str> = shared_line.split_whitespace().collect();
+        assert_eq!(&cols[..5], &["shared", "project", "-", "66", "6"]);
+        assert!(shared_line.contains("Project shared override"), "{shared_line}");
+        assert!(!shared_line.contains("222"), "{shared_line}");
+        for secret in [
+            "SENSITIVE_GLOBAL_CMD",
+            "SENSITIVE_GLOBAL_ENV",
+            "SENSITIVE_SESSION_START",
+            "SENSITIVE_SESSION_RESUME",
+            "SENSITIVE_SHARED_GLOBAL_CMD",
+            "SENSITIVE_LEGACY_CMD",
+            "SENSITIVE_LEGACY_ENV",
+            "SENSITIVE_LOCAL_CMD",
+            "SENSITIVE_LOCAL_SESSION",
+            "SENSITIVE_PROJECT_SHARED_CMD",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn executors_discovery_handles_empty_lists_absent_defaults_and_unknown_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("empty-home");
+    let outside = factory(&home, tmp.path(), &["executors"]);
+    assert!(
+        outside.status.success(),
+        "executors failed: {}",
+        String::from_utf8_lossy(&outside.stderr)
+    );
+    let text = String::from_utf8_lossy(&outside.stdout);
+    assert!(text.contains("no global executors configured"), "{text}");
+    assert!(!text.contains("default"), "{text}");
+
+    let repo = init_repo(tmp.path());
+    write_config(
+        &repo.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+
+[executors.alpha]
+command = "alpha-command"
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = factory(&home, &repo, &["executors", "--project", "demo-repo"]);
+    assert!(
+        listed.status.success(),
+        "executors failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let alpha = text
+        .lines()
+        .find(|l| l.starts_with("alpha"))
+        .unwrap_or_else(|| panic!("missing alpha row: {text}"));
+    let cols: Vec<&str> = alpha.split_whitespace().collect();
+    assert_eq!(&cols[..5], &["alpha", "project", "-", "28800", "10"]);
+    assert!(!text.contains("default"), "{text}");
+
+    let unknown = factory(&home, &repo, &["executors", "--project", "missing"]);
+    assert_eq!(
+        unknown.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknown project 'missing'"), "{stderr}");
+    assert!(stderr.contains("demo-repo"), "{stderr}");
+
+    write_config(
+        &repo.join(".factory").join("config.toml"),
+        r#"
+[project]
+name = "demo-repo"
+"#,
+    );
+    let empty = factory(&home, &repo, &["executors", "--project", "demo-repo"]);
+    assert!(
+        empty.status.success(),
+        "executors failed: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let text = String::from_utf8_lossy(&empty.stdout);
+    assert!(
+        text.contains("no executors configured for project 'demo-repo'"),
+        "{text}"
+    );
+    assert!(!text.contains("default"), "{text}");
+}
+
+#[tokio::test]
+async fn list_and_show_expose_stored_executors_after_default_changes_and_unknown_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let config_path = repo.join(".factory").join("config.toml");
+    write_config(
+        &config_path,
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "alpha"
+
+[executors.alpha]
+command = "alpha-command"
+
+[executors.beta]
+command = "beta-command"
+"#,
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let spec_path = tmp.path().join("feature.md");
+    std::fs::write(&spec_path, "# Feature\n").unwrap();
+    let first = factory(
+        &home,
+        &repo,
+        &["submit", spec_path.to_str().unwrap(), "--title", "Alpha default"],
+    );
+    assert!(
+        first.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_receipt["executor"], "alpha");
+    let second = factory(
+        &home,
+        &repo,
+        &[
+            "submit",
+            spec_path.to_str().unwrap(),
+            "--title",
+            "Beta explicit",
+            "-e",
+            "beta",
+        ],
+    );
+    assert!(
+        second.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_receipt: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second_receipt["executor"], "beta");
+
+    write_config(
+        &config_path,
+        r#"
+[project]
+name = "demo-repo"
+default_executor = "beta"
+
+[executors.alpha]
+command = "alpha-command"
+
+[executors.beta]
+command = "beta-command"
+"#,
+    );
+
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(home.join("config.toml"));
+    let follow = Projects::new(&store)
+        .submit_follow_up_with_executor(
+            "demo-repo",
+            "Follow-up",
+            "# Follow-up\n",
+            first_receipt["task_id"].as_str().unwrap(),
+            None,
+            Some("alpha"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(follow.executor_alias.as_deref(), Some("alpha"));
+    assert_eq!(follow.depends_on.as_deref(), Some("TASK-001"));
+    assert_eq!(follow.id, "TASK-003");
+    let historical = store
+        .insert_standalone_with_executor("demo-repo", "Historical", "# Historical\n", None)
+        .await
+        .unwrap();
+    assert_eq!(historical.id, "TASK-004");
+
+    let listed = factory(&home, &repo, &["list", "--json"]);
+    assert!(
+        listed.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let items: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    let first_row = json_row(&items, "TASK-001");
+    assert_eq!(first_row["executor"], "alpha");
+    assert_eq!(first_row["state"], "queued");
+    assert_eq!(first_row["title"], "Alpha default");
+    assert_eq!(first_row["follow_ups"], serde_json::json!(["TASK-003"]));
+    let second_row = json_row(&items, "TASK-002");
+    assert_eq!(second_row["executor"], "beta");
+    let third_row = json_row(&items, "TASK-003");
+    assert_eq!(third_row["executor"], "alpha");
+    assert_eq!(third_row["depends_on"], "TASK-001");
+    assert_eq!(third_row["state"], "blocked");
+    let historical_row = json_row(&items, &historical.id);
+    assert!(historical_row["executor"].is_null(), "{historical_row}");
+    assert_eq!(historical_row["title"], "Historical");
+
+    let listed_text = factory(&home, &repo, &["list"]);
+    assert!(
+        listed_text.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&listed_text.stderr)
+    );
+    let text = String::from_utf8_lossy(&listed_text.stdout);
+    assert!(text.contains("EXECUTOR"), "{text}");
+    let first_line = text
+        .lines()
+        .find(|l| l.starts_with("TASK-001"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(first_line.contains("alpha"), "{first_line}");
+    assert!(first_line.contains("queued"), "{first_line}");
+    let second_line = text.lines().find(|l| l.starts_with("TASK-002")).unwrap();
+    assert!(second_line.contains("beta"), "{second_line}");
+    let historical_line = text
+        .lines()
+        .find(|l| l.starts_with(&historical.id))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(!historical_line.contains("beta"), "{historical_line}");
+    assert!(historical_line.contains(" - "), "{historical_line}");
+
+    let show_first = factory(&home, &repo, &["show", "TASK-001", "--json"]);
+    assert!(
+        show_first.status.success(),
+        "show failed: {}",
+        String::from_utf8_lossy(&show_first.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&show_first.stdout).unwrap();
+    assert_eq!(shown["executor"], "alpha");
+    assert_eq!(shown["state"], "queued");
+    assert_eq!(shown["depends_on"], serde_json::Value::Null);
+    assert_eq!(shown["follow_ups"], serde_json::json!(["TASK-003"]));
+    for key in [
+        "state",
+        "outcome",
+        "failure_stage",
+        "failure_detail",
+        "validation",
+        "depends_on",
+        "follow_ups",
+    ] {
+        assert!(shown.get(key).is_some(), "missing {key} in {shown}");
+    }
+    let show_second = factory(&home, &repo, &["show", "TASK-002", "--json"]);
+    assert!(show_second.status.success());
+    let shown: serde_json::Value = serde_json::from_slice(&show_second.stdout).unwrap();
+    assert_eq!(shown["executor"], "beta");
+    let show_historical = factory(&home, &repo, &["show", &historical.id, "--json"]);
+    assert!(show_historical.status.success());
+    let shown: serde_json::Value = serde_json::from_slice(&show_historical.stdout).unwrap();
+    assert!(shown["executor"].is_null(), "{shown}");
+    let show_historical_text = factory(&home, &repo, &["show", &historical.id]);
+    assert!(show_historical_text.status.success());
+    let text = String::from_utf8_lossy(&show_historical_text.stdout);
+    assert!(text.contains("executor:    -"), "{text}");
+    assert!(!text.contains("beta"), "{text}");
+}
+
+#[tokio::test]
+async fn init_uses_global_default_template_and_preserves_configs_on_reinit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    write_config(
+        &home.join("config.toml"),
+        r#"
+[execution]
+default_executor = "smart"
+
+[executors.smart]
+description = "Shared smart"
+command = "SMART_GLOBAL_COMMAND_MARKER"
+timeout_seconds = 120
+max_attempts = 4
+"#,
+    );
+    let repo = init_repo(tmp.path());
+    let out = factory(&home, &repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("smart"), "{stdout}");
+    assert!(stdout.contains("$FACTORY_HOME/config.toml"), "{stdout}");
+    assert!(stdout.contains("~/.factory/config.toml"), "{stdout}");
+    assert!(stdout.contains("[executors.<alias>]"), "{stdout}");
+
+    let config_path = repo.join(".factory").join("config.toml");
+    let generated = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!generated.contains("SMART_GLOBAL_COMMAND_MARKER"), "{generated}");
+    assert!(generated.contains("$FACTORY_HOME/config.toml"), "{generated}");
+    assert!(generated.contains("~/.factory/config.toml"), "{generated}");
+    assert!(generated.contains("[executors.<alias>]"), "{generated}");
+    assert!(generated.contains("[execution]"), "{generated}");
+    assert!(generated.contains("[project] default_executor"), "{generated}");
+    assert!(generated.contains("Legacy [executor]"), "{generated}");
+    assert!(!generated.contains("\n[executor]\n"), "{generated}");
+    let parsed = ProjectConfig::load(&repo).unwrap();
+    assert_eq!(parsed.project.default_executor.as_deref(), Some("smart"));
+    assert!(parsed.executor.is_none());
+    assert!(parsed.executors.is_empty());
+
+    let spec_path = tmp.path().join("feature.md");
+    std::fs::write(&spec_path, "# Global feature\n").unwrap();
+    let submitted = factory(&home, &repo, &["submit", spec_path.to_str().unwrap()]);
+    assert!(
+        submitted.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    assert_eq!(receipt["executor"], "smart");
+
+    let custom = format!("{generated}\n# owner override preserved\n");
+    std::fs::write(&config_path, &custom).unwrap();
+    write_config(
+        &home.join("config.toml"),
+        r#"
+[execution]
+default_executor = "other"
+
+[executors.other]
+command = "OTHER_GLOBAL_COMMAND_MARKER"
+"#,
+    );
+    let reinit = factory(&home, &repo, &["init"]);
+    assert!(
+        reinit.status.success(),
+        "reinit failed: {}",
+        String::from_utf8_lossy(&reinit.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&reinit.stdout).contains("existing .factory/config.toml preserved"),
+        "{}",
+        String::from_utf8_lossy(&reinit.stdout)
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), custom);
+
+    let store = Store::open(&home.join("factory.db")).await.unwrap();
+    let task = store
+        .get_task(receipt["task_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.executor_alias.as_deref(), Some("smart"));
 }
 
 #[cfg(unix)]

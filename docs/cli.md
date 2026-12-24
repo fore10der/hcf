@@ -7,40 +7,85 @@ Single binary, one command family: `factory <command>`.
 ### `factory init`
 
 Register the Git repository containing the current directory. Writes
-`.factory/config.toml` from a template when absent (never overwrites).
-Fails with exit 2 outside a Git repository.
+`.factory/config.toml` from a template when absent (never overwrites an
+existing configuration, so re-running `init` preserves local edits and
+existing tasks). Fails with exit 2 outside a Git repository.
+
+When `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`) defines
+`[execution] default_executor` and a matching `[executors.<alias>]`, the new
+project references that global alias with `[project] default_executor`
+instead of duplicating its command. Without a usable global default, the
+template writes a self-contained local `[executor]` section. The template
+comments document global executors, project-local overrides, optional
+descriptions and legacy `[executor]` support.
 
 ### `factory projects`
 
 List registered projects: id, base branch, repository path.
 
-### `factory submit <file> [--project <id>] [--title <text>]`
+### `factory submit <file> [--project <id>] [--title <text>] [--executor <alias> | -e <alias>]`
 
 Queue an implementation task from a Markdown specification file.
 
 - `--project` defaults to the registered repository of the current
   directory; pass it explicitly from elsewhere.
 - `--title` defaults to the first Markdown heading, else the file stem.
+- `--executor` / `-e` selects a configured executor alias for this task.
+  Omitted, submission uses the shared configuration default regardless of
+  specification content: `[project] default_executor`, then the legacy
+  `[executor]` section, then global `[execution] default_executor` in
+  `$FACTORY_HOME/config.toml`. An unknown alias exits 2 with the alias and
+  available choices and inserts no task; an invalid configured default and
+  an unknown project remain distinct actionable errors.
 
-Prints a JSON receipt:
+Prints a JSON receipt including the committed executor assignment:
 
 ```json
-{"task_id":"TASK-001","project":"career-ops","status":"queued"}
+{"task_id":"TASK-001","project":"career-ops","status":"queued","executor":"smart"}
+```
+
+### `factory executors [--project <id>]`
+
+List executor aliases and effective metadata without exposing commands,
+environment variables, session arguments or credentials.
+
+- Outside a registered project (and without `--project`), lists global
+  `[executors.<alias>]` definitions from `$FACTORY_HOME/config.toml`
+  (default `~/.factory/config.toml`).
+- With `--project <id>`, or inside a registered project, lists the effective
+  definitions: global aliases, project-local `[executors.<alias>]`
+  whole-definition overrides, and the legacy `[executor]` definition, one
+  effective row per alias.
+- Each row shows alias, source (`global` or `project`), default marker
+  (`default` or `-`), timeout, attempts and the optional description.
+- Empty lists print an explicit notice. When no effective default exists,
+  no row is marked as default.
+- An unknown `--project` exits 2 with the registered project list.
+
+```sh
+factory executors
+factory executors --project hcf
 ```
 
 ### `factory list [--project <id>] [--json]`
 
 Show the inbox. `--json` emits an array with id, project, title, state,
-outcome, submitted_at.
+outcome, submitted_at, executor, attempts_used, max_attempts, depends_on
+and follow_ups. The `executor` value is the stored assignment only; a
+historical task with no
+recorded alias remains `null` and is never attributed to today's default.
+Text output includes an `EXECUTOR` column (`-` when unassigned).
 
 ### `factory show <task> [--json]`
 
-Full detail: specification, state, terminal outcome, direct dependency
-`depends_on` and `follow_ups`, attempt count/max, persistent session
-identifier, timestamps, failure stage/detail, branch and commit refs,
-validation verdict/results (or `SKIPPED`), per-attempt history with
-individual executor results and validation verdicts, executor output tail,
-and workspace path.
+Full detail: stored executor assignment (`executor`, `-` when unassigned),
+specification, state, terminal outcome, direct dependency `depends_on` and
+`follow_ups`, attempt count/max, persistent session identifier, timestamps,
+failure stage/detail, branch and commit refs, validation verdict/results
+(or `SKIPPED`), per-attempt history with individual executor results and
+validation verdicts, executor output tail, and workspace path. Historical
+tasks with no recorded assignment display no alias and are never resolved
+through today's configured default.
 
 ### `factory remove <task>`
 

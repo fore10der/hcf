@@ -7,7 +7,8 @@ fields remain valid and receive compatible defaults.
 
 ## Generated defaults
 
-`factory init` writes OMP with Jevstice as the default executor:
+`factory init` writes OMP with Jevstice as the default executor for new
+projects when no usable global default exists:
 
 ```toml
 [project]
@@ -67,15 +68,93 @@ validation = true
 
 Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
 
+When `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`) defines
+`[execution] default_executor` and a matching `[executors.<alias>]`,
+`factory init` instead writes a project that selects that global executor
+with `[project] default_executor` and omits the duplicated `[executor]`
+command. Re-running `factory init` never rewrites an existing configuration.
+
+## Named executors and global defaults
+
+Machine-wide executors live in `$FACTORY_HOME/config.toml` (default
+`~/.factory/config.toml`; a nonempty `FACTORY_HOME` overrides the whole
+storage root). Projects can share commands or override them locally:
+
+```toml
+# $FACTORY_HOME/config.toml  (default ~/.factory/config.toml)
+[execution]
+default_executor = "smart"
+
+[executors.smart]
+description = "Optional description shown by factory executors"
+command = "my-agent --model=fast"
+timeout_seconds = 3600
+max_attempts = 4
+
+[executors.review]
+description = "Slower review model"
+command = "my-agent --model=review"
+```
+
+```toml
+# <repository>/.factory/config.toml
+[project]
+name = "career-ops"
+base_branch = "main"
+default_executor = "smart"   # optional project default
+
+[executors.smart]            # optional local override of the global alias
+description = "Project-local smart"
+command = "my-agent --model=local"
+```
+
+- `[executors.<alias>]` accepts the same fields as `[executor]`: optional
+  `description`, `command`, `timeout_seconds`, `max_attempts`, `env` and
+  `session`. `description` is display-only metadata for discovery.
+- Whole-definition override: a project-local `[executors.<alias>]` replaces
+  the matching global definition completely. Fields are not merged; omitted
+  fields inside the local definition take their ordinary defaults.
+- `[project] default_executor` selects the project default.
+  `[execution] default_executor` selects the machine-wide default. A
+  project with neither the project default, a legacy `[executor]`, nor local
+  definitions can use the global default without duplicating any command.
+- Legacy `[executor]` remains supported and is exposed as the reserved alias
+  `legacy`. Inside a project `[executors.legacy]` is equivalent; defining
+  both `[executor]` and `[executors.legacy]` is rejected. Global aliases may
+  not be named `legacy`.
+- Resolution precedence: explicit `--executor`/`-e` alias, then project
+  `default_executor`, then legacy `[executor]`, then global
+  `default_executor`. Unknown selected aliases fail with the available
+  choices instead of falling through.
+- Discovery never exposes raw commands, environment variables, session
+  arguments or credentials. It reports alias, source (`global` or `project`),
+  default marker, timeout, attempts and the optional description.
+
+```sh
+factory executors                       # global definitions outside a project
+factory executors --project career-ops  # effective project definitions
+factory submit feature.md --executor smart
+factory submit feature.md -e smart
+```
+
+A machine with no global executors still initializes usable projects: the
+generated configuration contains the self-contained `[executor]` template
+shown above.
+
 ### `[project]`
 
 - `name` — display name; the slugified form is the project id used by
   `--project` and MCP (`career-ops`).
 - `base_branch` — the **local** branch used as the workspace base. No fetch
   is performed; the branch must exist locally. Default `main`.
+- `default_executor` — optional alias selected when `submit` does not pass
+  `--executor`. Falls back to legacy `[executor]`, then global
+  `[execution] default_executor`.
 
 ### `[executor]`
 
+- `description` — optional human-readable description shown by
+  `factory executors`.
 - `command` — arbitrary compatible executor command run unattended as
   `/bin/sh -c "<command>"` inside the task worktree. It receives the task
   instructions (initial requirements or repair feedback) on **stdin** and
@@ -97,6 +176,9 @@ Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
   machine secrets. Machine credentials are allowlisted in
   `$FACTORY_HOME/config.toml` and stored in the OS native credential store
   (see `docs/installation.md` and `factory secrets`).
+- The legacy `[executor]` section is exposed as alias `legacy`. Projects that
+  define no legacy section and no `default_executor` resolve the global
+  `[execution] default_executor` from `$FACTORY_HOME/config.toml`.
 
 ### `[executor.session]`
 

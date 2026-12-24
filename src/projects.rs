@@ -42,8 +42,12 @@ impl<'a> Projects<'a> {
         let (config, created) = if config_path.exists() {
             (ProjectConfig::load(&repo)?, false)
         } else {
+            let machine = self.store.load_machine_config()?;
             std::fs::create_dir_all(config_path.parent().unwrap())?;
-            std::fs::write(&config_path, ProjectConfig::template(&default_id))?;
+            std::fs::write(
+                &config_path,
+                ProjectConfig::template_for(&default_id, &machine),
+            )?;
             (ProjectConfig::load(&repo)?, true)
         };
 
@@ -211,9 +215,17 @@ impl<'a> Projects<'a> {
         let config_path = ProjectConfig::config_path(repo);
         if !config_path.exists() {
             if let Some(alias) = explicit {
+                let machine = self.store.load_machine_config()?;
+                let available = machine
+                    .executors
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(FactoryError::user(format!(
-                    "unknown executor alias '{alias}': project configuration {} is missing",
-                    config_path.display()
+                    "unknown executor alias '{alias}': project configuration {} is missing; available global executors: {}",
+                    config_path.display(),
+                    if available.is_empty() { "none".to_string() } else { available }
                 )));
             }
             // Historical/test projects registered without a configuration

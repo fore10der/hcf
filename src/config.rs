@@ -304,6 +304,25 @@ impl ExecutorCatalog {
         })
     }
 
+    /// Catalog of global executor aliases only, for discovery outside a
+    /// registered project. Uses the same resolution and default selection as
+    /// a project that defines no local executors or legacy section.
+    pub fn global(machine: &MachineConfig) -> Result<Self> {
+        let project = ProjectConfig {
+            project: ProjectSection {
+                name: String::new(),
+                base_branch: default_base_branch(),
+                default_executor: None,
+            },
+            executor: None,
+            executors: BTreeMap::new(),
+            validation: ValidationSection::default(),
+            permissions: PermissionSection::default(),
+            logging: LoggingSection::default(),
+        };
+        Self::new(&project, machine)
+    }
+
     /// Resolve an explicit alias or the effective default selection.
     pub fn resolve(&self, explicit: Option<&str>) -> Result<ResolvedExecutor> {
         let alias = match explicit {
@@ -620,12 +639,21 @@ impl ProjectConfig {
         format!(
             r###"# Code Factory project configuration
 # Documentation: docs/project-setup.md
+#
+# Machine-wide executors live in $FACTORY_HOME/config.toml (default:
+# ~/.factory/config.toml) under [executors.<alias>] with an optional
+# description, selected globally by [execution] default_executor. Select one
+# for this project with [project] default_executor, or add project-local
+# [executors.<alias>] definitions; a local alias replaces the whole matching
+# global definition. The legacy [executor] section below remains supported.
 
 [project]
 name = "{name}"
 base_branch = "main"
 
 [executor]
+# Optional human-readable description shown by `factory executors`.
+# description = "Local executor"
 # Command run unattended inside the task worktree. It receives the task
 # instructions on stdin and the original specification at $FACTORY_SPEC_PATH.
 command = """
@@ -691,6 +719,93 @@ validation = true
 "###
         )
     }
+
+    /// Template selected by `factory init`. When the machine configuration
+    /// defines a usable global default executor, the project references it
+    /// instead of duplicating its command; otherwise the self-contained local
+    /// `[executor]` template is written so initialization works without any
+    /// global executors.
+    pub fn template_for(name: &str, machine: &MachineConfig) -> String {
+        match machine.execution.default_executor.as_deref() {
+            Some(alias) if machine.executors.contains_key(alias) => {
+                Self::global_template(name, alias)
+            }
+            _ => Self::template(name),
+        }
+    }
+
+    fn global_template(name: &str, default_executor: &str) -> String {
+        let alias = toml_basic_string(default_executor);
+        format!(
+            r###"# Code Factory project configuration
+# Documentation: docs/project-setup.md
+#
+# This project uses the machine-wide default executor configured in
+# $FACTORY_HOME/config.toml (default: ~/.factory/config.toml):
+#   [execution]
+#   default_executor = "..."
+#   [executors.<alias>]
+#   description = "Optional description shown by `factory executors`"
+#   command = "..."
+#
+# Select another alias for this project with [project] default_executor below,
+# or define project-local [executors.<alias>] definitions. A local alias
+# replaces the whole matching global definition (command, timeout_seconds,
+# max_attempts, env and session are not merged). Legacy [executor] sections
+# remain supported.
+#
+# List effective executors with `factory executors --project {name}`.
+
+[project]
+name = "{name}"
+base_branch = "main"
+default_executor = {alias}
+
+[validation]
+# Commands run independently by Factory after every attempt. Empty means
+# validation is skipped. Recognised runner adapters: auto, generic, cargo,
+# pytest, jest, vitest, gotest.
+commands = []
+timeout_seconds = 3600
+
+[permissions]
+# Recognised operations: file_write, git_read, git_commit, network, subprocess.
+# Operations outside this list fail execution without interactive prompting.
+# Executors never modify Git metadata or history; Code Factory owns every
+# commit regardless of this list, so git_commit grants no commit ability.
+allow = ["file_write", "network"]
+
+[logging]
+# Execution output format: "text" (generic stdout/stderr) or "omp-json"
+# (structured OMP JSON event stream; requires --mode=json in command).
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true
+"###
+        )
+    }
+}
+
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if other.is_control() => {
+                out.push_str(&format!("\\u{:04X}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -763,6 +878,101 @@ mod tests {
         assert!(config.logging.tool_results);
         assert!(config.logging.validation);
         assert!(executor.command.contains("--mode=json"));
+    }
+
+    #[test]
+    fn init_template_uses_defined_global_default_without_duplicating_command() {
+        let machine: MachineConfig = toml::from_str(
+            r#"
+[execution]
+default_executor = "smart"
+[executors.smart]
+description = "Smart global"
+command = "smart-global-command-marker"
+timeout_seconds = 99
+"#,
+        )
+        .unwrap();
+        machine.validate(Path::new("machine.toml")).unwrap();
+        let template = ProjectConfig::template_for("demo", &machine);
+        assert!(!template.contains("smart-global-command-marker"));
+        assert!(template.contains("[executors.<alias>]"));
+        assert!(template.contains("$FACTORY_HOME/config.toml"));
+        assert!(template.contains("~/.factory/config.toml"));
+        assert!(template.contains("whole matching global"));
+        let config: ProjectConfig = toml::from_str(&template).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.project.default_executor.as_deref(), Some("smart"));
+        assert!(config.executor.is_none());
+        assert!(config.executors.is_empty());
+    }
+
+    #[test]
+    fn init_template_falls_back_to_local_without_usable_global_default() {
+        let no_executors = MachineConfig::default();
+        assert_eq!(
+            ProjectConfig::template_for("demo", &no_executors),
+            ProjectConfig::template("demo")
+        );
+
+        let executors_without_default: MachineConfig = toml::from_str(
+            r#"
+[executors.alpha]
+command = "alpha-cmd"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ProjectConfig::template_for("demo", &executors_without_default),
+            ProjectConfig::template("demo")
+        );
+
+        let unknown_default: MachineConfig = toml::from_str(
+            r#"
+[execution]
+default_executor = "missing"
+[executors.alpha]
+command = "alpha-cmd"
+"#,
+        )
+        .unwrap();
+        let template = ProjectConfig::template_for("demo", &unknown_default);
+        assert_eq!(template, ProjectConfig::template("demo"));
+        let config: ProjectConfig = toml::from_str(&template).unwrap();
+        config.validate().unwrap();
+        assert!(config.executor.is_some());
+        assert!(config.project.default_executor.is_none());
+    }
+
+    #[test]
+    fn global_catalog_lists_global_aliases_and_marks_only_global_default() {
+        let machine: MachineConfig = toml::from_str(
+            r#"
+[execution]
+default_executor = "smart"
+[executors.smart]
+description = "Smart"
+command = "smart-cmd"
+timeout_seconds = 12
+max_attempts = 2
+[executors.other]
+command = "other-cmd"
+"#,
+        )
+        .unwrap();
+        machine.validate(Path::new("machine.toml")).unwrap();
+        let catalog = ExecutorCatalog::global(&machine).unwrap();
+        assert_eq!(catalog.default_alias(), Some("smart"));
+        let metadata = catalog.metadata();
+        assert_eq!(metadata.len(), 2);
+        let smart = metadata.iter().find(|m| m.alias == "smart").unwrap();
+        assert_eq!(smart.source, ExecutorSource::Global);
+        assert!(smart.default);
+        assert_eq!(smart.timeout_seconds, 12);
+        assert_eq!(smart.max_attempts, 2);
+        assert_eq!(smart.description.as_deref(), Some("Smart"));
+        let other = metadata.iter().find(|m| m.alias == "other").unwrap();
+        assert!(!other.default);
     }
 
     #[test]

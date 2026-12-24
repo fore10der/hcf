@@ -84,7 +84,7 @@ All persistent state lives under a single root on both macOS and Linux:
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox and authoritative structured task logs: projects, tasks, attempts, events, `task_log_events`, notifications |
-| `config.toml` | Machine-local configuration: secret allowlist, Telegram notifications, worker concurrency |
+| `config.toml` | Machine-local configuration: global executors and defaults, secret allowlist, Telegram notifications, worker concurrency |
 | `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
 | `locks/tasks/<task>.lock` | Stable task ownership and workspace mutation lock files |
 | `logs/lifecycle.log` | Append-only owner lifecycle transition log (pause/resume/retry/discard) |
@@ -287,6 +287,33 @@ worker logs show a healthy start; and new writes appear under the selected
 root rather than the old one. If the CLI and worker disagree, they show
 different task queues and configuration — reinstall the service from the
 environment with the intended `FACTORY_HOME` (or unset it to use `~/.factory/`).
+
+## Global executors
+
+Named executors shared across projects are configured in
+`$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`):
+
+```toml
+[execution]
+default_executor = "smart"
+
+[executors.smart]
+description = "Optional description shown by discovery"
+command = "my-agent --model=fast"
+timeout_seconds = 3600
+max_attempts = 4
+```
+
+`factory init` uses a configured, defined global default when writing a new
+project, referencing it with `[project] default_executor` instead of
+duplicating the command. Without global executors, initialization still
+writes a usable local `[executor]` template. Projects override one alias at
+a time with a whole-definition `[executors.<alias>]` entry; legacy
+`[executor]` sections remain supported. `factory executors` lists global
+definitions outside a project and `factory executors --project <id>` lists
+effective project definitions without exposing commands, environment
+variables, session arguments or credentials. See
+[project setup](project-setup.md#named-executors-and-global-defaults).
 
 ## Machine-wide secrets
 

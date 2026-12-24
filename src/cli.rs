@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+use crate::config::{ExecutorCatalog, ProjectConfig};
 use crate::error::{FactoryError, Result};
 use crate::executor::CommandExecutor;
 use crate::git::Git;
@@ -72,11 +73,23 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Register the current Git repository with the factory
+    /// Register the current Git repository and write .factory/config.toml
+    ///
+    /// Existing configuration files are preserved. Without .factory/config.toml,
+    /// the template references the global default executor from
+    /// $FACTORY_HOME/config.toml (default: ~/.factory/config.toml) when one is
+    /// configured and defined; otherwise it writes a self-contained local
+    /// [executor] template.
     Init,
     /// List registered projects
     Projects,
     /// Submit a Markdown implementation specification
+    ///
+    /// Without --executor, the task uses the shared configuration default:
+    /// [project] default_executor, then legacy [executor], then the global
+    /// [execution] default_executor in $FACTORY_HOME/config.toml. Unknown
+    /// aliases fail before any task is queued.
+    #[command(after_help = "Examples:\n  factory submit feature.md\n  factory submit feature.md --executor smart\n  factory submit feature.md -e smart --title \"Feature\"")]
     Submit {
         /// Path to the Markdown specification file
         file: PathBuf,
@@ -86,6 +99,26 @@ pub enum Commands {
         /// Task title (defaults to the first Markdown heading or file stem)
         #[arg(long)]
         title: Option<String>,
+        /// Executor alias (defaults to the configured default executor)
+        #[arg(long, short = 'e')]
+        executor: Option<String>,
+    },
+    /// List available executor aliases and effective settings
+    ///
+    /// Outside a registered project, global [executors.<alias>] definitions
+    /// from $FACTORY_HOME/config.toml (default: ~/.factory/config.toml) are
+    /// listed. With --project, or inside a registered project, effective
+    /// definitions are listed: global aliases, project-local
+    /// [executors.<alias>] whole-definition overrides, legacy [executor]
+    /// support, and the effective default from [project] default_executor,
+    /// legacy [executor], or global [execution] default_executor. Discovery
+    /// never exposes commands, environment variables, session arguments or
+    /// credentials.
+    #[command(after_help = "Examples:\n  factory executors\n  factory executors --project hcf\n  factory submit feature.md --executor smart")]
+    Executors {
+        /// Project id (defaults to the registered repository of the current directory)
+        #[arg(long)]
+        project: Option<String>,
     },
     /// List tasks in the inbox
     List {
@@ -223,7 +256,13 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     match cli.command {
         Commands::Init => cmd_init().await,
         Commands::Projects => cmd_projects().await,
-        Commands::Submit { file, project, title } => cmd_submit(file, project, title).await,
+        Commands::Submit {
+            file,
+            project,
+            title,
+            executor,
+        } => cmd_submit(file, project, title, executor).await,
+        Commands::Executors { project } => cmd_executors(project).await,
         Commands::List { project, json } => cmd_list(project, json).await,
         Commands::Show { task, json } => cmd_show(&task, json).await,
         Commands::Remove { task } => cmd_remove(&task).await,
@@ -291,7 +330,21 @@ async fn cmd_init() -> Result<std::process::ExitCode> {
             "  configuration written to {}",
             crate::config::ProjectConfig::config_path(&cwd).display()
         );
-        println!("  review executor.command before submitting tasks");
+        if config.executor.is_some() {
+            println!("  review executor.command before submitting tasks");
+            println!(
+                "  machine-wide executors and defaults belong in $FACTORY_HOME/config.toml (default: ~/.factory/config.toml)"
+            );
+        } else if let Some(alias) = &config.project.default_executor {
+            println!(
+                "  default executor '{alias}' resolves from $FACTORY_HOME/config.toml (default: ~/.factory/config.toml)"
+            );
+            println!(
+                "  override per project with [project] default_executor or [executors.<alias>]"
+            );
+        } else {
+            println!("  review executor.command before submitting tasks");
+        }
     } else {
         println!("  existing .factory/config.toml preserved");
     }
@@ -316,6 +369,7 @@ async fn cmd_submit(
     file: PathBuf,
     project: Option<String>,
     title: Option<String>,
+    executor: Option<String>,
 ) -> Result<std::process::ExitCode> {
     let cwd = std::env::current_dir()?;
     let specification = std::fs::read_to_string(&file).map_err(|e| {
@@ -328,11 +382,82 @@ async fn cmd_submit(
         None => projects.resolve_cwd_project(&cwd).await?.id,
     };
     let title = title.unwrap_or_else(|| derive_title(&specification, &file));
-    let task = projects.submit(&project_id, &title, &specification).await?;
+    let task = projects
+        .submit_with_executor(&project_id, &title, &specification, executor.as_deref())
+        .await?;
     println!(
         "{}",
-        serde_json::json!({ "task_id": task.id, "project": task.project_id, "status": "queued" })
+        serde_json::json!({
+            "task_id": task.id,
+            "project": task.project_id,
+            "status": "queued",
+            "executor": task.executor_alias,
+        })
     );
+    Ok(exit_ok())
+}
+
+async fn cmd_executors(project: Option<String>) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    let machine = store.load_machine_config()?;
+    let project_record = match project {
+        Some(id) => match store.get_project(&id).await? {
+            Some(record) => Some(record),
+            None => {
+                let all = store.list_projects().await?;
+                return Err(FactoryError::UnknownProject {
+                    name: id,
+                    available: all.into_iter().map(|p| p.id).collect(),
+                });
+            }
+        },
+        None => {
+            let cwd = std::env::current_dir()?;
+            let projects = Projects::new(&store);
+            projects.resolve_cwd_project(&cwd).await.ok()
+        }
+    };
+    let catalog = match &project_record {
+        Some(record) => {
+            let repo = Path::new(&record.repo_path);
+            if ProjectConfig::config_path(repo).exists() {
+                ExecutorCatalog::new(&ProjectConfig::load(repo)?, &machine)?
+            } else {
+                ExecutorCatalog::global(&machine)?
+            }
+        }
+        None => ExecutorCatalog::global(&machine)?,
+    };
+    let metadata = catalog.metadata();
+    if metadata.is_empty() {
+        match &project_record {
+            Some(record) => println!("no executors configured for project '{}'", record.id),
+            None => println!("no global executors configured"),
+        }
+        return Ok(exit_ok());
+    }
+    println!(
+        "{:<16} {:<8} {:<8} {:<9} {:<8} DESCRIPTION",
+        "ALIAS", "SOURCE", "DEFAULT", "TIMEOUT", "ATTEMPTS"
+    );
+    for entry in &metadata {
+        let mut line = format!(
+            "{:<16} {:<8} {:<8} {:<9} {:<8}",
+            entry.alias,
+            entry.source.as_str(),
+            if entry.default { "default" } else { "-" },
+            entry.timeout_seconds,
+            entry.max_attempts
+        );
+        if let Some(description) = &entry.description {
+            let description = description.trim();
+            if !description.is_empty() {
+                line.push(' ');
+                line.push_str(description);
+            }
+        }
+        println!("{}", line.trim_end());
+    }
     Ok(exit_ok())
 }
 
@@ -371,6 +496,7 @@ async fn cmd_list(project: Option<String>, json: bool) -> Result<std::process::E
                     "id": t.id, "project": t.project_id, "title": t.title,
                     "state": display_state(t), "outcome": t.outcome,
                     "submitted_at": t.submitted_at,
+                    "executor": t.executor_alias,
                     "attempts_used": t.attempts_used,
                     "max_attempts": t.max_attempts,
                     "depends_on": t.depends_on,
@@ -385,9 +511,19 @@ async fn cmd_list(project: Option<String>, json: bool) -> Result<std::process::E
         println!("inbox is empty");
         return Ok(exit_ok());
     }
-    println!("{:<10} {:<16} {:<12} {}", "TASK", "PROJECT", "STATE", "TITLE");
+    println!(
+        "{:<10} {:<16} {:<12} {:<12} {}",
+        "TASK", "PROJECT", "EXECUTOR", "STATE", "TITLE"
+    );
     for t in &tasks {
-        println!("{:<10} {:<16} {:<12} {}", t.id, t.project_id, display_state(t), t.title);
+        println!(
+            "{:<10} {:<16} {:<12} {:<12} {}",
+            t.id,
+            t.project_id,
+            t.executor_alias.as_deref().unwrap_or("-"),
+            display_state(t),
+            t.title
+        );
     }
     Ok(exit_ok())
 }
@@ -417,6 +553,7 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "attempts_used": t.attempts_used,
             "max_attempts": t.max_attempts,
             "session_id": t.session_id,
+            "executor": t.executor_alias,
             "depends_on": t.depends_on,
             "follow_ups": t.follow_ups,
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
@@ -430,6 +567,7 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
     println!("task:        {}", t.id);
     println!("project:     {}", t.project_id);
     println!("title:       {}", t.title);
+    println!("executor:    {}", t.executor_alias.as_deref().unwrap_or("-"));
     println!("state:       {}", display_state(&t));
     if let Some(o) = &t.outcome {
         println!("outcome:     {o}");

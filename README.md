@@ -122,10 +122,18 @@ commands = ["cargo test"]
 
 Use commands that work in your project's worktree. HCF can recognize common test runners for configured commands. It does not discover which tests your project should run. See [project setup](docs/project-setup.md) for the full configuration.
 
-Submit an existing specification and start the foreground worker.
+Named executors and machine-wide defaults live in `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`). A nonempty `FACTORY_HOME` relocates the whole storage root. Define global aliases under `[executors.<alias>]` with an optional `description`, and select a global default with `[execution] default_executor`; projects can reference it with `[project] default_executor` without duplicating the command, override an alias with a project-local `[executors.<alias>]` definition (replaces the whole global definition) or keep using the legacy `[executor]` section. `factory init` writes a project that references an existing global default when one is configured, and otherwise writes a self-contained local `[executor]` template.
+
+```sh
+factory executors                     # global definitions outside a project
+factory executors --project career-ops # effective definitions for one project
+```
+
+Submit an existing specification and start the foreground worker. `--executor` / `-e` selects a configured alias for that task; omitting it uses the shared configured default. The JSON receipt reports the committed executor.
 
 ```sh
 factory submit specs/add-dark-mode.md --title "Add dark mode"
+factory submit specs/add-dark-mode.md -e smart
 factory worker
 ```
 
@@ -200,7 +208,7 @@ The goal is to let projects automate the entire path from an incoming task to a 
 - [x] OMP and Jevstice integration
 - [x] Concurrent task execution with configurable worker limits
 - [ ] Parallel LLM requests with per-provider concurrency limits
-- [ ] Multiple named executors with per-task selection
+- [x] Multiple named executors with per-task selection
 - [ ] Executor pipelines for planning, implementation, review, and repair
 - [ ] Automatic executor fallback
 - [ ] Token and cost budgets
