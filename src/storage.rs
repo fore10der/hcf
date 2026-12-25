@@ -2615,7 +2615,9 @@ impl Store {
                 return Ok(0);
             }
         };
-        let legacy_secrets = self.resolve_redaction_secrets();
+        // Startup scans this directory on every invocation. Only request
+        // Keychain access when there is new text to redact.
+        let mut legacy_secrets = None;
         let mut migrated = 0usize;
         for entry in entries {
             let entry = match entry {
@@ -2687,7 +2689,10 @@ impl Store {
             }
             let raw = String::from_utf8_lossy(&bytes);
             let text = crate::task_log::redact_text(
-                legacy_secrets.iter().map(String::as_str),
+                legacy_secrets
+                    .get_or_insert_with(|| self.resolve_redaction_secrets())
+                    .iter()
+                    .map(String::as_str),
                 &raw,
             );
             let payload = serde_json::json!({ "text": text, "legacy": true });
