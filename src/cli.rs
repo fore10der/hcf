@@ -79,7 +79,7 @@ pub enum Commands {
     /// the template references the global default executor from
     /// $FACTORY_HOME/config.toml (default: ~/.factory/config.toml) when one is
     /// configured and defined; otherwise it writes a self-contained local
-    /// [executor] template.
+    /// [executors.local] template and selects "local" as the project default.
     Init,
     /// List registered projects
     Projects,

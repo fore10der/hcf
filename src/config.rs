@@ -657,13 +657,14 @@ impl ProjectConfig {
 # description, selected globally by [execution] default_executor. Select one
 # for this project with [project] default_executor, or add project-local
 # [executors.<alias>] definitions; a local alias replaces the whole matching
-# global definition. The legacy [executor] section below remains supported.
+# global definition. Existing projects can still use the legacy [executor] section.
 
 [project]
 name = "{name}"
 base_branch = "main"
+default_executor = "local"
 
-[executor]
+[executors.local]
 # Optional human-readable description shown by `factory executors`.
 # description = "Local executor"
 # Command run unattended inside the task worktree. It receives the task
@@ -698,10 +699,10 @@ jev_anti_slop,jev_issue,jev_todo
 timeout_seconds = 28800
 max_attempts = 10
 # Credentials are read from the environment, never stored here in plaintext.
-# [executor.env]
+# [executors.local.env]
 # PATH_EXTRA = "/opt/homebrew/bin"
 
-[executor.session]
+[executors.local.session]
 mode = "persistent"
 start_args = '--session-dir="$FACTORY_SESSION_DIR"'
 resume_args = '--resume="$FACTORY_SESSION_PATH"'
@@ -735,7 +736,7 @@ validation = true
     /// Template selected by `factory init`. When the machine configuration
     /// defines a usable global default executor, the project references it
     /// instead of duplicating its command; otherwise the self-contained local
-    /// `[executor]` template is written so initialization works without any
+    /// `[executors.local]` template is written so initialization works without any
     /// global executors.
     pub fn template_for(name: &str, machine: &MachineConfig) -> String {
         match machine.execution.default_executor.as_deref() {
@@ -831,7 +832,9 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.project.name, "demo");
         assert_eq!(config.project.base_branch, "main");
-        let executor = config.executor.as_ref().unwrap();
+        assert!(config.executor.is_none());
+        assert_eq!(config.project.default_executor.as_deref(), Some("local"));
+        let executor = &config.executors["local"];
         assert_eq!(executor.timeout_seconds, 28_800);
         assert_eq!(executor.max_attempts, 10);
         assert_eq!(executor.session.mode, SessionMode::Persistent);
@@ -952,8 +955,9 @@ command = "alpha-cmd"
         assert_eq!(template, ProjectConfig::template("demo"));
         let config: ProjectConfig = toml::from_str(&template).unwrap();
         config.validate().unwrap();
-        assert!(config.executor.is_some());
-        assert!(config.project.default_executor.is_none());
+        assert!(config.executor.is_none());
+        assert_eq!(config.project.default_executor.as_deref(), Some("local"));
+        assert!(config.executors.contains_key("local"));
     }
 
     #[test]

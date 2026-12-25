@@ -2076,6 +2076,14 @@ fi
         mock
     }
 
+    fn resolved_template_config(config_text: &str) -> ProjectConfig {
+        let mut config: ProjectConfig = toml::from_str(config_text).unwrap();
+        config.validate().unwrap();
+        let catalog = crate::config::ExecutorCatalog::new(&config, &Default::default()).unwrap();
+        config.executor = Some(catalog.resolve(None).unwrap().executor);
+        config
+    }
+
     /// Persistent multiline command (trailing spaces + newline, paths with
     /// spaces): /bin/sh must deliver the session arguments to the mock
     /// executable itself, not run them as a separate command (exit 127).
@@ -2084,8 +2092,7 @@ fi
         tag: &str,
         tmp: &Path,
     ) {
-        let mut config: ProjectConfig = toml::from_str(config_text).unwrap();
-        config.validate().unwrap();
+        let mut config = resolved_template_config(config_text);
         assert!(config.executor.as_ref().unwrap().session.is_persistent());
         config.permissions.allow.push("subprocess".into());
         let worktree = tmp.join("worktree");
@@ -2152,7 +2159,7 @@ fi
         let mock = write_mock_agent(tmp.path());
         let config_text = template_with_mock_command(&template, &mock);
         let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
-        let parsed_executor = parsed.executor.as_ref().unwrap();
+        let parsed_executor = &parsed.executors["local"];
         assert!(
             parsed_executor.command.ends_with(" \n"),
             "fixture must keep the template trailing whitespace: {:?}",
@@ -2170,7 +2177,7 @@ fi
         let config_text =
             template_with_mock_command(&template, &mock).replace('\n', "\r\n");
         let parsed: ProjectConfig = toml::from_str(&config_text).unwrap();
-        let parsed_executor = parsed.executor.as_ref().unwrap();
+        let parsed_executor = &parsed.executors["local"];
         assert!(
             parsed_executor.command.ends_with(" \r\n"),
             "CRLF fixture must keep trailing whitespace: {:?}",
@@ -2186,7 +2193,7 @@ fi
         let mock = write_mock_agent(tmp.path());
         let config_text =
             template_with_mock_command(&ProjectConfig::template("demo"), &mock);
-        let mut config: ProjectConfig = toml::from_str(&config_text).unwrap();
+        let mut config = resolved_template_config(&config_text);
         config.executor.as_mut().unwrap().session = SessionSection::default();
         config.permissions.allow.push("subprocess".into());
         let worktree = tmp.path().join("worktree");

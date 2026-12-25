@@ -1,8 +1,9 @@
 [project]
 name = "hcf"
 base_branch = "main"
+default_executor = "deepseek"
 
-[executor]
+[executors.deepseek]
 command = """
 omp --print --mode=json \
   --model=deepseek/deepseek-v4-flash \

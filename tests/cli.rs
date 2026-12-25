@@ -76,7 +76,9 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     let generated = std::fs::read_to_string(&config_path).unwrap();
     let parsed = ProjectConfig::load(&repo).unwrap();
     assert_eq!(parsed.project.base_branch, "main");
-    let executor = parsed.executor.as_ref().unwrap();
+    assert!(parsed.executor.is_none());
+    assert_eq!(parsed.project.default_executor.as_deref(), Some("local"));
+    let executor = &parsed.executors["local"];
     assert_eq!(executor.timeout_seconds, 28_800);
     assert_eq!(executor.max_attempts, 10);
     assert_eq!(executor.session.mode, SessionMode::Persistent);

@@ -14,8 +14,9 @@ projects when no usable global default exists:
 [project]
 name = "career-ops"        # registry key (slugified becomes the project id)
 base_branch = "main"       # LOCAL branch task branches are created from
+default_executor = "local"
 
-[executor]
+[executors.local]
 command = """
 omp --print --mode=json \
   --model=local-llm/qfn3.8 \
@@ -46,7 +47,7 @@ jev_anti_slop,jev_issue,jev_todo
 timeout_seconds = 28800
 max_attempts = 10
 
-[executor.session]
+[executors.local.session]
 mode = "persistent"
 start_args = '--session-dir="$FACTORY_SESSION_DIR"'
 resume_args = '--resume="$FACTORY_SESSION_PATH"'
@@ -71,8 +72,8 @@ Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
 When `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`) defines
 `[execution] default_executor` and a matching `[executors.<alias>]`,
 `factory init` instead writes a project that selects that global executor
-with `[project] default_executor` and omits the duplicated `[executor]`
-command. Re-running `factory init` never rewrites an existing configuration.
+with `[project] default_executor` and omits the local executor
+definition. Re-running `factory init` never rewrites an existing configuration.
 
 ## Named executors and global defaults
 
@@ -138,7 +139,7 @@ factory submit feature.md -e smart
 ```
 
 A machine with no global executors still initializes usable projects: the
-generated configuration contains the self-contained `[executor]` template
+generated configuration contains the self-contained `[executors.local]` template
 shown above.
 
 ### Optional migration from `[executor]` to `[executors.legacy]`

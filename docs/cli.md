@@ -15,7 +15,8 @@ When `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`) defines
 `[execution] default_executor` and a matching `[executors.<alias>]`, the new
 project references that global alias with `[project] default_executor`
 instead of duplicating its command. Without a usable global default, the
-template writes a self-contained local `[executor]` section. The template
+template defines `[executors.local]` and sets `default_executor = "local"`
+under `[project]`. The template
 comments document global executors, project-local overrides, optional
 descriptions and legacy `[executor]` support.
 
@@ -125,7 +126,7 @@ timeout_seconds = 3600
 max_attempts = 4
 [executor.env]
 PROFILE = "local"
-[executor.session]
+[executors.local.session]
 mode = "persistent"
 resume_args = '--resume="$FACTORY_SESSION_PATH"'
 ```
