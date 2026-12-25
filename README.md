@@ -51,7 +51,7 @@ The last case is where HCF saves you a round of supervision. You can review the 
 | Foreground worker (`factory worker`) | Yes | Yes |
 | Background manager | launchd LaunchAgent (`com.codefactory.worker`) | systemd user service (`factory-worker.service`) |
 | Sandbox | Seatbelt (`/usr/bin/sandbox-exec`) | Bubblewrap + seccomp (mandatory) |
-| Credentials | macOS Keychain | Kernel Keyring + Secret Service |
+| Credentials | macOS Keychain (default) or env file | Kernel Keyring + Secret Service (default) or env file |
 | Git worktrees | Yes | Yes |
 | Independent validation and repair | Yes | Yes |
 | Persistent and stateless sessions | Yes | Yes |
@@ -63,7 +63,8 @@ A nonempty `FACTORY_HOME` overrides storage on both platforms and is used direct
 ### Prerequisites and limitations
 
 - **macOS:** `/usr/bin/sandbox-exec`, `git`, Rust/Cargo to build, and a compatible executor command. See the [macOS installation guide](docs/installation-macos.md).
-- **Linux:** `git`, Bubblewrap (`bwrap`), a kernel with seccomp filters and unprivileged user namespaces, the systemd user manager (`systemctl --user`) for background operation, and the Secret Service + kernel keyring for credentials. See the [Linux installation guide](docs/installation-linux.md) for Ubuntu and Fedora commands.
+- **Linux:** `git`, Bubblewrap (`bwrap`), a kernel with seccomp filters and unprivileged user namespaces, the systemd user manager (`systemctl --user`) for background operation, and the Secret Service + kernel keyring for native credentials (or select the optional read-only env-file backend). See the [Linux installation guide](docs/installation-linux.md) for Ubuntu and Fedora commands.
+- Secrets use the OS native credential store by default. Set `[secrets] backend = "env"` and optional `env_file` (plaintext `KEY=VALUE`, owned by you with `0600` permissions) to run automatic workers with process-environment/file-only credentials and no native credential access; see [machine-wide secrets](docs/installation.md#machine-wide-secrets).
 - Both sandboxes are required. If the platform sandbox or a required capability is unavailable, or `FACTORY_SANDBOX=0`, HCF refuses to start the executor instead of running unsandboxed.
 - The worker executes tasks concurrently up to `[worker] max_concurrent_tasks` in `$FACTORY_HOME/config.toml` (default 1: one task at a time across registered repositories). The limit is read once at worker startup and changes apply on restart; an invalid value fails startup, while runtime operations (secret resolution, notifications) keep working from the same file. One slot is held for the whole pipeline — workspace, executor, validation, repairs, finalization — and the limit is independent of the executor's own LLM/provider capacity. On shutdown, unclaimed tasks stay queued and interrupted ones are reconciled at the next start.
 - The MCP server uses local stdio. There is no remote MCP transport.

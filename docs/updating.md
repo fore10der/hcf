@@ -60,9 +60,19 @@ the new root.
 
 ## Rotating credentials
 
-`factory secrets set <NAME>` updates the native credential entry. Executors
-resolve allowlisted secrets immediately before each spawn, so the next task
-picks up the new value without reinstalling or restarting the service.
+In the default native backend, `factory secrets set <NAME>` updates the OS
+credential entry. In the optional env backend (`[secrets] backend = "env"`),
+edit the owner-only `0600` `env_file` directly or change the variable in the
+worker's process environment. Executors resolve allowlisted secrets
+immediately before each spawn (and notifications resolve on delivery), so
+the next task picks up the new env-file or native value without reinstalling
+the service. Changes to the worker's process environment or service
+settings still require `factory service restart`.
+
+Switching backends is manual and lazy: env mode never reads or modifies
+native credentials, so rolling back to `backend = "native"` preserves any
+existing native entries. Do not delete native credentials as part of moving
+to env; keep them until rollback is no longer needed.
 
 ## Schema
 

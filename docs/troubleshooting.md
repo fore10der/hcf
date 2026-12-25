@@ -140,19 +140,30 @@ one foreground `factory worker`) to keep ordering predictable.
 ### 17. Task fails at `executor_startup` with a secret diagnostic
 
 A name in `$FACTORY_HOME/config.toml` `[secrets].inject` is missing from
-the OS native credential store, or the store is unavailable/locked. Run
-`factory secrets list` to see which names are `missing` or `unavailable`,
-then `factory secrets set <NAME>` to register or rotate the value. Factory
-never falls back to environment variables or files; if the native store is
-unavailable, unlock or start the OS credential service and retry.
-- macOS: unlock the login Keychain (Keychain Access); the LaunchAgent
-  worker runs as your user and reads the same Keychain entries.
-- Linux: ensure a Secret Service provider (for example `gnome-keyring`) is
-  installed and unlocked, and the user session bus is at
-  `unix:path=/run/user/$(id -u)/bus`. See
-  [Linux credential troubleshooting](installation-linux.md#credential-errors-and-headless-limitations).
+the configured backend, or that backend is unavailable. Run
+`factory secrets list` to see which names are `missing` or `unavailable`.
+The diagnostic names the secret (or env file problem) but never prints its
+value or a raw secret file line.
 
-The diagnostic names the secret but never prints its value.
+- **Native backend (default):** values come only from the OS native
+  credential store. Run `factory secrets set <NAME>` to register or rotate
+  the value. Environment variables and files are never consulted.
+  - macOS: unlock the login Keychain (Keychain Access); the LaunchAgent
+    worker runs as your user and reads the same Keychain entries.
+  - Linux: ensure a Secret Service provider (for example
+    `gnome-keyring`) is installed and unlocked, and the user session bus is
+    at `unix:path=/run/user/$(id -u)/bus`. See
+    [Linux credential troubleshooting](installation-linux.md#credential-errors-and-headless-limitations).
+- **Env backend (`backend = "env"`):** each credential resolves from the
+  process environment first, then `env_file` (if configured). Check that
+  the file exists, is owned by you with owner-only `0600` permissions
+  (`chmod 600`), contains plaintext `KEY=VALUE` lines, and defines the
+  required name; or export the variable for the worker. `factory secrets
+  set`/`remove` are intentionally rejected in env mode (exit 2) because the
+  file and process environment are externally managed. Factory never
+  modifies the file and never falls back to native storage in env mode.
+  Changes apply on the next executor resolution; restart the service after
+  changing its process environment or `[worker]` settings.
 
 ## Useful one-liners
 

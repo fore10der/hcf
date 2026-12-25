@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use crate::error::{FactoryError, Result};
 use crate::log_adapters::omp::OmpAdapter;
 use crate::log_event::LogKind;
 use crate::log_reporter::LogReporter;
+use crate::notifications::{TELEGRAM_SECRET_NAME, TELEGRAM_TOKEN_ENV_NAME};
 use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
 use crate::task_log::{CapturedOutput, OutputPreview};
 use crate::validation::ValidationReport;
@@ -279,6 +281,8 @@ pub struct CommandExecutor {
     task_logs_dir: Option<PathBuf>,
     /// Test hook forcing sandbox availability detection.
     sandbox_override: Option<bool>,
+    /// Test/alternate process-environment lookup for env-mode secrets.
+    env_provider: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
 }
 
 impl CommandExecutor {
@@ -288,6 +292,7 @@ impl CommandExecutor {
             machine_config_path: None,
             task_logs_dir: None,
             sandbox_override: None,
+            env_provider: None,
         }
     }
 
@@ -297,6 +302,7 @@ impl CommandExecutor {
             machine_config_path: None,
             task_logs_dir: None,
             sandbox_override: None,
+            env_provider: None,
         }
     }
 
@@ -306,6 +312,7 @@ impl CommandExecutor {
             machine_config_path: Some(path),
             task_logs_dir: None,
             sandbox_override: None,
+            env_provider: None,
         }
     }
 
@@ -318,6 +325,15 @@ impl CommandExecutor {
     /// Test hook to simulate an unavailable OS sandbox.
     pub fn with_sandbox_override(mut self, available: bool) -> Self {
         self.sandbox_override = Some(available);
+        self
+    }
+
+    /// Test/alternate process-environment lookup for env-mode secrets.
+    pub fn with_env_provider(
+        mut self,
+        provider: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.env_provider = Some(provider);
         self
     }
 
@@ -335,18 +351,36 @@ impl CommandExecutor {
         }
     }
 
-    /// Resolve machine-wide allowlisted secrets from native storage immediately
-    /// before spawn. Never consults the inherited environment or project config.
-    fn resolve_secrets(&self) -> Result<Vec<(String, String)>> {
+    /// Resolve machine-wide allowlisted secrets immediately before spawn
+    /// through the configured backend (native store or process env/env file).
+    /// Never consults project configuration.
+    fn resolve_secrets(&self) -> Result<secrets::ResolvedSecrets> {
         let config = match &self.machine_config_path {
             Some(path) => MachineConfig::load_runtime_from(path)?,
             None => MachineConfig::load_runtime()?,
         };
-        if config.secrets.inject.is_empty() {
-            return Ok(Vec::new());
-        }
-        secrets::resolve_secrets(&config.secrets.inject, self.credentials.as_ref())
-            .map_err(|e| FactoryError::Secret(e.to_string()))
+        let names: Vec<String> = config
+            .unique_names()
+            .into_iter()
+            .filter(|name| {
+                name != TELEGRAM_TOKEN_ENV_NAME && name != TELEGRAM_SECRET_NAME
+            })
+            .collect();
+        let resolved = match &self.env_provider {
+            Some(provider) => secrets::resolve_secrets_for_config(
+                &config.secrets,
+                &names,
+                self.credentials.as_ref(),
+                provider.as_ref(),
+            ),
+            None => secrets::resolve_secrets_for_config(
+                &config.secrets,
+                &names,
+                self.credentials.as_ref(),
+                &secrets::system_env,
+            ),
+        };
+        resolved.map_err(|e| FactoryError::Secret(e.to_string()))
     }
 }
 
@@ -528,9 +562,49 @@ impl CommandExecutor {
             .env("GIT_OPTIONAL_LOCKS", "0")
             // Unattended: executors must not prompt (R28).
             .env("CI", "1");
+        // Machine-wide allowlisted secrets: resolved through the configured
+        // backend immediately before each spawn so rotation applies to the
+        // next task. Values go only into this child's environment and the
+        // streaming redactor, never the worker's global environment.
+        let resolved = self.resolve_secrets()?;
+        let allowed: BTreeSet<String> = resolved
+            .values
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let telegram_names = [TELEGRAM_TOKEN_ENV_NAME, TELEGRAM_SECRET_NAME];
+        let env_mode = resolved.backend == secrets::SecretBackend::Env;
+        let is_forbidden = |name: &str| -> bool {
+            if telegram_names.contains(&name) {
+                return true;
+            }
+            env_mode
+                && !allowed.contains(name)
+                && (resolved.env_file_keys.contains(name)
+                    || secrets::is_credential_like_env_name(name))
+        };
+        // Account for inherited environment: remove credentials that are not
+        // authorized for executors. The Telegram bot token is never exposed,
+        // and env mode also strips non-allowlisted env-file keys and
+        // credential-like ambient variables. Operational variables remain.
+        if env_mode {
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if is_forbidden(&key) {
+                    cmd.env_remove(&*key);
+                }
+            }
+        } else {
+            for name in telegram_names.iter() {
+                cmd.env_remove(*name);
+            }
+        }
         // Applicable project environment (R28): ambient environment plus
         // configured additions; credentials stay ambient, never in config.
         for (k, v) in &executor.env {
+            if is_forbidden(k) {
+                continue;
+            }
             cmd.env(k, v);
         }
         // Factory-owned session context cannot be overridden by project env.
@@ -545,15 +619,11 @@ impl CommandExecutor {
             cmd.env_remove("FACTORY_SESSION_DIR");
             cmd.env_remove("FACTORY_SESSION_PATH");
         }
-        // Machine-wide allowlisted secrets: resolved from native OS storage
-        // immediately before each spawn so rotation applies to the next task.
-        // Values go only into this child's environment and the streaming
-        // redactor, never the worker's.
-        let resolved_secrets = self.resolve_secrets()?;
-        for (name, value) in &resolved_secrets {
+        for (name, value) in &resolved.values {
             cmd.env(name, value);
         }
-        let secret_values: Vec<String> = resolved_secrets
+        let secret_values: Vec<String> = resolved
+            .values
             .iter()
             .map(|(_, value)| value.clone())
             .collect();
@@ -1382,6 +1452,306 @@ mod tests {
         assert!(msg.contains("factory secrets set"), "diagnostic: {msg}");
         assert!(!msg.contains("unrelated-secret-value"));
         assert!(!worktree.join("executor-ran").exists());
+    }
+
+    #[cfg(unix)]
+    fn write_private_env_file(path: &Path, content: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        drop(file);
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct EnvRestore {
+        name: String,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl EnvRestore {
+        fn set(name: &str, value: &str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self {
+                name: name.to_string(),
+                previous,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(&self.name, value),
+                None => std::env::remove_var(&self.name),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_backend_resolves_process_first_scrubs_unauthorized_and_never_touches_native() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unrelated_value = "unrelated-file-secret-value";
+        let tg_value = "telegram-token-value";
+        let env_api_value = "process-api-value";
+        let unrelated_name = format!("FACTORY_TEST_UNRELATED_{}_SECRET", std::process::id());
+        let operational_name = format!("FACTORY_TEST_OPERATIONAL_{}", std::process::id());
+        let secret_file = tmp.path().join("secrets.env");
+        let original = format!(
+            "API_KEY=file-api-value\n{unrelated_name}={unrelated_value}\nTELEGRAM_BOT_TOKEN={tg_value}\n"
+        );
+        write_private_env_file(&secret_file, &original);
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!(
+                "[secrets]\nbackend = \"env\"\nenv_file = {:?}\ninject = [\"API_KEY\", \"TELEGRAM_BOT_TOKEN\"]\n",
+                secret_file.display().to_string()
+            ),
+        )
+        .unwrap();
+        let store = TestStore::new(&[("API_KEY", "native-api-value")]);
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let api_before = std::env::var_os("API_KEY");
+        let _unrelated = EnvRestore::set(&unrelated_name, unrelated_value);
+        let _tg = EnvRestore::set("TELEGRAM_BOT_TOKEN", tg_value);
+        let _operational = EnvRestore::set(&operational_name, "keep-me");
+        let provider = Arc::new(|name: &str| {
+            if name == "API_KEY" {
+                Some(env_api_value.to_string())
+            } else {
+                None
+            }
+        });
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"))
+            .with_env_provider(provider);
+        let mut config = test_executor_config("env > child-env.txt");
+        config.permissions.allow.push("subprocess".into());
+        let outcome = execute_with(&executor, &worktree, config).await.unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        let child_env = std::fs::read_to_string(worktree.join("child-env.txt")).unwrap();
+        let find = |key: &str| {
+            let prefix = format!("{key}=");
+            child_env
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .map(str::to_string)
+        };
+        assert_eq!(find("API_KEY").as_deref(), Some(env_api_value));
+        assert_eq!(find(&unrelated_name), None, "unrelated file key leaked: {child_env}");
+        assert_eq!(find("TELEGRAM_BOT_TOKEN"), None, "telegram token leaked: {child_env}");
+        assert_eq!(find(&operational_name).as_deref(), Some("keep-me"));
+        assert!(find("PATH").is_some(), "PATH lost: {child_env}");
+        assert!(
+            find("HOME").is_some() || std::env::var_os("HOME").is_none(),
+            "HOME lost: {child_env}"
+        );
+        assert!(!child_env.contains("file-api-value"));
+        assert!(!child_env.contains(unrelated_value));
+        assert!(!child_env.contains(tg_value));
+        assert!(!child_env.contains("native-api-value"));
+        assert!(
+            store.requested().is_empty(),
+            "env mode touched native store: {:?}",
+            store.requested()
+        );
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), original);
+        assert_eq!(std::env::var_os("API_KEY"), api_before);
+        assert_eq!(
+            std::env::var(&unrelated_name).ok().as_deref(),
+            Some(unrelated_value)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_backend_missing_credential_or_unusable_file_blocks_spawn_without_native_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("secrets.env");
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!(
+                "[secrets]\nbackend = \"env\"\nenv_file = {:?}\ninject = [\"MISSING_KEY\"]\n",
+                secret_file.display().to_string()
+            ),
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let store = TestStore::new(&[("MISSING_KEY", "native-value")]);
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"))
+            .with_env_provider(Arc::new(|_: &str| -> Option<String> { None }));
+
+        // Missing credential in env mode fails even when native storage has it.
+        write_private_env_file(&secret_file, "OTHER_KEY=other-file-value\n");
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("touch executor-ran"),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("MISSING_KEY"), "{msg}");
+        assert!(msg.contains("process environment") || msg.contains("secrets env file"), "{msg}");
+        assert!(!msg.contains("native-value"), "{msg}");
+        assert!(!msg.contains("other-file-value"), "{msg}");
+        assert!(!worktree.join("executor-ran").exists());
+        assert!(store.requested().is_empty());
+
+        // Missing file.
+        std::fs::remove_file(&secret_file).unwrap();
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("touch executor-ran"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!worktree.join("executor-ran").exists());
+
+        // Insecure permissions and malformed file never spawn or leak values.
+        write_private_env_file(&secret_file, "MISSING_KEY=file-secret\n");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&secret_file).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&secret_file, perms).unwrap();
+        }
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("touch executor-ran"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("0600"), "{err}");
+        assert!(!err.contains("file-secret"), "{err}");
+        assert!(!worktree.join("executor-ran").exists());
+        assert_eq!(store.requested(), Vec::<String>::new());
+
+        write_private_env_file(&secret_file, "MALFORMED_LINE_WITH_SECRET\n");
+        let err = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("touch executor-ran"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("malformed"), "{err}");
+        assert!(!err.contains("MALFORMED_LINE_WITH_SECRET"), "{err}");
+        assert!(!worktree.join("executor-ran").exists());
+        assert!(store.requested().is_empty());
+    }
+
+    #[tokio::test]
+    async fn env_backend_process_environment_only_injects_without_file_or_native_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            "[secrets]\nbackend = \"env\"\ninject = [\"API_KEY\"]\n",
+        )
+        .unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let store = TestStore::new(&[("API_KEY", "native-value")]);
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"))
+            .with_env_provider(Arc::new(|name: &str| -> Option<String> {
+                (name == "API_KEY").then(|| "env-only-value".to_string())
+            }));
+        let outcome = execute_with(
+            &executor,
+            &worktree,
+            test_executor_config("printf '%s' \"$API_KEY\" > env-only.txt"),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.success, "output: {}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("env-only.txt")).unwrap(),
+            "env-only-value"
+        );
+        assert!(store.requested().is_empty());
+
+        let missing = CommandExecutor::with_machine_config(
+            TestStore::new(&[("API_KEY", "native-value")]),
+            tmp.path().join("config.toml"),
+        )
+        .with_task_logs_dir(tmp.path().join("task-logs"))
+        .with_env_provider(Arc::new(|_: &str| -> Option<String> { None }));
+        let err = execute_with(
+            &missing,
+            &worktree,
+            test_executor_config("touch executor-ran"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("API_KEY"), "{err}");
+        assert!(err.contains("process environment"), "{err}");
+        assert!(!err.contains("native-value"), "{err}");
+        assert!(!worktree.join("executor-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_file_rotation_applies_to_next_executor_and_preserves_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("secrets.env");
+        write_private_env_file(&secret_file, "API_KEY=old-env-value\n");
+        let machine_config = tmp.path().join("config.toml");
+        std::fs::write(
+            &machine_config,
+            format!(
+                "[secrets]\nbackend = \"env\"\nenv_file = {:?}\ninject = [\"API_KEY\"]\n",
+                secret_file.display().to_string()
+            ),
+        )
+        .unwrap();
+        let store = TestStore::new(&[]);
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let executor = CommandExecutor::with_machine_config(store.clone(), machine_config)
+            .with_task_logs_dir(tmp.path().join("task-logs"))
+            .with_env_provider(Arc::new(|_: &str| -> Option<String> { None }));
+        let command = "printf '%s' \"$API_KEY\" > rotated.txt";
+        let first = execute_with(&executor, &worktree, test_executor_config(command))
+            .await
+            .unwrap();
+        assert!(first.success);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
+            "old-env-value"
+        );
+        let updated = "API_KEY=new-env-value\n";
+        write_private_env_file(&secret_file, updated);
+        let second = execute_with(&executor, &worktree, test_executor_config(command))
+            .await
+            .unwrap();
+        assert!(second.success);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("rotated.txt")).unwrap(),
+            "new-env-value"
+        );
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), updated);
+        assert!(store.requested().is_empty());
     }
 
     #[tokio::test]

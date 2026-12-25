@@ -189,6 +189,9 @@ pub struct NotificationRecord {
 pub struct Store {
     pool: SqlitePool,
     machine_config_path: Option<PathBuf>,
+    /// Optional credential store for legacy log redaction; defaults to the
+    /// native OS store when absent.
+    credentials: Option<std::sync::Arc<dyn crate::secrets::CredentialStore>>,
     /// Test seam: when positive, the next N `claim_next_task` calls fail
     /// with a transient storage error before touching the database (R9).
     fail_claims: std::sync::Arc<std::sync::atomic::AtomicI64>,
@@ -551,6 +554,7 @@ impl Store {
         let store = Store {
             pool,
             machine_config_path: None,
+            credentials: None,
             fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
             slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         };
@@ -604,6 +608,7 @@ impl Store {
         Ok(Store {
             pool,
             machine_config_path: None,
+            credentials: None,
             fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
             slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         })
@@ -612,6 +617,15 @@ impl Store {
     /// Test/alternate machine configuration path; defaults to FACTORY_HOME.
     pub fn with_machine_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.machine_config_path = Some(path.into());
+        self
+    }
+
+    /// Test/alternate credential store for legacy log redaction.
+    pub fn with_credentials(
+        mut self,
+        credentials: std::sync::Arc<dyn crate::secrets::CredentialStore>,
+    ) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -2615,9 +2629,7 @@ impl Store {
                 return Ok(0);
             }
         };
-        // Startup scans this directory on every invocation. Only request
-        // Keychain access when there is new text to redact.
-        let mut legacy_secrets = None;
+        let mut legacy_secrets: Option<Vec<String>> = None;
         let mut migrated = 0usize;
         for entry in entries {
             let entry = match entry {
@@ -2688,11 +2700,11 @@ impl Store {
                 continue;
             }
             let raw = String::from_utf8_lossy(&bytes);
+            let secrets = legacy_secrets
+                .get_or_insert_with(|| self.resolve_redaction_secrets())
+                .as_slice();
             let text = crate::task_log::redact_text(
-                legacy_secrets
-                    .get_or_insert_with(|| self.resolve_redaction_secrets())
-                    .iter()
-                    .map(String::as_str),
+                secrets.iter().map(String::as_str),
                 &raw,
             );
             let payload = serde_json::json!({ "text": text, "legacy": true });
@@ -2763,7 +2775,8 @@ impl Store {
     }
 
     /// Best-effort resolution of machine secrets for redacting legacy text
-    /// before migration. Missing credential storage never blocks migration.
+    /// before migration. Uses the configured backend (native or env); missing
+    /// credentials or credential storage never block migration.
     fn resolve_redaction_secrets(&self) -> Vec<String> {
         let config = match self.machine_config_path.as_deref() {
             Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
@@ -2775,11 +2788,20 @@ impl Store {
         if config.secrets.inject.is_empty() {
             return Vec::new();
         }
-        let credentials = crate::secrets::NativeCredentialStore;
-        match crate::secrets::resolve_secrets(&config.secrets.inject, &credentials) {
-            Ok(values) => values.into_iter().map(|(_, value)| value).collect(),
-            Err(_) => Vec::new(),
-        }
+        let native = crate::secrets::NativeCredentialStore;
+        let credentials: &dyn crate::secrets::CredentialStore = match &self.credentials {
+            Some(store) => store.as_ref(),
+            None => &native,
+        };
+        crate::secrets::resolve_available_secrets_for_config(
+            &config.secrets,
+            &config.secrets.inject,
+            credentials,
+            &crate::secrets::system_env,
+        )
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
     }
 
     // ----- notification outbox -----

@@ -7,12 +7,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::error::{FactoryError, Result};
-use crate::secrets::{CredentialStore, MachineConfig, NativeCredentialStore};
+use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
 use crate::storage::Store;
 
 /// Native credential entry holding the Telegram bot token. It is never part
 /// of the executor secret injection allowlist.
 pub const TELEGRAM_SECRET_NAME: &str = "telegram-bot-token";
+
+/// Env-backend credential name for the Telegram bot token.
+pub const TELEGRAM_TOKEN_ENV_NAME: &str = "TELEGRAM_BOT_TOKEN";
 
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
@@ -264,6 +267,41 @@ pub fn format_message(details: &NotificationDetails<'_>) -> String {
     lines.join("\n")
 }
 
+/// Resolve the Telegram bot token through the configured backend. Errors are
+/// sanitized diagnostics naming the credential without its value.
+fn resolve_telegram_token(
+    config: &MachineConfig,
+    credentials: &dyn CredentialStore,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<String, String> {
+    if config.secrets.is_env() {
+        match secrets::resolve_one_secret(
+            &config.secrets,
+            TELEGRAM_TOKEN_ENV_NAME,
+            credentials,
+            get_env,
+        ) {
+            Ok(Some(token)) if !token.trim().is_empty() => Ok(token),
+            Ok(_) => Err(format!(
+                "credential '{TELEGRAM_TOKEN_ENV_NAME}' is not available in the process environment or configured secrets env file; add {TELEGRAM_TOKEN_ENV_NAME} to secrets.env_file or export it"
+            )),
+            Err(e) => Err(format!(
+                "credential '{TELEGRAM_TOKEN_ENV_NAME}' is unavailable: {e}"
+            )),
+        }
+    } else {
+        match credentials.get(TELEGRAM_SECRET_NAME) {
+            Ok(Some(token)) if !token.trim().is_empty() => Ok(token),
+            Ok(_) => Err(format!(
+                "secret '{TELEGRAM_SECRET_NAME}' is not available in native credential storage; run `factory secrets set {TELEGRAM_SECRET_NAME}`"
+            )),
+            Err(e) => Err(format!(
+                "credential '{TELEGRAM_SECRET_NAME}' is unavailable: {e}"
+            )),
+        }
+    }
+}
+
 /// Dispatcher polling the transactional outbox and delivering due Telegram
 /// messages. Runs inside the background worker when Telegram is enabled.
 pub struct Dispatcher {
@@ -271,6 +309,7 @@ pub struct Dispatcher {
     credentials: Arc<dyn CredentialStore>,
     sender: Arc<dyn TelegramSender>,
     config_path: Option<std::path::PathBuf>,
+    env_provider: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     poll_interval: Duration,
     backoff_base: Duration,
     warned_missing: bool,
@@ -301,6 +340,7 @@ impl Dispatcher {
             credentials,
             sender,
             config_path: None,
+            env_provider: None,
             poll_interval: Duration::from_secs(1),
             backoff_base,
             warned_missing: false,
@@ -320,6 +360,15 @@ impl Dispatcher {
     /// Test/alternate machine configuration path; defaults to FACTORY_HOME.
     pub fn with_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.config_path = Some(path.into());
+        self
+    }
+
+    /// Test/alternate process-environment lookup for the env backend.
+    pub fn with_env_provider(
+        mut self,
+        provider: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.env_provider = Some(provider);
         self
     }
 
@@ -363,7 +412,7 @@ impl Dispatcher {
                 return Ok(());
             }
         };
-        let telegram = config.notifications.telegram;
+        let telegram = &config.notifications.telegram;
         if !telegram.enabled {
             return Ok(());
         }
@@ -392,21 +441,22 @@ impl Dispatcher {
             }
         };
 
-        let token = match self.credentials.get(TELEGRAM_SECRET_NAME) {
-            Ok(Some(token)) if !token.trim().is_empty() => token,
-            Ok(_) => {
-                if !self.warned_missing {
-                    tracing::warn!(
-                        "telegram notifications are enabled but secret '{TELEGRAM_SECRET_NAME}' is missing; run `factory secrets set {TELEGRAM_SECRET_NAME}`; skipping delivery"
-                    );
-                    self.warned_missing = true;
-                }
-                return Ok(());
+        let token = match &self.env_provider {
+            Some(provider) => {
+                resolve_telegram_token(&config, self.credentials.as_ref(), provider.as_ref())
             }
-            Err(e) => {
+            None => resolve_telegram_token(
+                &config,
+                self.credentials.as_ref(),
+                &secrets::system_env,
+            ),
+        };
+        let token = match token {
+            Ok(token) => token,
+            Err(message) => {
                 if !self.warned_missing {
                     tracing::warn!(
-                        "telegram notifications are enabled but credential '{TELEGRAM_SECRET_NAME}' is unavailable: {e}; skipping delivery"
+                        "telegram notifications are enabled but {message}; skipping delivery"
                     );
                     self.warned_missing = true;
                 }
@@ -517,6 +567,23 @@ pub async fn run_test_notification_with_config(
     credentials: &dyn CredentialStore,
     sender: &dyn TelegramSender,
 ) -> Result<String> {
+    run_test_notification_with_config_and_env(
+        config,
+        credentials,
+        sender,
+        &secrets::system_env,
+    )
+    .await
+}
+
+/// Send a test notification against an explicit configuration using an
+/// explicit process-environment lookup for the env backend.
+pub async fn run_test_notification_with_config_and_env(
+    config: &MachineConfig,
+    credentials: &dyn CredentialStore,
+    sender: &dyn TelegramSender,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
     let telegram = &config.notifications.telegram;
     if !telegram.enabled {
         return Err(FactoryError::user("telegram notifications are disabled"));
@@ -531,15 +598,8 @@ pub async fn run_test_notification_with_config(
                 "telegram notifications are enabled but chat_id is missing or empty",
             )
         })?;
-    let token = match credentials.get(TELEGRAM_SECRET_NAME) {
-        Ok(Some(token)) if !token.trim().is_empty() => token,
-        Ok(_) => {
-            return Err(FactoryError::user(format!(
-                "secret '{TELEGRAM_SECRET_NAME}' is not available in native credential storage; run `factory secrets set {TELEGRAM_SECRET_NAME}`"
-            )))
-        }
-        Err(e) => return Err(FactoryError::Secret(e.to_string())),
-    };
+    let token = resolve_telegram_token(config, credentials, get_env)
+        .map_err(|message| FactoryError::user(format!("telegram notification test failed: {message}")))?;
     sender
         .send_message(&token, chat_id, TEST_MESSAGE)
         .await

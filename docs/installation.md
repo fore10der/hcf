@@ -317,21 +317,32 @@ variables, session arguments or credentials. See
 
 ## Machine-wide secrets
 
-Executor credentials live in the OS native credential store, not in the
-repository and not in Factory's generated service configuration. The
-machine-local allowlist is `$FACTORY_HOME/config.toml`:
+Executor credentials are resolved by the worker from either the OS native
+credential store (default) or the process environment plus an optional
+user-managed plaintext env file. Values never live in the repository,
+SQLite, machine TOML, generated service definitions, task logs or
+validation output. The machine-local configuration is
+`$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`; a nonempty
+`FACTORY_HOME` override is respected). The `inject` list is the executor
+allowlist; projects cannot grant themselves access to machine credentials.
+
+### Native backend (default)
+
+An omitted `backend` or explicit `backend = "native"` preserves the OS
+credential store behavior:
 
 ```toml
 [secrets]
+# backend = "native"   # optional; omitted means native
 inject = [
     "TYPESAFE_API_KEY",
 ]
 ```
 
-Store values with `factory secrets set <NAME>` (secure, no-echo prompt) and
-check them with `factory secrets list`. Any environment variable name is
-supported; none are injected unless listed in this machine-local file.
-Projects cannot grant themselves access to machine credentials.
+Store values with `factory secrets set <NAME>` (secure, no-echo prompt),
+check them with `factory secrets list`, and delete entries with
+`factory secrets remove <NAME>`. Native mode reads only the OS credential
+store; environment variables and files are never consulted.
 
 - **macOS:** entries live in the login Keychain; see the
   [macOS credential section](installation-macos.md#machine-wide-secrets-and-keychain).
@@ -340,14 +351,86 @@ Projects cannot grant themselves access to machine credentials.
   [Linux credential section](installation-linux.md#machine-wide-secrets-and-credentials)
   for headless and systemd worker details.
 
-Secrets are read from native storage immediately before each executor
-spawn, so rotating one with `factory secrets set` affects the next task
-without reinstalling or restarting the service. The worker's own
-environment is not modified. If a configured secret is missing or the
-native store is unavailable, the task fails at `executor_startup` with a
-diagnostic naming the secret; there is no environment or plaintext
-fallback. Secret values are never written to TOML, SQLite, generated
-service units, or logs.
+### Env backend (optional)
+
+Set `backend = "env"` to avoid native credential access entirely (useful for
+automatic macOS LaunchAgent / Linux systemd workers with a minimal service
+environment and no interactive keychain unlock):
+
+```toml
+[secrets]
+backend = "env"
+env_file = "~/.factory/secrets.env"   # optional; ~ expands to your home directory
+inject = ["API_KEY"]
+```
+
+`env_file` is a plaintext, read-only-to-Factory data file with ordinary
+`KEY=VALUE` lines, blank lines and `#` comments. Factory never evaluates
+shell syntax, sources the file, runs command substitution or discovers
+project `.env` files. Example `~/.factory/secrets.env`:
+
+```dotenv
+# Owner-only permissions 0600; plaintext values are not encrypted.
+API_KEY=replace-with-your-value
+TELEGRAM_BOT_TOKEN=replace-with-your-bot-token
+```
+
+Precedence is per requested credential and independent for each name:
+process environment first, then `env_file`. Process environment alone works
+when `env_file` is omitted. A malformed, missing, unreadable, insecure or
+credential-missing source fails with an actionable name-only diagnostic
+(never a value or raw file line); a missing required executor credential
+prevents the executor from spawning.
+
+Security requirements and behavior in env mode:
+
+- The file actually consumed must be owned by the current user and have
+  owner-only `0600` permissions (`chmod 600`). Insecure files are rejected.
+  Factory never creates, rewrites, deletes or `chmod`s user-managed
+  credential files and performs no automatic migration.
+- Plaintext risk: the file is protected only by filesystem ownership and
+  permissions. Do not commit it, sync it insecurely or store it in the
+  repository.
+- Only names in `inject` reach executor processes. Env mode strips
+  non-allowlisted env-file keys and credential-like inherited variables
+  from the executor's child environment, while preserving operational
+  variables (`PATH`, `HOME`, `FACTORY_*`, etc.). Secret values are never
+  loaded into the worker's global environment or database.
+- Env mode never reads, writes, probes or deletes native credentials, even
+  on failure or secondary paths. `factory secrets list` is read-only and
+  reports availability from the env backend (process environment then
+  `env_file`) without values. `factory secrets set NAME` and
+  `factory secrets remove NAME` are rejected with exit code 2 and an
+  externally-managed explanation before prompting or mutating anything;
+  edit the file or environment directly instead.
+
+### Rotation, migration and rollback
+
+Secrets are resolved immediately before each executor spawn (and each
+notification delivery), so rotating a value affects the next task:
+`factory secrets set NAME` in native mode, or edit `env_file` directly in
+env mode. Service definitions keep only minimal operational environment
+(`PATH`, `FACTORY_HOME`, `HOME` where needed, and on Linux the user bus);
+file-only credentials work without native store access or interactive
+unlock. Changes to the process environment visible to the worker or rules in
+`[worker]` require `factory service restart`; env-file values apply on the
+next resolution without reinstall.
+
+Migration between backends is manual and lazy; switching back and forth
+preserves existing credentials:
+
+- Native to env: write the `0600` file with the required values, switch
+  `backend = "env"` and optionally `env_file`. Leave native entries in place
+  until you are sure you no longer need them.
+- Env to native: switch `backend = "native"` (or remove `backend`). Existing
+  native entries are untouched; if you never stored one natively, run
+  `factory secrets set NAME` first.
+- Rollback: switching back to native never deletes native credentials and
+  env mode never changes or deletes the env file. Do not delete the native
+  entries as part of migration if rollback is desired.
+
+Secret values are never written to machine TOML, SQLite, generated service
+units, diagnostics or logs.
 
 ## Telegram notifications
 
@@ -362,17 +445,21 @@ events = ["running", "completed", "failed", "interrupted"]
 ```
 
 Disabled by default; missing files or sections leave notifications off with
-no outbox rows, dispatcher, credential access, or HTTP traffic. Store the
-bot token in native credential storage:
+no outbox rows, dispatcher, credential access, or HTTP traffic. The bot
+token is separate from the executor `inject` allowlist and is never exposed
+to executors (including via inherited environment).
 
-```sh
-factory secrets set telegram-bot-token
-factory notifications test
-```
+- Native backend: store `telegram-bot-token` with
+  `factory secrets set telegram-bot-token`.
+- Env backend: provide `TELEGRAM_BOT_TOKEN` in the process environment or
+  `env_file` (same precedence and file rules as other env-mode credentials).
 
-The token is never written to TOML, SQLite, or logs and is not injected into
-executors. Notification delivery runs asynchronously inside the background
-worker from the transactional SQLite outbox.
+Then test with `factory notifications test`. A missing token produces an
+actionable notification-specific diagnostic and skips delivery without
+blocking unrelated executor work. The token is never written to TOML,
+SQLite, or logs. Notification delivery runs asynchronously inside the
+background worker from the transactional SQLite outbox with bounded retries
+and sanitized errors.
 
 ## Background service
 

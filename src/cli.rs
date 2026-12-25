@@ -1386,11 +1386,28 @@ fn cmd_service(action: ServiceAction) -> Result<std::process::ExitCode> {
     Ok(exit_ok())
 }
 
+fn env_managed_secrets_error(action: &str, name: &str, config: &MachineConfig) -> FactoryError {
+    let location = config
+        .secrets
+        .env_file
+        .as_deref()
+        .map(|path| format!("the configured secrets env file '{path}'"))
+        .unwrap_or_else(|| "the process environment".to_string());
+    FactoryError::user(format!(
+        "secrets are externally managed because [secrets] backend = \"env\"; `factory secrets {action} {name}` is not allowed and would not modify the read-only env backend. Edit {location} or unset/export the variable directly, then restart the service if it is running. Set backend = \"native\" in the machine config to manage credentials with `factory secrets`."
+    ))
+}
+
 fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
     let store = NativeCredentialStore;
+    let config = MachineConfig::load_runtime()?;
+    let env_managed = config.secrets.is_env();
     let secret_err = |e: secrets::SecretError| FactoryError::Secret(e.to_string());
     match action {
         SecretsAction::Set { name } => {
+            if env_managed {
+                return Err(env_managed_secrets_error("set", &name, &config));
+            }
             secrets::validate_secret_name(&name)?;
             let value = rpassword::prompt_password(format!("Enter value for {name}: "))
                 .map_err(|e| {
@@ -1403,9 +1420,6 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             println!("secret '{name}' stored in native credential storage");
         }
         SecretsAction::List => {
-            // Runtime consumer: an invalid startup-only [worker] value must
-            // not hide the allowlist (R10).
-            let config = MachineConfig::load_runtime()?;
             let names = config.unique_names();
             if names.is_empty() {
                 println!(
@@ -1417,7 +1431,8 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             println!("{:<32} {:<12} {}", "NAME", "CONFIGURED", "AVAILABILITY");
             let mut details = Vec::new();
             for name in names {
-                let (available, detail) = secrets::availability(&store, &name);
+                let (available, detail) =
+                    secrets::availability_for_config(&config.secrets, &store, &name, &secrets::system_env);
                 println!("{:<32} {:<12} {}", name, "configured", available.label());
                 if let Some(detail) = detail {
                     details.push(detail);
@@ -1428,6 +1443,9 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             }
         }
         SecretsAction::Remove { name } => {
+            if env_managed {
+                return Err(env_managed_secrets_error("remove", &name, &config));
+            }
             secrets::validate_secret_name(&name)?;
             if store.delete(&name).map_err(secret_err)? {
                 println!("secret '{name}' removed from native credential storage");
