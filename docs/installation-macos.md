@@ -156,12 +156,17 @@ HCF does not move or import legacy data automatically.
 
 ## Machine-wide secrets and Keychain
 
-Credentials live in the macOS Keychain, never in the repository and never in
-the generated LaunchAgent plist. The machine allowlist is
-`~/.factory/config.toml` (or `$FACTORY_HOME/config.toml`):
+Credentials live either in the macOS Keychain (default native backend) or
+in a user-managed plaintext env file (optional env backend), never in the
+repository and never in the generated LaunchAgent plist. The machine
+configuration is `~/.factory/config.toml` (or `$FACTORY_HOME/config.toml`):
 
 ```toml
 [secrets]
+# backend = "native"   # omitted or "native" = macOS Keychain (default)
+# For automatic LaunchAgent workers without Keychain access:
+# backend = "env"
+# env_file = "~/.factory/secrets.env"
 inject = [
     "TYPESAFE_API_KEY",
 ]
@@ -176,33 +181,87 @@ worker startup, changes apply on restart. An invalid value fails worker
 startup (exit 2); secret resolution and notifications keep working from
 the same file until it is fixed.
 
-Store a secret with a no-echo prompt:
+### Native backend (Keychain, default)
+
+Store a secret with a no-echo prompt, verify availability, and remove it:
 
 ```sh
 factory secrets set TYPESAFE_API_KEY
-```
-
-Verify availability without revealing values:
-
-```sh
 factory secrets list
+factory secrets remove TYPESAFE_API_KEY
 ```
 
-Expected output lists each configured name with `available`, `missing`, or
-`unavailable`. Rotate by running `factory secrets set NAME` again; values
-are resolved immediately before each executor spawn. Delete with
-`factory secrets remove NAME`.
+`factory secrets list` reports each configured name with `available`,
+`missing`, or `unavailable` without values. Native values are resolved
+immediately before each executor spawn; rotate with `factory secrets set
+NAME` again. Native mode never consults environment variables or files.
 
 Unlock the login Keychain before starting a background worker (the default
 macOS login Keychain is normally unlocked by login). If the Keychain is
 locked or access is denied, `factory secrets list` reports `unavailable`
-and tasks that require the secret fail at `executor_startup` with a
-diagnostic naming the secret. There is no environment-variable or plaintext
-fallback. The LaunchAgent runs as your user and reads the same Keychain
+and tasks that require the secret fail at `executor_startup` naming the
+secret. The LaunchAgent runs as your user and reads the same Keychain
 entries.
 
-Telegram notification configuration and testing are shared across platforms;
-see [Telegram notifications](installation.md#telegram-notifications).
+### Env backend (optional, no Keychain access)
+
+For automatic LaunchAgent workers with a minimal environment, set
+`backend = "env"` and optionally `env_file` (an omitted `env_file` uses the
+process environment alone):
+
+```toml
+[secrets]
+backend = "env"
+env_file = "~/.factory/secrets.env"
+inject = ["API_KEY"]
+```
+
+`~` expands to your home directory. Create the file yourself with ordinary
+plaintext `KEY=VALUE` lines (blank lines and `#` comments allowed; no shell
+evaluation, sourcing or command substitution):
+
+```dotenv
+API_KEY=replace-with-your-value
+TELEGRAM_BOT_TOKEN=replace-with-your-bot-token
+```
+
+- The file actually consumed must be owned by the current user and have
+  owner-only permissions `0600` (`chmod 600`). Insecure, missing, unreadable
+  or malformed files are rejected with sanitized diagnostics.
+- Plaintext risk: values are not encrypted and are protected only by file
+  permissions. Never commit the file or store it in the repository.
+- Each requested credential resolves process environment first, then
+  `env_file`. Only names in `inject` reach executors; non-allowlisted file
+  keys and credential-like inherited variables are stripped from executor
+  environments. `TELEGRAM_BOT_TOKEN` is never exposed to executors.
+- Env mode never reads, writes, probes or deletes Keychain entries, even on
+  failure. Factory never creates, rewrites, deletes or `chmod`s the env
+  file and never migrates automatically.
+- `factory secrets list` is read-only and reports env-backend availability
+  without values. `factory secrets set NAME` and `factory secrets remove
+  NAME` exit 2 with an externally-managed explanation before prompting or
+  mutating; edit the file instead.
+- The LaunchAgent definition contains only `PATH`, `FACTORY_HOME` and
+  log paths — never the env file path or secret values. File-only
+  credentials work without unlocked Keychain or interactive shells.
+
+### Rotation, migration and rollback
+
+Env-file changes apply on the next executor spawn (per-execution
+resolution); native values apply after `factory secrets set NAME` on the
+next spawn. Change the worker's process environment or service settings
+with `factory service install` / `factory service restart`. To migrate from
+Keychain to env, create the `0600` file, switch `backend = "env"` and
+optionally `env_file`, and leave Keychain entries in place. To migrate back
+or roll back, set `backend = "native"` (or remove `backend`); existing
+Keychain entries are preserved because env mode never touched them. Keep
+the env file until you have verified native resolution, and never delete
+Keychain entries solely to complete migration.
+
+Telegram notification configuration and testing are shared across platforms.
+Env mode uses `TELEGRAM_BOT_TOKEN` in the process environment or env file,
+separate from `inject`, while native mode keeps `telegram-bot-token`; see
+[Telegram notifications](installation.md#telegram-notifications).
 
 ## Install the background service
 
@@ -320,14 +379,21 @@ Using an absolute path in `[executor] command` is the most reliable fix.
 ### Keychain errors and missing secrets
 
 - Run `factory secrets list` to see `available`, `missing`, or `unavailable`.
-- If `unavailable`: unlock the login Keychain (Keychain Access app or
-  `security unlock-keychain`) and retry.
-- If `missing`: run `factory secrets set <NAME>`.
+- Native backend: if `unavailable`, unlock the login Keychain (Keychain
+  Access app or `security unlock-keychain`) and retry; if `missing`, run
+  `factory secrets set <NAME>`. Environment variables and files are never
+  consulted as a fallback.
+- Env backend (`backend = "env"`): confirm the file exists, is owned by you
+  with owner-only `0600` permissions, and defines the name, or export the
+  variable in the worker's environment. `factory secrets set`/`remove` are
+  rejected (exit 2) by design; edit the file directly. Env mode never
+  touches Keychain entries.
 - Confirm the secret name is listed in `$FACTORY_HOME/config.toml` under
-  `[secrets] inject`; environment variables are never consulted as a
-  fallback.
-- A task fails at `executor_startup` naming the missing secret; values are
-  never printed or stored in SQLite or logs.
+  `[secrets] inject` (and `TELEGRAM_BOT_TOKEN` in the env file/environment
+  for env-mode Telegram notifications).
+- A task fails at `executor_startup` naming the missing secret or env-file
+  problem; values and raw secret file lines are never printed or stored in
+  SQLite or logs.
 
 ### LaunchAgent registration or startup failures
 

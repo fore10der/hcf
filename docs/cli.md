@@ -345,22 +345,33 @@ does not rewrite it. See
 
 ### `factory secrets set <NAME>`
 
-Prompt for a secret value without echo and create or update it in the OS
-native credential store (macOS Keychain, Linux kernel keyring/Secret
-Service, Windows Credential Manager). The value is never printed and never
-written to configuration files. No environment-variable or file fallback is
-used.
+In the default `native` backend (`[secrets] backend` omitted or
+`backend = "native"`), prompt for a secret value without echo and create or
+update it in the OS native credential store (macOS Keychain, Linux kernel
+keyring/Secret Service, Windows Credential Manager). The value is never
+printed and never written to configuration files. Native mode uses no
+environment-variable or file fallback.
+
+In the `env` backend (`backend = "env"`), secrets are externally managed in
+the process environment and optional `env_file`. `factory secrets set NAME`
+exits 2 with an actionable read-only/externally-managed explanation before
+prompting or mutating anything; edit the env file or environment directly.
 
 ### `factory secrets list`
 
 List names allowlisted in `$FACTORY_HOME/config.toml` with their
 configuration status and availability (`available`, `missing`,
-`unavailable`). Values are never displayed.
+`unavailable`). Values are never displayed. In the `env` backend, names
+resolve from the process environment first and then the configured
+`env_file` (reported read-only without probing native storage). In native
+mode availability comes from the OS credential store.
 
 ### `factory secrets remove <NAME>`
 
-Delete the named entry from the OS native credential store. The machine
-allowlist is left unchanged.
+In the native backend, delete the named entry from the OS native credential
+store. The machine allowlist is left unchanged. In the `env` backend,
+`factory secrets remove NAME` exits 2 with an actionable
+read-only/externally-managed explanation before any mutation.
 
 ### `factory notifications test`
 
@@ -368,7 +379,9 @@ Send a test Telegram message through the machine-wide configuration in
 `$FACTORY_HOME/config.toml` without executing a task. Exits 0 and prints the
 target chat ID on success; exits nonzero with a token-free diagnostic when
 notifications are disabled, credentials are missing, or Telegram rejects
-the request.
+the request. Native mode resolves `telegram-bot-token` from native storage;
+env mode resolves `TELEGRAM_BOT_TOKEN` from the process environment first
+and then `env_file`.
 
 Telegram settings are machine-wide, opt-in, and disabled by default:
 
@@ -379,13 +392,18 @@ chat_id = "123456789"
 events = ["running", "completed", "failed", "interrupted", "paused", "resumed", "retried"]
 ```
 
-Store the bot token with `factory secrets set telegram-bot-token`. The token
-is kept in native credential storage, never in TOML, SQLite, or logs, and is
-not part of the executor secret injection allowlist. Task transitions insert
-pending notifications into a transactional SQLite outbox; the worker's
-dispatcher delivers them with bounded retries (5 attempts, exponential
-backoff, Telegram rate-limit intervals respected) and resumes pending
-deliveries after a restart.
+Store the bot token with `factory secrets set telegram-bot-token` in native
+mode, or provide `TELEGRAM_BOT_TOKEN` in the env-mode process environment or
+`env_file` (example file with `API_KEY` and `TELEGRAM_BOT_TOKEN` in the
+[installation guide](installation.md#env-backend-optional)). The token is
+kept out of TOML, SQLite, logs and executor environments, is not part of the
+executor secret injection allowlist, and is never exposed to executors even
+via inherited environment. Task transitions insert pending notifications
+into a transactional SQLite outbox; the worker's dispatcher delivers them
+with bounded retries (5 attempts, exponential backoff, Telegram rate-limit
+intervals respected), sanitized errors, and resumes pending deliveries after
+a restart. A missing token gives a notification-specific diagnostic without
+blocking unrelated executor work.
 
 ## Exit codes
 

@@ -236,8 +236,11 @@ switch to another configured default.
 - `[executor.env]` — additional environment variables. Do not put
   credentials here: committed project configuration cannot grant access to
   machine secrets. Machine credentials are allowlisted in
-  `$FACTORY_HOME/config.toml` and stored in the OS native credential store
-  (see `docs/installation.md` and `factory secrets`).
+  `$FACTORY_HOME/config.toml` and resolved from the OS native credential
+  store by default, or from the process environment plus an optional
+  owner-only `0600` plaintext env file when `[secrets] backend = "env"` is
+  selected (see `docs/installation.md#machine-wide-secrets`, the platform
+  installation guides and `factory secrets`).
 - The legacy `[executor]` section is exposed as alias `legacy`. Projects that
   define no legacy section and no `default_executor` resolve the global
   `[execution] default_executor` from `$FACTORY_HOME/config.toml`.

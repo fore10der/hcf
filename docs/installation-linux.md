@@ -261,16 +261,21 @@ HCF does not move, discover or import legacy data automatically.
 
 ## Machine-wide secrets and credentials
 
-Linux uses the existing native credential abstraction backed by the kernel
-keyring persistent cache and Secret Service (the keyring crate is built
-with `linux-native-sync-persistent` and `crypto-rust`). Values are never
-stored in the repository, plaintext TOML, SQLite, logs or the generated
-systemd unit.
+Credentials are resolved from either the OS native credential store
+(default) or an optional user-managed plaintext env file plus process
+environment. Values are never stored in the repository, plaintext TOML,
+SQLite, logs or the generated systemd unit.
 
-The machine-local allowlist is `$FACTORY_HOME/config.toml`:
+The machine-local configuration is `$FACTORY_HOME/config.toml`
+(default `~/.factory/config.toml`; a nonempty `FACTORY_HOME` override is
+respected):
 
 ```toml
 [secrets]
+# backend = "native"   # omitted or "native" = kernel keyring + Secret Service
+# For minimal/headless systemd workers without native credential access:
+# backend = "env"
+# env_file = "~/.factory/secrets.env"
 inject = [
     "TYPESAFE_API_KEY",
 ]
@@ -286,7 +291,11 @@ editing). An invalid value fails worker startup (exit 2); secret
 resolution and notifications keep working from the same file until it is
 fixed.
 
-Store, verify and rotate:
+### Native backend (default)
+
+Linux uses the existing native credential abstraction backed by the kernel
+keyring persistent cache and Secret Service (the keyring crate is built
+with `linux-native-sync-persistent` and `crypto-rust`):
 
 ```sh
 factory secrets set TYPESAFE_API_KEY   # no-echo prompt
@@ -294,37 +303,102 @@ factory secrets list                   # shows available / missing / unavailable
 factory secrets remove TYPESAFE_API_KEY
 ```
 
-`factory secrets list` never prints values. Values are resolved immediately
-before each executor spawn, so rotation applies to the next task without
-reinstalling the service. Only names listed in the machine allowlist are
-injected; environment variables are never used as a fallback.
+`factory secrets list` never prints values. Native values are resolved
+immediately before each executor spawn, so rotation applies to the next
+task without reinstalling the service. Native mode reads only the OS
+credential store; environment variables and files are never used as a
+fallback.
 
-### Worker access and headless limitations
+### Env backend (optional, no native credential access)
+
+Set `backend = "env"` for a systemd worker with a minimal environment, no
+unlocked Secret Service/keyring and no interactive shell. `env_file` is
+optional; omit it to use the process environment alone.
+
+```toml
+[secrets]
+backend = "env"
+env_file = "~/.factory/secrets.env"
+inject = ["API_KEY"]
+```
+
+`~` expands to your home directory. Create the file yourself with ordinary
+plaintext `KEY=VALUE` lines (blank lines and `#` comments allowed; no shell
+evaluation, sourcing or command substitution). Example
+`~/.factory/secrets.env`:
+
+```dotenv
+API_KEY=replace-with-your-value
+TELEGRAM_BOT_TOKEN=replace-with-your-bot-token
+```
+
+Per requested credential, resolution checks the process environment first
+and then `env_file`. Missing credentials fail with an actionable name-only
+diagnostic; a missing required executor credential prevents spawn.
+
+- The file actually consumed must be owned by the current user and have
+  owner-only permissions `0600` (`chmod 600`). Insecure, missing, unreadable
+  or malformed files are rejected with sanitized diagnostics.
+- Plaintext risk: the file is not encrypted and is protected only by
+  filesystem permissions. Do not commit it to the repository.
+- Only names in `inject` are injected into executors. Env mode removes
+  non-allowlisted env-file keys and credential-like inherited variables
+  from the executor child environment while preserving operational
+  variables (`PATH`, `HOME`, `FACTORY_*`, etc.). `TELEGRAM_BOT_TOKEN` is
+  never exposed to executors.
+- Env mode never reads, writes, probes or deletes native credentials, even
+  on failure or secondary paths. Factory never creates, rewrites, deletes
+  or `chmod`s the env file and never migrates automatically.
+- `factory secrets list` is read-only and reports availability from process
+  environment then `env_file` without values. `factory secrets set NAME`
+  and `factory secrets remove NAME` exit 2 with an externally-managed
+  explanation before prompting or mutating; edit the file directly.
+
+### Rotation, migration and rollback
+
+Env-file values are resolved immediately before each executor spawn, so
+editing the file affects the next task without reinstalling the service.
+Native rotation uses `factory secrets set NAME`. Changes to the worker's
+process environment or `[worker]` settings require `factory service
+restart`. To migrate from native credentials to env, create the `0600` file,
+switch `backend = "env"` and optionally `env_file`, and do not delete native
+entries. To migrate back or roll back, set `backend = "native"` (or remove
+`backend`); native entries remain intact because env mode never modified
+them. Keep the file until native resolution is verified.
+
+### Worker access and headless limitations (native backend)
 
 `factory service install` writes `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus`
 and the resolved `FACTORY_HOME`/`PATH` into the user unit. The systemd
-worker runs as your user, uses the kernel persistent keyring cache for
-headless retrieval, and reaches Secret Service through the user session
-bus when it needs to reload or persist an entry.
+unit never contains secret names, values or the env file path. With
+`backend = "env"`, file-only credentials work in the minimal service
+environment without D-Bus, Secret Service, kernel keyring or interactive
+prompts. Native mode uses the kernel persistent keyring cache for headless
+retrieval and reaches Secret Service through the user session bus when it
+needs to reload or persist an entry.
 
-- The credential store requires an unlocked Secret Service (for example
-  `gnome-keyring`) for persistence across reboots, and a reachable session
-  bus for `factory secrets set`/Secret Service operations.
+- The native credential store requires an unlocked Secret Service (for
+  example `gnome-keyring`) for persistence across reboots, and a reachable
+  session bus for `factory secrets set`/Secret Service operations.
 - On a headless machine, unlock the keyring service before setting or
-  reading secrets, for example:
+  reading native secrets, for example:
   ```sh
   read -rsp 'Keyring password: ' KEYRING_PASSWORD; echo
   printf '%s' "$KEYRING_PASSWORD" | gnome-keyring-daemon --unlock
   unset KEYRING_PASSWORD
   ```
-- If the Secret Service or D-Bus session is unavailable, CLI operations
-  report `unavailable` and tasks requiring a configured secret fail
-  explicitly at `executor_startup` naming the secret. There is no
-  plaintext/file/environment fallback.
-- A secret that has not been stored shows as `missing`; run
+- In native mode, if the Secret Service or D-Bus session is unavailable,
+  CLI operations report `unavailable` and tasks requiring a configured
+  secret fail explicitly at `executor_startup` naming the secret. There is
+  no native-mode plaintext/file/environment fallback; select
+  `backend = "env"` explicitly to use the env file/process environment.
+- A native secret that has not been stored shows as `missing`; run
   `factory secrets set <NAME>` as your user.
 - Telegram notification configuration and testing are shared across
-  platforms; see [Telegram notifications](installation.md#telegram-notifications).
+  platforms; env mode uses `TELEGRAM_BOT_TOKEN` in the process environment
+  or env file, separate from `inject`, while native mode keeps
+  `telegram-bot-token`. See
+  [Telegram notifications](installation.md#telegram-notifications).
 
 ## Install the background service
 
@@ -588,21 +662,28 @@ rejecting `--seccomp`.
 
 ### Credential errors and headless limitations
 
-- `factory secrets list` reports `missing` (not stored), `unavailable`
-  (Secret Service/D-Bus/keyring unavailable), or `available`.
-- Run `factory secrets set <NAME>` as the same user that runs the worker.
-  Ensure `gnome-keyring` (or another Secret Service provider) is installed
-  and unlocked, and that the user session bus is present at
-  `/run/user/$(id -u)/bus`.
-- Headless machines: unlock the keyring daemon explicitly (example above).
-  The kernel persistent keyring caches retrieved values for the systemd
-  worker, but Secret Service is the persistence layer; without it, storing
-  and reloading credentials fails explicitly.
+- `factory secrets list` reports `missing` (not available), `unavailable`
+  (native Secret Service/D-Bus/keyring unavailable, or env file missing,
+  malformed, unreadable or insecure), or `available`.
+- Native backend: run `factory secrets set <NAME>` as the same user that
+  runs the worker. Ensure `gnome-keyring` (or another Secret Service
+  provider) is installed and unlocked, and that the user session bus is
+  present at `/run/user/$(id -u)/bus`.
+- Env backend (`backend = "env"`): verify the `0600` current-user-owned
+  `env_file` exists and defines the credential, or export it in the
+  worker's process environment; edit the file directly since CLI set/remove
+  are read-only in env mode. File-only credentials need no D-Bus, Secret
+  Service, kernel keyring or interactive shell.
+- Headless machines in native mode: unlock the keyring daemon explicitly
+  (example above). The kernel persistent keyring caches retrieved values
+  for the systemd worker, but Secret Service is the persistence layer;
+  without it, storing and reloading credentials fails explicitly.
 - `keyctl show` (from the `keyutils` package) can help inspect kernel
-  keyring state without exposing values. Never put secret values in
-  environment exports, shell profiles, unit files, TOML, or SQLite — HCF
-  never writes them there and tasks fail with a diagnostic naming the
-  secret if native storage cannot provide it.
+  keyring state without exposing values. Never put secret values in unit
+  files, TOML, SQLite, task logs or validation output — HCF never writes
+  them there. In env mode, plaintext values live only in your owner-only
+  `env_file` (or process environment); tasks fail with a sanitized
+  diagnostic naming the secret or file problem if resolution fails.
 
 ### Terminal vs worker PATH differences
 

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use factory::notifications::{
-    run_test_notification_with_config, Dispatcher, HttpTelegramSender, TelegramError,
-    TelegramSender, TEST_MESSAGE, TELEGRAM_SECRET_NAME,
+    run_test_notification_with_config, run_test_notification_with_config_and_env, Dispatcher,
+    HttpTelegramSender, TelegramError, TelegramSender, TELEGRAM_SECRET_NAME,
+    TELEGRAM_TOKEN_ENV_NAME, TEST_MESSAGE,
 };
 use factory::secrets::{CredentialStore, MachineConfig, SecretError};
 use factory::storage::{NewTask, Store, TaskEvidence};
@@ -15,6 +16,19 @@ use factory::task::{Stage, TaskState};
 fn write_config(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("config.toml");
     std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn write_secret_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
     path
 }
 
@@ -43,6 +57,7 @@ async fn seed_task(store: &Store, project_id: &str, task_id: &str) {
 #[derive(Default)]
 struct FakeCreds {
     values: Mutex<HashMap<String, String>>,
+    requested: Mutex<Vec<String>>,
 }
 
 impl FakeCreds {
@@ -54,6 +69,10 @@ impl FakeCreds {
             .unwrap()
             .insert(TELEGRAM_SECRET_NAME.to_string(), token.to_string());
         creds
+    }
+
+    fn requested(&self) -> Vec<String> {
+        self.requested.lock().unwrap().clone()
     }
 }
 
@@ -67,6 +86,7 @@ impl CredentialStore for FakeCreds {
     }
 
     fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+        self.requested.lock().unwrap().push(name.to_string());
         Ok(self.values.lock().unwrap().get(name).cloned())
     }
 
@@ -544,6 +564,119 @@ async fn test_notification_reports_success_and_failure_without_token() {
         .unwrap_err();
     assert!(err.to_string().contains("disabled"));
     assert!(never_called.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn env_backend_resolves_telegram_token_for_test_and_dispatcher_without_native_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env_dir = tmp.path().join("env-backend");
+    std::fs::create_dir_all(&env_dir).unwrap();
+    let secret_file = write_secret_file(
+        &env_dir,
+        "secrets.env",
+        "TELEGRAM_BOT_TOKEN=file-token\nAPI_KEY=unrelated-value\n",
+    );
+    let cfg = write_config(
+        &env_dir,
+        &format!(
+            "[secrets]\nbackend = \"env\"\nenv_file = {:?}\n\n[notifications.telegram]\nenabled = true\nchat_id = \"42\"\n",
+            secret_file.display().to_string()
+        ),
+    );
+    let config = MachineConfig::load_from(&cfg).unwrap();
+    let creds = FakeCreds::with_token("native-token-should-not-be-used");
+    let sender = FakeSender::always_ok();
+    let chat = run_test_notification_with_config_and_env(
+        &config,
+        &creds,
+        sender.as_ref(),
+        &|name| (name == TELEGRAM_TOKEN_ENV_NAME).then(|| "process-token".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chat, "42");
+    assert_eq!(sender.calls()[0].0, "process-token");
+    assert!(creds.requested().is_empty());
+
+    let file_sender = FakeSender::always_ok();
+    run_test_notification_with_config_and_env(
+        &config,
+        &creds,
+        file_sender.as_ref(),
+        &|_: &str| -> Option<String> { None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(file_sender.calls()[0].0, "file-token");
+    assert!(creds.requested().is_empty());
+
+    let missing_dir = tmp.path().join("missing-token");
+    std::fs::create_dir_all(&missing_dir).unwrap();
+    let missing_file = write_secret_file(
+        &missing_dir,
+        "secrets.env",
+        "API_KEY=unrelated-value\n",
+    );
+    let missing_cfg_path = write_config(
+        &missing_dir,
+        &format!(
+            "[secrets]\nbackend = \"env\"\nenv_file = {:?}\n\n[notifications.telegram]\nenabled = true\nchat_id = \"42\"\n",
+            missing_file.display().to_string()
+        ),
+    );
+    let missing_config = MachineConfig::load_from(&missing_cfg_path).unwrap();
+    let err = run_test_notification_with_config_and_env(
+        &missing_config,
+        &creds,
+        FakeSender::always_ok().as_ref(),
+        &|_: &str| -> Option<String> { None },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(TELEGRAM_TOKEN_ENV_NAME), "{err}");
+    assert!(err.contains("telegram"), "{err}");
+    assert!(!err.contains("unrelated-value"), "{err}");
+    assert!(!err.contains("native-token-should-not-be-used"), "{err}");
+    assert!(creds.requested().is_empty());
+
+    // Dispatcher background delivery reads the file token in env mode.
+    let store = open_store(tmp.path(), &cfg).await;
+    seed_task(&store, "alpha", "TASK-001").await;
+    store.claim_next_task().await.unwrap().unwrap();
+    let dispatch_sender = FakeSender::always_ok();
+    let mut dispatcher = Dispatcher::with_dependencies(
+        store.clone(),
+        Arc::new(FakeCreds::default()),
+        dispatch_sender.clone(),
+    )
+    .with_config_path(&cfg)
+    .with_env_provider(Arc::new(|_: &str| -> Option<String> { None }));
+    dispatcher.tick().await.unwrap();
+    assert_eq!(dispatch_sender.calls().len(), 1);
+    assert_eq!(dispatch_sender.calls()[0].0, "file-token");
+    assert_eq!(dispatch_sender.calls()[0].1, "42");
+
+    // Missing env token skips delivery without losing the pending row.
+    seed_task(&store, "beta", "TASK-002").await;
+    store.claim_next_task().await.unwrap().unwrap();
+    let missing_sender = FakeSender::always_ok();
+    let mut missing_dispatch = Dispatcher::with_dependencies(
+        store.clone(),
+        Arc::new(FakeCreds::default()),
+        missing_sender.clone(),
+    )
+    .with_config_path(&missing_cfg_path)
+    .with_env_provider(Arc::new(|_: &str| -> Option<String> { None }));
+    missing_dispatch.tick().await.unwrap();
+    assert!(missing_sender.calls().is_empty());
+    let rows = store.list_notifications().await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.task_id == "TASK-002" && row.status == "pending"),
+        "{rows:?}"
+    );
 }
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {

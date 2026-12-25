@@ -1,9 +1,12 @@
-//! Machine-wide secrets: allowlist in `$FACTORY_HOME/config.toml`, values in
-//! the operating system's native credential store.
+//! Machine-wide secrets: allowlist and backend selection in
+//! `$FACTORY_HOME/config.toml`. Values come from the operating system's
+//! native credential store (default) or, when selected, the process
+//! environment and an optional user-managed plaintext env file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,9 +19,9 @@ pub const KEYRING_SERVICE: &str = "com.codefactory.secrets";
 
 /// Machine-local configuration stored at `$FACTORY_HOME/config.toml`.
 ///
-/// Holds the worker concurrency limit and the secret allowlist; secret
-/// values are always held by the OS credential store. Missing file means
-/// defaults everywhere and no secrets configured.
+/// Holds the worker concurrency limit, the secret backend/allowlist and
+/// notification settings. Missing file means defaults everywhere and no
+/// secrets configured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
@@ -44,12 +47,84 @@ pub struct ExecutionSection {
     pub default_executor: Option<String>,
 }
 
+/// Where secret values are resolved from for runtime consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretBackend {
+    /// OS native credential storage (macOS Keychain, Linux keyring/Secret
+    /// Service, Windows Credential Manager). Default when omitted.
+    #[default]
+    Native,
+    /// Process environment first, then the optional configured `env_file`.
+    /// The native credential store is never consulted.
+    Env,
+}
+
+impl SecretBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecretBackend::Native => "native",
+            SecretBackend::Env => "env",
+        }
+    }
+}
+
+impl fmt::Display for SecretBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SecretBackend {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretBackend {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "native" => Ok(SecretBackend::Native),
+            "env" => Ok(SecretBackend::Env),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown secrets backend '{other}'; expected 'native' (OS credential store) or 'env' (process environment and optional secrets env_file)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretsSection {
+    /// Secret value backend. Omitted or `"native"` preserves OS credential
+    /// store behavior; `"env"` selects process environment plus `env_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<SecretBackend>,
+    /// Optional plaintext `KEY=VALUE` file for the `env` backend. `~` is
+    /// expanded to the current user's home directory. The file is treated
+    /// as read-only data and must be owned by the current user with 0600
+    /// permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
     /// Environment variable names injected into every Factory executor.
     #[serde(default)]
     pub inject: Vec<String>,
+}
+
+impl SecretsSection {
+    pub fn backend(&self) -> SecretBackend {
+        self.backend.unwrap_or_default()
+    }
+
+    pub fn is_env(&self) -> bool {
+        self.backend() == SecretBackend::Env
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +289,14 @@ impl MachineConfig {
                 });
             }
         }
+        if let Some(env_file) = &self.secrets.env_file {
+            if env_file.trim().is_empty() {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: "secrets.env_file must not be empty; set a file path or omit env_file to use the process environment only".to_string(),
+                });
+            }
+        }
         if self.worker.max_concurrent_tasks == 0 {
             return Err(FactoryError::InvalidConfig {
                 path: path.display().to_string(),
@@ -294,13 +377,17 @@ pub fn validate_secret_name(name: &str) -> Result<()> {
     }
 }
 
-/// Failures from the native credential store, always naming the secret and
-/// never carrying its value.
+/// Failures resolving credentials, always naming the secret or file and
+/// never carrying a value or raw sensitive file content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretError {
     NotFound { name: String },
     Unavailable { name: String, message: String },
     Failure { name: String, message: String },
+    /// The configured env file is missing, unreadable, malformed, or insecure.
+    EnvFile { path: String, message: String },
+    /// An env-mode credential is absent from the allowed sources.
+    EnvMissing { name: String, file: Option<String> },
 }
 
 impl fmt::Display for SecretError {
@@ -317,6 +404,19 @@ impl fmt::Display for SecretError {
             SecretError::Failure { name, message } => {
                 write!(f, "native credential store failed for secret '{name}': {message}")
             }
+            SecretError::EnvFile { path, message } => {
+                write!(f, "secrets env file '{path}' cannot be used: {message}")
+            }
+            SecretError::EnvMissing { name, file } => match file {
+                Some(path) => write!(
+                    f,
+                    "secret '{name}' is not available in the process environment or secrets env file '{path}'; add '{name}' to the env file (owned by you, permissions 0600) or export it"
+                ),
+                None => write!(
+                    f,
+                    "secret '{name}' is not available in the process environment; configure secrets.env_file in the machine config or export '{name}'"
+                ),
+            },
         }
     }
 }
@@ -443,6 +543,340 @@ pub fn resolve_secrets(
     Ok(resolved)
 }
 
+/// Production process-environment lookup for env-mode credential resolution.
+/// Values are returned verbatim; callers treat empty values as absent.
+pub fn system_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Resolution result for one consumer (executors, notifications, redaction,
+/// CLI availability). `env_file_keys` lists every key present in a parsed env
+/// file so executors can scrub non-allowlisted inherited entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSecrets {
+    pub backend: SecretBackend,
+    pub values: Vec<(String, String)>,
+    pub env_file_keys: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct EnvFileData {
+    path: PathBuf,
+    keys: BTreeSet<String>,
+    values: BTreeMap<String, String>,
+}
+
+fn env_file_error(path: &Path, message: impl Into<String>) -> SecretError {
+    SecretError::EnvFile {
+        path: path.display().to_string(),
+        message: message.into(),
+    }
+}
+
+fn expand_env_file_path(raw: &str) -> std::result::Result<PathBuf, SecretError> {
+    let raw_path = Path::new(raw);
+    if raw == "~" {
+        return dirs::home_dir().map(PathBuf::from).ok_or_else(|| {
+            env_file_error(raw_path, "cannot expand '~' because the current home directory is unknown")
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return dirs::home_dir().map(|home| home.join(rest)).ok_or_else(|| {
+            env_file_error(raw_path, "cannot expand '~' because the current home directory is unknown")
+        });
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn configured_env_file(config: &SecretsSection) -> std::result::Result<Option<EnvFileData>, SecretError> {
+    let Some(raw) = config.env_file.as_deref() else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Err(env_file_error(
+            Path::new(raw),
+            "secrets.env_file is empty; set a file path or omit env_file to use the process environment only",
+        ));
+    }
+    let path = expand_env_file_path(raw)?;
+    load_env_file(&path).map(Some)
+}
+
+/// Read and validate the env file as data. Opens the file first and validates
+/// ownership/permissions on that exact descriptor before consuming its bytes.
+fn load_env_file(path: &Path) -> std::result::Result<EnvFileData, SecretError> {
+    let mut file = std::fs::File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => env_file_error(
+            path,
+            "file does not exist; create it as a plaintext KEY=VALUE file owned by the current user with permissions 0600, or remove secrets.env_file to use the process environment only",
+        ),
+        std::io::ErrorKind::PermissionDenied => {
+            env_file_error(path, format!("file is not readable: {e}"))
+        }
+        _ => env_file_error(path, format!("file is not readable: {e}")),
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| env_file_error(path, format!("cannot inspect file metadata: {e}")))?;
+    if !meta.is_file() {
+        return Err(env_file_error(path, "path is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current_uid = unsafe { libc::geteuid() } as u32;
+        if meta.uid() != current_uid {
+            return Err(env_file_error(
+                path,
+                format!(
+                    "file must be owned by the current user (uid {current_uid}), found uid {}",
+                    meta.uid()
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        if mode != 0o600 {
+            return Err(env_file_error(
+                path,
+                format!(
+                    "file must have owner-only permissions 0600, found {mode:04o}; run `chmod 600 {}`",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| env_file_error(path, format!("file is not readable: {e}")))?;
+    parse_env_file(path, &bytes)
+}
+
+fn valid_env_file_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_env_file(
+    path: &Path,
+    bytes: &[u8],
+) -> std::result::Result<EnvFileData, SecretError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| env_file_error(path, "file is malformed: content is not valid UTF-8"))?;
+    let mut values = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    for (index, raw_line) in text.split('\n').enumerate() {
+        let line_no = index + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed_start = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(env_file_error(
+                path,
+                format!("file is malformed at line {line_no}: expected a plaintext KEY=VALUE line"),
+            ));
+        };
+        if !valid_env_file_key(key) {
+            return Err(env_file_error(
+                path,
+                format!(
+                    "file is malformed at line {line_no}: invalid key name; expected letters, digits and underscores, not starting with a digit"
+                ),
+            ));
+        }
+        if values.contains_key(key) {
+            return Err(env_file_error(
+                path,
+                format!("file is malformed at line {line_no}: duplicate key '{key}'"),
+            ));
+        }
+        keys.insert(key.to_string());
+        values.insert(key.to_string(), value.to_string());
+    }
+    Ok(EnvFileData {
+        path: path.to_path_buf(),
+        keys,
+        values,
+    })
+}
+
+/// Resolve requested credentials through the configured backend. Native mode
+/// consults only the OS credential store; env mode consults the process
+/// environment first, then the optional env file, and never touches `store`.
+/// Duplicate names are resolved once in declaration order.
+pub fn resolve_secrets_for_config(
+    config: &SecretsSection,
+    names: &[String],
+    store: &dyn CredentialStore,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<ResolvedSecrets, SecretError> {
+    if config.backend() == SecretBackend::Native {
+        let values = resolve_secrets(names, store)?;
+        return Ok(ResolvedSecrets {
+            backend: SecretBackend::Native,
+            values,
+            env_file_keys: BTreeSet::new(),
+        });
+    }
+
+    let mut resolved = Vec::with_capacity(names.len());
+    let mut seen = BTreeSet::new();
+    let mut file: Option<EnvFileData> = None;
+    let mut file_attempted = false;
+    let mut file_error: Option<SecretError> = None;
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(value) = get_env(name).filter(|value| !value.is_empty()) {
+            resolved.push((name.clone(), value));
+            continue;
+        }
+        if !file_attempted {
+            file_attempted = true;
+            match configured_env_file(config) {
+                Ok(Some(data)) => file = Some(data),
+                Ok(None) => {}
+                Err(e) => file_error = Some(e),
+            }
+        }
+        if let Some(err) = &file_error {
+            return Err(err.clone());
+        }
+        let Some(data) = &file else {
+            return Err(SecretError::EnvMissing {
+                name: name.clone(),
+                file: None,
+            });
+        };
+        match data.values.get(name).filter(|value| !value.is_empty()) {
+            Some(value) => resolved.push((name.clone(), value.clone())),
+            None => {
+                return Err(SecretError::EnvMissing {
+                    name: name.clone(),
+                    file: Some(data.path.display().to_string()),
+                });
+            }
+        }
+    }
+
+    // Collect all env-file keys for child-environment scrubbing. If every
+    // requested credential came from the process environment the file was not
+    // needed for resolution; load it best-effort so unrelated file entries can
+    // still be removed from inherited executor environments.
+    let env_file_keys = if let Some(data) = &file {
+        data.keys.clone()
+    } else if config.env_file.is_some() {
+        match configured_env_file(config) {
+            Ok(Some(data)) => data.keys,
+            Ok(None) => BTreeSet::new(),
+            Err(_) => BTreeSet::new(),
+        }
+    } else {
+        BTreeSet::new()
+    };
+
+    Ok(ResolvedSecrets {
+        backend: SecretBackend::Env,
+        values: resolved,
+        env_file_keys,
+    })
+}
+
+/// Best-effort resolution for redaction: returns every available requested
+/// credential, skipping missing names and unusable env files so one absent
+/// credential cannot disable redaction of others. Native mode reads only the
+/// store; env mode reads process environment first, then only the env file,
+/// and never touches `store`.
+pub fn resolve_available_secrets_for_config(
+    config: &SecretsSection,
+    names: &[String],
+    store: &dyn CredentialStore,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    if config.backend() == SecretBackend::Native {
+        for name in names {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            if let Ok(Some(value)) = store.get(name) {
+                if !value.is_empty() {
+                    resolved.push((name.clone(), value));
+                }
+            }
+        }
+        return resolved;
+    }
+
+    let mut file: Option<EnvFileData> = None;
+    let mut file_loaded = false;
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(value) = get_env(name).filter(|value| !value.is_empty()) {
+            resolved.push((name.clone(), value));
+            continue;
+        }
+        if !file_loaded {
+            file = configured_env_file(config).ok().flatten();
+            file_loaded = true;
+        }
+        if let Some(data) = &file {
+            if let Some(value) = data.values.get(name).filter(|value| !value.is_empty()) {
+                resolved.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    resolved
+}
+
+/// Resolve one credential through the configured backend without exposing its
+/// value in errors. `Ok(None)` means absent; env-file problems are `Err`.
+pub fn resolve_one_secret(
+    config: &SecretsSection,
+    name: &str,
+    store: &dyn CredentialStore,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<Option<String>, SecretError> {
+    match config.backend() {
+        SecretBackend::Native => match store.get(name) {
+            Ok(Some(value)) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) | Err(SecretError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        },
+        SecretBackend::Env => {
+            if let Some(value) = get_env(name).filter(|value| !value.is_empty()) {
+                return Ok(Some(value));
+            }
+            match configured_env_file(config)? {
+                Some(data) => Ok(data
+                    .values
+                    .get(name)
+                    .filter(|value| !value.is_empty())
+                    .cloned()),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// Whether an environment variable name looks like a credential that must not
+/// be inherited by executors in env mode unless explicitly allowlisted.
+pub fn is_credential_like_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PASSCODE"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
     Available,
@@ -467,6 +901,40 @@ pub fn availability(store: &dyn CredentialStore, name: &str) -> (Availability, O
         Ok(None) => (Availability::Missing, None),
         Err(SecretError::NotFound { .. }) => (Availability::Missing, None),
         Err(e) => (Availability::Unavailable, Some(e.to_string())),
+    }
+}
+
+/// Backend-aware availability check. Env mode never probes the native store;
+/// file errors are reported as `unavailable` with a sanitized diagnostic.
+pub fn availability_for_config(
+    config: &SecretsSection,
+    store: &dyn CredentialStore,
+    name: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> (Availability, Option<String>) {
+    match config.backend() {
+        SecretBackend::Native => availability(store, name),
+        SecretBackend::Env => {
+            if get_env(name).filter(|value| !value.is_empty()).is_some() {
+                return (Availability::Available, None);
+            }
+            match configured_env_file(config) {
+                Ok(Some(data)) => {
+                    if data
+                        .values
+                        .get(name)
+                        .filter(|value| !value.is_empty())
+                        .is_some()
+                    {
+                        (Availability::Available, None)
+                    } else {
+                        (Availability::Missing, None)
+                    }
+                }
+                Ok(None) => (Availability::Missing, None),
+                Err(e) => (Availability::Unavailable, Some(e.to_string())),
+            }
+        }
     }
 }
 
@@ -883,5 +1351,314 @@ command = "local-agent"
         let cfg = MachineConfig::load_from(&path).unwrap();
         assert_eq!(cfg.executors["deepseek"].timeout_seconds, 5);
         assert_eq!(cfg.executors["deepseek"].max_attempts, 10);
+    }
+
+    #[test]
+    fn secrets_backend_config_defaults_to_native_and_rejects_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (body, expected_env) in [
+            ("[secrets]\ninject = [\"API_KEY\"]\n", false),
+            ("[secrets]\nbackend = \"native\"\ninject = [\"API_KEY\"]\n", false),
+            (
+                "[secrets]\nbackend = \"env\"\nenv_file = \"~/.factory/secrets.env\"\ninject = [\"API_KEY\"]\n",
+                true,
+            ),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let cfg = MachineConfig::load_from(&path).unwrap();
+            assert_eq!(cfg.secrets.is_env(), expected_env, "{body}");
+            if expected_env {
+                assert_eq!(
+                    cfg.secrets.env_file.as_deref(),
+                    Some("~/.factory/secrets.env")
+                );
+            }
+            let runtime = MachineConfig::load_runtime_from(&path).unwrap();
+            assert_eq!(runtime.secrets.is_env(), expected_env, "{body}");
+        }
+        std::fs::write(&path, "[secrets]\nbackend = \"vault\"\n").unwrap();
+        let err = MachineConfig::load_from(&path).unwrap_err().to_string();
+        assert!(err.contains("unknown secrets backend"), "{err}");
+        assert!(err.contains("native") && err.contains("env"), "{err}");
+        let err = MachineConfig::load_runtime_from(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown secrets backend"), "{err}");
+        std::fs::write(&path, "[secrets]\nbackend = \"env\"\nenv_file = \"\"\n").unwrap();
+        assert!(matches!(
+            MachineConfig::load_from(&path),
+            Err(FactoryError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn env_file_tilde_expansion_uses_home_directory() {
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_env_file_path("~").unwrap(), home);
+            assert_eq!(
+                expand_env_file_path("~/secrets.env").unwrap(),
+                home.join("secrets.env")
+            );
+        }
+        assert_eq!(
+            expand_env_file_path("/abs/secrets.env").unwrap(),
+            PathBuf::from("/abs/secrets.env")
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_private_env_file(path: &Path, content: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        drop(file);
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_backend_prefers_environment_then_file_and_never_touches_native_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("secrets.env");
+        let original = "# comment\n\nAPI_KEY=file-api-value\nSECOND_KEY=file-second-value\nTELEGRAM_BOT_TOKEN=file-tg\n";
+        write_private_env_file(&secret_file, original);
+        let section = SecretsSection {
+            backend: Some(SecretBackend::Env),
+            env_file: Some(secret_file.display().to_string()),
+            inject: vec!["API_KEY".into(), "SECOND_KEY".into()],
+        };
+        let store = FakeStore::new(&[
+            ("API_KEY", "native-api-value"),
+            ("SECOND_KEY", "native-second-value"),
+        ]);
+        let env = BTreeMap::from([("API_KEY".to_string(), "env-api-value".to_string())]);
+        let lookup = |name: &str| env.get(name).cloned();
+        let resolved =
+            resolve_secrets_for_config(&section, &section.inject, &store, &lookup).unwrap();
+        assert_eq!(resolved.backend, SecretBackend::Env);
+        assert_eq!(
+            resolved.values,
+            vec![
+                ("API_KEY".to_string(), "env-api-value".to_string()),
+                ("SECOND_KEY".to_string(), "file-second-value".to_string()),
+            ]
+        );
+        assert!(resolved.env_file_keys.contains("TELEGRAM_BOT_TOKEN"));
+        assert!(
+            store.requested().is_empty(),
+            "native store must not be consulted in env mode"
+        );
+
+        let env_only = SecretsSection {
+            backend: Some(SecretBackend::Env),
+            env_file: None,
+            inject: vec!["API_KEY".into()],
+        };
+        let resolved = resolve_secrets_for_config(&env_only, &env_only.inject, &store, &lookup)
+            .unwrap();
+        assert_eq!(
+            resolved.values,
+            vec![("API_KEY".to_string(), "env-api-value".to_string())]
+        );
+        let err = resolve_secrets_for_config(
+            &env_only,
+            &["MISSING_KEY".to_string()],
+            &store,
+            &lookup,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("MISSING_KEY"), "{err}");
+        assert!(err.contains("process environment"), "{err}");
+        assert!(!err.contains("env-api-value"), "{err}");
+        assert!(store.requested().is_empty());
+
+        // Switching env -> native -> env preserves native entries and file.
+        let mut native_section = section.clone();
+        native_section.backend = Some(SecretBackend::Native);
+        let native =
+            resolve_secrets_for_config(&native_section, &native_section.inject, &store, &lookup)
+                .unwrap();
+        assert_eq!(native.backend, SecretBackend::Native);
+        assert_eq!(
+            native.values,
+            vec![
+                ("API_KEY".to_string(), "native-api-value".to_string()),
+                ("SECOND_KEY".to_string(), "native-second-value".to_string()),
+            ]
+        );
+        assert_eq!(store.requested(), vec!["API_KEY", "SECOND_KEY"]);
+        let again = resolve_secrets_for_config(&section, &section.inject, &store, &lookup).unwrap();
+        assert_eq!(
+            again.values,
+            vec![
+                ("API_KEY".to_string(), "env-api-value".to_string()),
+                ("SECOND_KEY".to_string(), "file-second-value".to_string()),
+            ]
+        );
+        assert_eq!(
+            store.requested(),
+            vec!["API_KEY", "SECOND_KEY"],
+            "env resolution must not add native store reads"
+        );
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), original);
+        assert_eq!(store.values.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_parses_plaintext_as_data_and_keeps_file_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("should-not-exist");
+        let secret_file = tmp.path().join("secrets.env");
+        let content = format!(
+            "# comment\r\n\r\nAPI_KEY=literal-value#not-a-comment\r\nCMD=$(touch {})\r\nBACKTICK=`touch {}`\r\nQUOTED=\"literal\"\r\n",
+            marker.display(),
+            marker.display()
+        );
+        write_private_env_file(&secret_file, &content);
+        let section = SecretsSection {
+            backend: Some(SecretBackend::Env),
+            env_file: Some(secret_file.display().to_string()),
+            inject: vec![
+                "API_KEY".into(),
+                "CMD".into(),
+                "BACKTICK".into(),
+                "QUOTED".into(),
+            ],
+        };
+        let store = FakeStore::default();
+        let none = |_: &str| -> Option<String> { None };
+        let resolved =
+            resolve_secrets_for_config(&section, &section.inject, &store, &none).unwrap();
+        let values: BTreeMap<String, String> = resolved.values.into_iter().collect();
+        assert_eq!(values["API_KEY"].as_str(), "literal-value#not-a-comment");
+        assert_eq!(values["QUOTED"].as_str(), "\"literal\"");
+        assert!(values["CMD"].starts_with("$(touch "));
+        assert!(values["BACKTICK"].starts_with('`'));
+        assert!(!marker.exists(), "shell syntax must not be evaluated");
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), content);
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&secret_file).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        }
+        assert!(store.requested().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_rejects_insecure_and_malformed_files_without_leaking_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("secrets.env");
+        let secret_value = "super-sensitive-value-123";
+        let section = SecretsSection {
+            backend: Some(SecretBackend::Env),
+            env_file: Some(secret_file.display().to_string()),
+            inject: vec!["API_KEY".into()],
+        };
+        let store = FakeStore::default();
+        let none = |_: &str| -> Option<String> { None };
+        write_private_env_file(&secret_file, &format!("API_KEY={secret_value}\n"));
+        {
+            let mut perms = std::fs::metadata(&secret_file).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&secret_file, perms).unwrap();
+        }
+        let err = resolve_secrets_for_config(&section, &section.inject, &store, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0600"), "{err}");
+        assert!(!err.contains(secret_value), "{err}");
+        assert_eq!(
+            std::fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "Factory must not modify user-managed file permissions"
+        );
+        let mut perms = std::fs::metadata(&secret_file).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&secret_file, perms).unwrap();
+
+        for bad in [
+            format!("{secret_value}\n"),
+            format!("BAD KEY={secret_value}\n"),
+            format!("API_KEY={secret_value}\nAPI_KEY=other-secret-value\n"),
+        ] {
+            write_private_env_file(&secret_file, &bad);
+            let err = resolve_secrets_for_config(&section, &section.inject, &store, &none)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("malformed"), "{err}");
+            assert!(err.contains("line"), "{err}");
+            assert!(!err.contains(secret_value), "{err}");
+            assert!(!err.contains("other-secret-value"), "{err}");
+        }
+
+        // Insecure ownership when running privileged enough to change it.
+        if unsafe { libc::geteuid() } == 0 {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            write_private_env_file(&secret_file, &format!("API_KEY={secret_value}\n"));
+            let path = CString::new(secret_file.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::chown(path.as_ptr(), 65534, u32::MAX) };
+            if rc == 0 {
+                let err = resolve_secrets_for_config(&section, &section.inject, &store, &none)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("owned by the current user"), "{err}");
+                assert!(!err.contains(secret_value), "{err}");
+            }
+        }
+
+        std::fs::remove_file(&secret_file).unwrap();
+        let err = resolve_secrets_for_config(&section, &section.inject, &store, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        let (availability, detail) =
+            availability_for_config(&section, &store, "API_KEY", &none);
+        assert_eq!(availability, Availability::Unavailable);
+        assert!(detail.unwrap().contains("does not exist"));
+        assert!(store.requested().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_availability_reports_states_without_native_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("secrets.env");
+        write_private_env_file(&secret_file, "API_KEY=file-value\n");
+        let section = SecretsSection {
+            backend: Some(SecretBackend::Env),
+            env_file: Some(secret_file.display().to_string()),
+            inject: vec!["API_KEY".into()],
+        };
+        let store = FakeStore::new(&[("API_KEY", "native-value")]);
+        let env = BTreeMap::from([("FROM_ENV".to_string(), "env-value".to_string())]);
+        let lookup = |name: &str| env.get(name).cloned();
+        assert_eq!(
+            availability_for_config(&section, &store, "API_KEY", &lookup),
+            (Availability::Available, None)
+        );
+        assert_eq!(
+            availability_for_config(&section, &store, "FROM_ENV", &lookup),
+            (Availability::Available, None)
+        );
+        assert_eq!(
+            availability_for_config(&section, &store, "ABSENT", &lookup),
+            (Availability::Missing, None)
+        );
+        assert!(store.requested().is_empty());
+        std::fs::remove_file(&secret_file).unwrap();
+        let (availability, detail) =
+            availability_for_config(&section, &store, "API_KEY", &lookup);
+        assert_eq!(availability, Availability::Unavailable);
+        assert!(detail.unwrap().contains("does not exist"));
+        assert!(store.requested().is_empty());
     }
 }
