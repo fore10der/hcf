@@ -4,14 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use factory::executor::CommandExecutor;
+use factory::git::Git;
 use factory::notifications::{
     run_test_notification_with_config, run_test_notification_with_config_and_env, Dispatcher,
     HttpTelegramSender, TelegramError, TelegramSender, TELEGRAM_SECRET_NAME,
     TELEGRAM_TOKEN_ENV_NAME, TEST_MESSAGE,
 };
+use factory::orchestrator::Orchestrator;
 use factory::secrets::{CredentialStore, MachineConfig, SecretError};
 use factory::storage::{NewTask, Store, TaskEvidence};
 use factory::task::{Stage, TaskState};
+use factory::worker::Worker;
 
 fn write_config(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("config.toml");
@@ -33,8 +37,12 @@ fn write_secret_file(dir: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 async fn open_store(dir: &Path, config_path: &Path) -> Store {
-    let store = Store::open(&dir.join("factory.db")).await.unwrap();
-    store.with_machine_config_path(config_path)
+    let store = Store::open(&dir.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(config_path)
+        .with_credentials(Arc::new(FakeCreds::with_token("synthetic-test-token")));
+    store
 }
 
 async fn seed_task(store: &Store, project_id: &str, task_id: &str) {
@@ -138,6 +146,106 @@ impl TelegramSender for FakeSender {
             .pop_front()
             .unwrap_or(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn worker_uses_injected_dispatcher_for_retry_and_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"store-enabled\"\n",
+    );
+    let dispatcher_cfg = tmp.path().join("dispatcher.toml");
+    std::fs::write(
+        &dispatcher_cfg,
+        "[notifications.telegram]\nenabled = true\nchat_id = \"123\"\n",
+    )
+    .unwrap();
+    let store = open_store(tmp.path(), &store_cfg).await;
+    seed_task(&store, "alpha", "TASK-WORKER").await;
+    store.pause_task("TASK-WORKER", None).await.unwrap();
+    std::fs::write(
+        &store_cfg,
+        "[notifications.telegram]\nenabled = false\nchat_id = \"store-disabled\"\n",
+    )
+    .unwrap();
+
+    let creds = Arc::new(FakeCreds::with_token("synthetic-worker-token"));
+    let sender = FakeSender::with_responses(vec![
+        Err(TelegramError {
+            retry_after_secs: Some(7),
+            message: "synthetic retry".to_string(),
+        }),
+        Ok(()),
+    ]);
+    let dispatcher = Dispatcher::with_dependencies(store.clone(), creds.clone(), sender.clone())
+        .with_config_path(&dispatcher_cfg)
+        .with_poll_interval(Duration::from_millis(20))
+        .with_backoff_base(Duration::from_millis(20));
+    let executor = CommandExecutor::with_machine_config(
+        creds.clone(),
+        tmp.path().join("absent-executor.toml"),
+    )
+    .with_task_logs_dir(tmp.path().join("task-logs"));
+    let orchestrator = Orchestrator::new(store.clone(), Git::new(), Arc::new(executor));
+    let mut worker = Worker::new(orchestrator).with_notification_dispatcher(dispatcher);
+    worker.poll_interval = Duration::from_millis(20);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let worker_task = tokio::spawn(async move { worker.run(shutdown_rx).await });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = store.list_notifications().await.unwrap();
+        if rows.iter().any(|row| {
+            row.task_id == "TASK-WORKER" && row.status == "pending" && row.attempts == 1
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not record the injected retry: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sender.calls().len(), 1);
+    assert_eq!(sender.calls()[0].0, "synthetic-worker-token");
+    assert_eq!(sender.calls()[0].1, "123");
+    assert_eq!(creds.requested(), vec![TELEGRAM_SECRET_NAME.to_string()]);
+
+    sqlx::query("UPDATE notifications SET next_attempt_at = ?")
+        .bind("2000-01-01T00:00:00.000Z")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = store.list_notifications().await.unwrap();
+        if rows.iter().any(|row| {
+            row.task_id == "TASK-WORKER" && row.status == "delivered" && row.attempts == 2
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not record injected delivery: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sender.calls().len(), 2);
+    assert_eq!(
+        creds.requested(),
+        vec![TELEGRAM_SECRET_NAME.to_string(), TELEGRAM_SECRET_NAME.to_string()]
+    );
+
+    let task = store.get_task("TASK-WORKER").await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Paused);
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker_task)
+        .await
+        .expect("worker did not stop after shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sender.calls().len(), 2);
 }
 
 #[tokio::test]

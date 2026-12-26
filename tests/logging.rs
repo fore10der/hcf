@@ -116,7 +116,8 @@ async fn setup_case(config_template: &str) -> Case {
     let store = Store::open(&root.join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(root.join("absent-machine.toml"));
+        .with_machine_config_path(root.join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds));
     let (parsed, created) = Projects::new(&store).init(&repo).await.unwrap();
     assert!(!created);
     let project_id = slug::slugify(&parsed.project.name);
@@ -429,6 +430,11 @@ printf 'work\n' > made.txt
 fn factory(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_factory"))
         .env("FACTORY_HOME", home)
+        .env_remove("FACTORY_TELEGRAM_API_BASE")
+        .env_remove("TELEGRAM_API_BASE")
+        .env_remove("FACTORY_TELEGRAM_API_URL")
+        .env_remove("TELEGRAM_API_URL")
+        .env_remove("TELEGRAM_BOT_TOKEN")
         .args(args)
         .output()
         .unwrap()
@@ -438,7 +444,8 @@ async fn seed_cli_task(home: &Path) -> Store {
     let store = Store::open(&home.join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(home.join("absent-machine.toml"));
+        .with_machine_config_path(home.join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds));
     store
         .register_project("p", "/tmp/repo", "p", "main")
         .await
@@ -592,7 +599,8 @@ async fn legacy_log_migration_is_idempotent_and_cli_visible() {
     let reopened = Store::open(&home.join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(home.join("absent-machine.toml"));
+        .with_machine_config_path(home.join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds));
     assert_eq!(reopened.migrate_legacy_logs(&logs_dir).await.unwrap(), 0);
     assert_eq!(all_events(&reopened, "TASK-001").await.len(), 1);
 
@@ -613,6 +621,11 @@ async fn legacy_log_migration_is_idempotent_and_cli_visible() {
     let tmp2 = tempfile::tempdir().unwrap();
     let home2 = tmp2.path();
     let store2 = seed_cli_task(home2).await;
+    std::fs::write(
+        home2.join("config.toml"),
+        "[secrets]\nbackend = \"env\"\n",
+    )
+    .unwrap();
     let logs2 = home2.join("logs").join("tasks");
     std::fs::create_dir_all(&logs2).unwrap();
     std::fs::write(logs2.join("TASK-001.log"), "startup legacy\n").unwrap();
@@ -863,7 +876,8 @@ async fn discard_removes_task_log_events_without_affecting_other_tasks() {
     let store = Store::open(&tmp.path().join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds));
     store
         .register_project("p", "/tmp/repo-nonexistent", "p", "main")
         .await

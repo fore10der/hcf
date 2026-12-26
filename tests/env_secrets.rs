@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use factory::secrets::{CredentialStore, MachineConfig, SecretError};
+use factory::notifications::{TELEGRAM_SECRET_NAME, TELEGRAM_TOKEN_ENV_NAME};
 use factory::storage::{NewTask, Store};
 
 fn write_secret_file(dir: &Path, name: &str, content: &str) -> PathBuf {
@@ -267,7 +268,10 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
     let legacy_content = "before native-secret-value after\n";
     std::fs::write(logs_dir.join("TASK-002.log"), legacy_content).unwrap();
     assert_eq!(store.migrate_legacy_logs(&logs_dir).await.unwrap(), 1);
-    assert_eq!(creds.requested(), vec!["API_KEY".to_string()]);
+    assert_eq!(
+        creds.requested(),
+        vec!["API_KEY".to_string(), TELEGRAM_SECRET_NAME.to_string()]
+    );
     let events = store
         .query_task_logs("TASK-002", &Default::default())
         .await
@@ -310,11 +314,15 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
         .await
         .unwrap()
         .with_machine_config_path(&env_config)
-        .with_credentials(env_creds.clone());
+        .with_credentials(env_creds.clone())
+        .with_env_provider(Arc::new(|name| {
+            (name == TELEGRAM_TOKEN_ENV_NAME)
+                .then(|| "synthetic-env-redaction-token".to_string())
+        }));
     seed_task(&env_store, "TASK-001").await;
     let env_logs = env_home.join("logs/tasks");
     std::fs::create_dir_all(&env_logs).unwrap();
-    let env_legacy = format!("before {env_secret_value} after\n");
+    let env_legacy = format!("before {env_secret_value} and synthetic-env-redaction-token after\n");
     std::fs::write(env_logs.join("TASK-001.log"), &env_legacy).unwrap();
     assert_eq!(
         env_store.migrate_legacy_logs(&env_logs).await.unwrap(),
@@ -334,11 +342,51 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!serialized.contains(env_secret_value), "{serialized}");
+    assert!(!serialized.contains("synthetic-env-redaction-token"), "{serialized}");
     assert!(serialized.contains("[REDACTED]"), "{serialized}");
     assert_eq!(
         std::fs::read_to_string(&secret_file).unwrap(),
         format!("{env_key}={env_secret_value}\n")
     );
+}
+
+#[tokio::test]
+async fn legacy_log_migration_redacts_telegram_token_with_empty_injection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let config_path = home.join("config.toml");
+    std::fs::write(&config_path, "").unwrap();
+    let creds = Arc::new(TrackingCreds::new(&[(
+        TELEGRAM_SECRET_NAME,
+        "synthetic-telegram-redaction-token",
+    )]));
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(&config_path)
+        .with_credentials(creds.clone());
+    seed_task(&store, "TASK-001").await;
+    let logs_dir = home.join("logs/tasks");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("TASK-001.log"),
+        "before synthetic-telegram-redaction-token after\n",
+    )
+    .unwrap();
+
+    assert_eq!(store.migrate_legacy_logs(&logs_dir).await.unwrap(), 1);
+    assert_eq!(creds.requested(), vec![TELEGRAM_SECRET_NAME.to_string()]);
+    let events = store
+        .query_task_logs("TASK-001", &Default::default())
+        .await
+        .unwrap();
+    let serialized = events
+        .iter()
+        .map(|event| event.payload.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!serialized.contains("synthetic-telegram-redaction-token"), "{serialized}");
+    assert!(serialized.contains("[REDACTED]"), "{serialized}");
 }
 
 #[cfg(unix)]
@@ -374,7 +422,11 @@ async fn legacy_log_migration_redacts_available_env_secret_when_another_is_missi
         .await
         .unwrap()
         .with_machine_config_path(&config_path)
-        .with_credentials(creds.clone());
+        .with_credentials(creds.clone())
+        .with_env_provider(Arc::new(|name| {
+            (name == TELEGRAM_TOKEN_ENV_NAME)
+                .then(|| "synthetic-partial-env-token".to_string())
+        }));
     seed_task(&store, "TASK-001").await;
     let logs_dir = home.join("logs/tasks");
     std::fs::create_dir_all(&logs_dir).unwrap();

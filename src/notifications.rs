@@ -1,6 +1,7 @@
 //! Outbound Telegram notifications: message formatting, Bot API delivery and
 //! the worker-driven dispatcher for the transactional SQLite outbox.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -308,7 +309,7 @@ pub struct Dispatcher {
     store: Store,
     credentials: Arc<dyn CredentialStore>,
     sender: Arc<dyn TelegramSender>,
-    config_path: Option<std::path::PathBuf>,
+    config_path: Option<PathBuf>,
     env_provider: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     poll_interval: Duration,
     backoff_base: Duration,
@@ -336,10 +337,10 @@ impl Dispatcher {
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_secs(1));
         Self {
-            store,
+            store: store.clone(),
             credentials,
             sender,
-            config_path: None,
+            config_path: store.machine_config_path().map(PathBuf::from),
             env_provider: None,
             poll_interval: Duration::from_secs(1),
             backoff_base,
@@ -358,9 +359,16 @@ impl Dispatcher {
     }
 
     /// Test/alternate machine configuration path; defaults to FACTORY_HOME.
-    pub fn with_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_path = Some(path.into());
         self
+    }
+
+    pub(crate) fn notification_config(&self) -> Result<MachineConfig> {
+        match &self.config_path {
+            Some(path) => MachineConfig::load_runtime_from(path),
+            None => MachineConfig::load_runtime(),
+        }
     }
 
     /// Test/alternate process-environment lookup for the env backend.

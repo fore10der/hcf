@@ -24,12 +24,23 @@ fn handle_unavailable_prerequisite(detail: &str) {
     eprintln!("SKIP (prerequisite unavailable): {detail}");
 }
 
-/// Exercises the real native Linux credential store when Secret Service and
-/// the kernel keyring are available. When the prerequisite is unavailable
-/// the test reports an explicit SKIP with the diagnostic instead of silently
-/// claiming a successful round-trip, unless required integration mode is set.
+/// Exercises the real native Linux credential store only when explicitly
+/// requested with `FACTORY_REQUIRE_LINUX_INTEGRATIONS=1` (or another accepted
+/// true value). Ordinary test runs do not access the native credential store.
+/// Required mode fails when prerequisites are unavailable; local mode retains
+/// an explicit skip diagnostic.
 #[test]
 fn linux_native_credential_round_trip_when_store_available() {
+    if !require_linux_integrations() {
+        if std::env::var_os("FACTORY_TEST_FORCE_CREDENTIAL_UNAVAILABLE").is_some() {
+            handle_unavailable_prerequisite(
+                "native Linux credential store unavailable: forced for regression test",
+            );
+        } else {
+            eprintln!("SKIP: real native credential integration is opt-in; set FACTORY_REQUIRE_LINUX_INTEGRATIONS=1 to run it");
+        }
+        return;
+    }
     if std::env::var_os("FACTORY_TEST_FORCE_CREDENTIAL_UNAVAILABLE").is_some() {
         handle_unavailable_prerequisite(
             "native Linux credential store unavailable: forced for regression test",
@@ -60,6 +71,7 @@ fn linux_native_credential_round_trip_when_store_available() {
     let exe = std::env::current_exe().unwrap();
     let child = Command::new(exe)
         .args(["--exact", "linux_credential_process_child", "--nocapture"])
+        .env("FACTORY_REQUIRE_LINUX_INTEGRATIONS", "1")
         .env("FACTORY_CREDENTIAL_TEST_MODE", "get")
         .env("FACTORY_CREDENTIAL_TEST_NAME", &name)
         .output()
@@ -106,6 +118,9 @@ fn linux_native_credential_round_trip_when_store_available() {
 /// by the round-trip test above.
 #[test]
 fn linux_credential_process_child() {
+    if !require_linux_integrations() {
+        return;
+    }
     let Ok(mode) = std::env::var("FACTORY_CREDENTIAL_TEST_MODE") else {
         return;
     };

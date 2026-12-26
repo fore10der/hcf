@@ -139,7 +139,8 @@ impl Fixture {
         let store = Store::open(&self.db)
             .await
             .unwrap()
-            .with_machine_config_path(&self.machine);
+            .with_machine_config_path(&self.machine)
+            .with_credentials(Arc::new(NoCreds));
         let (parsed, created) = Projects::new(&store).init(&self.repo).await.unwrap();
         assert!(!created, "fixture must write project config before init");
         assert_eq!(slug::slugify(&parsed.project.name), self.project_id);
@@ -604,7 +605,8 @@ env = {{ EXEC_TAG = "beta-env" }}
     let restarted = Store::open(&fx.db)
         .await
         .unwrap()
-        .with_machine_config_path(&fx.machine);
+        .with_machine_config_path(&fx.machine)
+        .with_credentials(Arc::new(NoCreds));
     let done = fx.run_next(&restarted).await;
     assert_eq!(done.id, task.id);
     assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
@@ -1085,7 +1087,8 @@ command = {command:?}
         let reopened = Store::open(&fx.db)
             .await
             .unwrap()
-            .with_machine_config_path(&fx.machine);
+            .with_machine_config_path(&fx.machine)
+            .with_credentials(Arc::new(NoCreds));
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
             .fetch_one(reopened.pool())
             .await
@@ -1182,7 +1185,8 @@ max_attempts = 1
     let mut store = Store::open(&fx.db)
         .await
         .unwrap()
-        .with_machine_config_path(&fx.machine);
+        .with_machine_config_path(&fx.machine)
+        .with_credentials(Arc::new(NoCreds));
     for pass in 0..2 {
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
             .fetch_one(store.pool())
@@ -1249,7 +1253,8 @@ max_attempts = 1
             store = Store::open(&fx.db)
                 .await
                 .unwrap()
-                .with_machine_config_path(&fx.machine);
+                .with_machine_config_path(&fx.machine)
+                .with_credentials(Arc::new(NoCreds));
         }
     }
 

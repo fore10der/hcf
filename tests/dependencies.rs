@@ -15,8 +15,9 @@ use factory::git::Git;
 use factory::lifecycle;
 use factory::orchestrator::Orchestrator;
 use factory::projects::Projects;
-use factory::storage::{display_state, Store, TaskRecord};
+use factory::secrets::{CredentialStore, SecretError};
 use factory::task::{Stage, TaskState};
+use factory::storage::{display_state, Store, TaskRecord};
 
 static FACTORY_HOME: LazyLock<PathBuf> = LazyLock::new(|| {
     let dir = std::env::temp_dir().join(format!("factory-dependencies-{}", std::process::id()));
@@ -54,6 +55,30 @@ fn git_fails(dir: &Path, args: &[&str]) -> bool {
         .unwrap()
         .status
         .success()
+}
+
+struct NoCreds;
+
+impl CredentialStore for NoCreds {
+    fn set(&self, _name: &str, _value: &str) -> std::result::Result<(), SecretError> {
+        Ok(())
+    }
+
+    fn get(&self, _name: &str) -> std::result::Result<Option<String>, SecretError> {
+        Ok(None)
+    }
+
+    fn delete(&self, _name: &str) -> std::result::Result<bool, SecretError> {
+        Ok(false)
+    }
+}
+
+async fn open_isolated_store(db_path: &Path, tmp: &Path) -> Store {
+    Store::open(db_path)
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds))
 }
 
 struct Case {
@@ -102,10 +127,7 @@ allow = ["file_write", "network", "subprocess"]
     std::fs::write(config_dir.join("config.toml"), config).unwrap();
 
     let db_path = tmp.path().join("factory.db");
-    let store = Store::open(&db_path)
-        .await
-        .unwrap()
-        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+    let store = open_isolated_store(&db_path, tmp.path()).await;
     let projects = Projects::new(&store);
     let (parsed, created) = projects.init(&repo).await.unwrap();
     assert!(!created, "test wrote config before init");
@@ -256,7 +278,7 @@ async fn drive(store: &Store, executor: Arc<dyn Executor>) -> TaskRecord {
 async fn follow_up_chain_persists_and_exposes_both_directions() {
     touch_factory_home();
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let store = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     register_project(&store, "p1").await;
     let projects = Projects::new(&store);
 
@@ -311,7 +333,7 @@ async fn follow_up_chain_persists_and_exposes_both_directions() {
     assert!(matches!(bad_position, FactoryError::User(_)), "{bad_position:?}");
 
     // Dependency links survive a restart.
-    let reopened = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let reopened = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     let tasks = reopened.list_tasks(Some("p1")).await.unwrap();
     assert_eq!(tasks.len(), 4);
     let b_restarted = reopened.get_task(&b.id).await.unwrap().unwrap();
@@ -324,7 +346,7 @@ async fn follow_up_chain_persists_and_exposes_both_directions() {
 #[tokio::test]
 async fn automatic_release_and_next_insertion_while_running() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let store = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     register_project(&store, "p2").await;
     let a = submit(&store, "p2", "A").await;
     let b = follow_up(&store, "p2", "B", &a.id, None).await;
@@ -375,7 +397,7 @@ async fn automatic_release_and_next_insertion_while_running() {
 #[tokio::test]
 async fn next_insertion_without_running_precedes_pending_and_respects_failure() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let store = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     register_project(&store, "p3").await;
 
     // Completed A, pending B: next inserts between A and B.
@@ -417,7 +439,7 @@ async fn next_insertion_without_running_precedes_pending_and_respects_failure() 
 async fn recovery_retry_fix_skip_and_cancel_remaining() {
     touch_factory_home();
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let store = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     register_project(&store, "p4").await;
 
     // --- Retry: downstream stays blocked until the retried task succeeds.
@@ -590,7 +612,7 @@ async fn follow_up_reuses_branch_commits_with_fresh_context_across_restart() {
 
     // Completed chain, application restart, then another follow-up: branch
     // remains available and execution continues from its latest commit.
-    let restarted = Store::open(&case.db_path).await.unwrap();
+    let restarted = open_isolated_store(&case.db_path, case._tmp.path()).await;
     let c = follow_up(&restarted, &case.project_id, "Third", &b.id, None).await;
     assert_eq!(c.state, TaskState::Queued);
     assert_eq!(c.branch.as_deref(), Some(branch.as_str()));
@@ -773,7 +795,7 @@ async fn unavailable_inherited_branch_fails_without_fallback_or_execution() {
 async fn branch_isolation_and_concurrent_follow_up_submissions() {
     touch_factory_home();
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let store = open_isolated_store(&tmp.path().join("factory.db"), tmp.path()).await;
     register_project(&store, "p7").await;
     let a = submit(&store, "p7", "Root").await;
     let _ = store.claim_next_task().await.unwrap().unwrap();
@@ -891,7 +913,7 @@ fn mcp_submit_task_dependencies_validation_and_outputs() {
     let home = tmp.path();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let store = Store::open(&home.join("factory.db")).await.unwrap();
+        let store = open_isolated_store(&home.join("factory.db"), home).await;
         store
             .register_project("demo", "/tmp/demo", "Demo", "main")
             .await

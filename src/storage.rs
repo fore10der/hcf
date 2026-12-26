@@ -192,6 +192,10 @@ pub struct Store {
     /// Optional credential store for legacy log redaction; defaults to the
     /// native OS store when absent.
     credentials: Option<std::sync::Arc<dyn crate::secrets::CredentialStore>>,
+    /// Test/alternate process-environment lookup for env-mode redaction.
+    env_provider: Option<
+        std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    >,
     /// Test seam: when positive, the next N `claim_next_task` calls fail
     /// with a transient storage error before touching the database (R9).
     fail_claims: std::sync::Arc<std::sync::atomic::AtomicI64>,
@@ -555,6 +559,7 @@ impl Store {
             pool,
             machine_config_path: None,
             credentials: None,
+            env_provider: None,
             fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
             slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         };
@@ -609,6 +614,7 @@ impl Store {
             pool,
             machine_config_path: None,
             credentials: None,
+            env_provider: None,
             fail_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
             slow_claims: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         })
@@ -626,6 +632,15 @@ impl Store {
         credentials: std::sync::Arc<dyn crate::secrets::CredentialStore>,
     ) -> Self {
         self.credentials = Some(credentials);
+        self
+    }
+
+    /// Test/alternate process-environment lookup for env-mode redaction.
+    pub fn with_env_provider(
+        mut self,
+        provider: std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.env_provider = Some(provider);
         self
     }
 
@@ -767,7 +782,7 @@ impl Store {
         crate::secrets::MachineConfig::load_runtime_at(self.machine_config_path.as_deref())
     }
 
-    pub fn machine_config_path(&self) -> Option<&Path> {
+    pub(crate) fn machine_config_path(&self) -> Option<&Path> {
         self.machine_config_path.as_deref()
     }
 
@@ -2785,23 +2800,36 @@ impl Store {
         let Ok(config) = config else {
             return Vec::new();
         };
-        if config.secrets.inject.is_empty() {
-            return Vec::new();
-        }
         let native = crate::secrets::NativeCredentialStore;
         let credentials: &dyn crate::secrets::CredentialStore = match &self.credentials {
             Some(store) => store.as_ref(),
             None => &native,
         };
-        crate::secrets::resolve_available_secrets_for_config(
-            &config.secrets,
-            &config.secrets.inject,
-            credentials,
-            &crate::secrets::system_env,
-        )
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect()
+        let mut names = config.secrets.inject.clone();
+        let telegram_name = if config.secrets.is_env() {
+            crate::notifications::TELEGRAM_TOKEN_ENV_NAME
+        } else {
+            crate::notifications::TELEGRAM_SECRET_NAME
+        };
+        names.push(telegram_name.to_string());
+        let resolved = match &self.env_provider {
+            Some(provider) => crate::secrets::resolve_available_secrets_for_config(
+                &config.secrets,
+                &names,
+                credentials,
+                provider.as_ref(),
+            ),
+            None => crate::secrets::resolve_available_secrets_for_config(
+                &config.secrets,
+                &names,
+                credentials,
+                &crate::secrets::system_env,
+            ),
+        };
+        resolved
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect()
     }
 
     // ----- notification outbox -----

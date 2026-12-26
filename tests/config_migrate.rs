@@ -157,6 +157,7 @@ impl Fixture {
             .await
             .unwrap()
             .with_machine_config_path(self.machine_path())
+            .with_credentials(Arc::new(NoCreds))
     }
 
     fn executor(&self) -> CommandExecutor {

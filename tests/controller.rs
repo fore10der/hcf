@@ -17,6 +17,7 @@ use factory::lifecycle;
 use factory::log_event::{LogKind, LogQuery};
 use factory::orchestrator::Orchestrator;
 use factory::projects::Projects;
+use factory::notifications::{Dispatcher, TelegramError, TelegramSender};
 use factory::secrets::{CredentialStore, SecretError};
 use factory::storage::{display_state, Store, TaskRecord};
 use factory::task::{Stage, TaskState};
@@ -149,7 +150,8 @@ async fn setup_with_config(config_template: &str, files: &[(&str, &str)]) -> Cas
     let store = Store::open(&db_path)
         .await
         .unwrap()
-        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"))
+        .with_credentials(Arc::new(NoCreds));
     let projects = Projects::new(&store);
     let (parsed, created) = projects.init(&repo).await.unwrap();
     assert!(!created, "test wrote config before init");
@@ -383,7 +385,7 @@ fn spawn_probe_worker(
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = limit;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -779,6 +781,43 @@ impl CredentialStore for NoCreds {
     fn delete(&self, _name: &str) -> std::result::Result<bool, SecretError> {
         Ok(false)
     }
+}
+
+struct SyntheticCreds;
+
+impl CredentialStore for SyntheticCreds {
+    fn set(&self, _name: &str, _value: &str) -> std::result::Result<(), SecretError> {
+        Ok(())
+    }
+    fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
+        Ok((name == "telegram-bot-token").then(|| "synthetic-telegram-token".to_string()))
+    }
+    fn delete(&self, _name: &str) -> std::result::Result<bool, SecretError> {
+        Ok(false)
+    }
+}
+
+struct NullSender;
+
+#[async_trait]
+impl TelegramSender for NullSender {
+    async fn send_message(
+        &self,
+        _token: &str,
+        _chat_id: &str,
+        _text: &str,
+    ) -> std::result::Result<(), TelegramError> {
+        Ok(())
+    }
+}
+
+fn isolated_worker(orchestrator: Orchestrator, store: &Store) -> Worker {
+    let dispatcher = Dispatcher::with_dependencies(
+        store.clone(),
+        Arc::new(SyntheticCreds),
+        Arc::new(NullSender),
+    );
+    Worker::new(orchestrator).with_notification_dispatcher(dispatcher)
 }
 
 fn command_executor(tmp: &Path) -> CommandExecutor {
@@ -1182,7 +1221,8 @@ async fn intermediate_repairable_failures_do_not_notify_terminal_failure() {
     let store = Store::open(&case._tmp.path().join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(&machine_config);
+        .with_machine_config_path(&machine_config)
+        .with_credentials(Arc::new(SyntheticCreds));
     let task = store.claim_next_task().await.unwrap().unwrap();
     let executor = ScriptedExecutor::new(|req| {
         if req.attempt == 1 {
@@ -1431,7 +1471,7 @@ async fn worker_shutdown_terminates_surviving_validation_descendants() {
         Ok(ok(None))
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
     let worker_handle = tokio::spawn(async move { worker.run(shutdown_rx).await });
@@ -1624,17 +1664,20 @@ async fn worker_shutdown_terminates_all_active_executor_groups() {
     let second = submit(&case, "Shut2", "# Spec\nWork.\n").await;
     let third = submit(&case, "Shut3", "# Spec\nWork.\n").await;
 
-    let orchestrator =
-        Orchestrator::new(case.store.clone(), Git::new(), Arc::new(CommandExecutor::new()));
-    let mut worker = Worker::new(orchestrator);
+    let orchestrator = Orchestrator::new(
+        case.store.clone(),
+        Git::new(),
+        Arc::new(command_executor(case._tmp.path())),
+    );
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 2;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let handle = tokio::spawn(async move { worker.run(rx).await });
 
     let pid_paths = [
-        factory::paths::task_pid_path(&first.id).unwrap(),
-        factory::paths::task_pid_path(&second.id).unwrap(),
+        case._tmp.path().join("task-logs").join(format!("{}.pid", first.id)),
+        case._tmp.path().join("task-logs").join(format!("{}.pid", second.id)),
     ];
     let mut pids = Vec::new();
     for path in &pid_paths {
@@ -1939,7 +1982,7 @@ async fn worker_concurrent_repairs_keep_session_and_feedback_isolated() {
         Ok(ok(Some(format!("session-{}", req.task_id))))
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 2;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -2011,7 +2054,7 @@ async fn worker_stateless_repairs_keep_requirements_isolated() {
         Ok(ok(None))
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 2;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -2107,7 +2150,7 @@ async fn worker_lagged_shutdown_signal_does_not_claim_or_launch() {
     let task = submit(&case, "Lagged", "# Spec\nWork.\n").await;
     let executor = ProbeExecutor::new(|_| true, succeed);
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 1;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -2127,14 +2170,19 @@ async fn worker_lagged_shutdown_signal_does_not_claim_or_launch() {
 
 #[tokio::test]
 async fn worker_panic_payload_secret_is_not_exposed() {
-    let case = setup(1, &[], "").await;
+    let mut case = setup(1, &[], "").await;
     let secret = "SYNTHETIC-PANIC-SECRET-7f3a9c";
-    let machine_path = case._tmp.path().join("absent-machine.toml");
+    let machine_path = case._tmp.path().join("machine.toml");
     std::fs::write(
         &machine_path,
         "[notifications.telegram]\nenabled = true\nchat_id = \"123\"\n",
     )
     .unwrap();
+    case.store = case
+        .store
+        .clone()
+        .with_machine_config_path(&machine_path)
+        .with_credentials(Arc::new(SyntheticCreds));
     let task = submit(&case, "SecretPanic", "# Spec\nPanic.\n").await;
     let panicking_id = task.id.clone();
     let secret_owned = secret.to_string();
@@ -2145,7 +2193,7 @@ async fn worker_panic_payload_secret_is_not_exposed() {
         succeed(req)
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let handle = tokio::spawn(async move { worker.run(rx).await });
@@ -2276,7 +2324,7 @@ async fn worker_honors_bounded_claim_backoff_with_long_poll_interval() {
     let task = submit(&case, "Backoff", "# Spec\nWork.\n").await;
     let executor = ProbeExecutor::new(|_| false, succeed);
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_secs(5);
     worker.max_concurrent_tasks = 1;
     case.store.fail_next_claims(3);
@@ -2329,7 +2377,7 @@ async fn worker_shutdown_terminates_factory_git_group_only() {
         Git::with_bin(script_path.to_string_lossy().to_string()),
         executor,
     );
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let handle = tokio::spawn(async move { worker.run(rx).await });
@@ -2390,7 +2438,7 @@ async fn interrupted_workspace_mutation_is_recoverable_after_restart() {
         Git::with_bin(script_path.to_string_lossy().to_string()),
         executor,
     );
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let handle = tokio::spawn(async move { worker.run(rx).await });
@@ -2421,7 +2469,7 @@ async fn interrupted_workspace_mutation_is_recoverable_after_restart() {
         Ok(ok(None))
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
     let handle = tokio::spawn(async move { worker.run(rx).await });
@@ -2659,7 +2707,7 @@ async fn d1_t6_cancel_during_locked_git_releases_lock_and_recovers_after_restart
         Git::with_bin(wrapper.to_string_lossy().to_string()),
         executor,
     );
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 1;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -2700,7 +2748,7 @@ async fn d1_t6_cancel_during_locked_git_releases_lock_and_recovers_after_restart
         Ok(ok(None))
     });
     let orchestrator = Orchestrator::new(case.store.clone(), Git::new(), executor);
-    let mut worker = Worker::new(orchestrator);
+    let mut worker = isolated_worker(orchestrator, &case.store);
     worker.poll_interval = Duration::from_millis(20);
     worker.max_concurrent_tasks = 1;
     let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
@@ -2943,7 +2991,8 @@ async fn d2_setup_case() -> Case {
     let store = Store::open(&home.join("factory.db"))
         .await
         .unwrap()
-        .with_machine_config_path(machine);
+        .with_machine_config_path(machine)
+        .with_credentials(Arc::new(SyntheticCreds));
     let projects = Projects::new(&store);
     let (parsed, created) = projects.init(&repo).await.unwrap();
     assert!(!created);
@@ -2984,7 +3033,7 @@ fn d2_panic_subprocess_child() {
                 });
                 let orchestrator =
                     Orchestrator::new(case.store.clone(), Git::new(), executor.clone());
-                let mut worker = Worker::new(orchestrator);
+                let mut worker = isolated_worker(orchestrator, &case.store);
                 worker.poll_interval = Duration::from_millis(20);
                 worker.max_concurrent_tasks = 1;
                 let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
