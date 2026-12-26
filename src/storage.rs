@@ -782,7 +782,7 @@ impl Store {
         crate::secrets::MachineConfig::load_runtime_at(self.machine_config_path.as_deref())
     }
 
-    pub(crate) fn machine_config_path(&self) -> Option<&Path> {
+    pub fn machine_config_path(&self) -> Option<&Path> {
         self.machine_config_path.as_deref()
     }
 
@@ -2800,28 +2800,24 @@ impl Store {
         let Ok(config) = config else {
             return Vec::new();
         };
+        if config.secrets.inject.is_empty() {
+            return Vec::new();
+        }
         let native = crate::secrets::NativeCredentialStore;
         let credentials: &dyn crate::secrets::CredentialStore = match &self.credentials {
             Some(store) => store.as_ref(),
             None => &native,
         };
-        let mut names = config.secrets.inject.clone();
-        let telegram_name = if config.secrets.is_env() {
-            crate::notifications::TELEGRAM_TOKEN_ENV_NAME
-        } else {
-            crate::notifications::TELEGRAM_SECRET_NAME
-        };
-        names.push(telegram_name.to_string());
         let resolved = match &self.env_provider {
             Some(provider) => crate::secrets::resolve_available_secrets_for_config(
                 &config.secrets,
-                &names,
+                &config.secrets.inject,
                 credentials,
                 provider.as_ref(),
             ),
             None => crate::secrets::resolve_available_secrets_for_config(
                 &config.secrets,
-                &names,
+                &config.secrets.inject,
                 credentials,
                 &crate::secrets::system_env,
             ),

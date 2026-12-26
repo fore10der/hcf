@@ -150,6 +150,62 @@ impl TelegramSender for FakeSender {
 
 #[tokio::test]
 async fn worker_uses_injected_dispatcher_for_retry_and_delivery() {
+    exercise_worker_with_injected_dependencies().await;
+}
+
+#[tokio::test]
+async fn worker_hostile_host_and_telegram_environment_child() {
+    if std::env::var_os("FACTORY_HOSTILE_WORKER_CHILD").is_none() {
+        return;
+    }
+    exercise_worker_with_injected_dependencies().await;
+    println!("hostile worker environment isolation verified");
+}
+
+#[test]
+fn worker_ignores_conflicting_host_and_inherited_telegram_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_home = tmp.path().join("hostile-host");
+    std::fs::create_dir_all(&host_home).unwrap();
+    std::fs::write(
+        host_home.join("config.toml"),
+        "[secrets]\nbackend = \"env\"\ninject = [\"HOSTILE_API_KEY\"]\n\n[notifications.telegram]\nenabled = true\nchat_id = \"hostile-chat\"\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "worker_hostile_host_and_telegram_environment_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FACTORY_HOSTILE_WORKER_CHILD", "1")
+        .env("FACTORY_HOME", host_home)
+        .env(TELEGRAM_TOKEN_ENV_NAME, "inherited-telegram-token")
+        .env("FACTORY_TELEGRAM_API_BASE", "http://127.0.0.1:9")
+        .env("TELEGRAM_API_BASE", "http://127.0.0.1:9")
+        .env("FACTORY_TELEGRAM_API_URL", "http://127.0.0.1:9")
+        .env("TELEGRAM_API_URL", "http://127.0.0.1:9")
+        .env_remove("FACTORY_REQUIRE_LINUX_INTEGRATIONS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "hostile host/telegram child failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("hostile worker environment isolation verified"),
+        "child did not complete the hostile environment scenario:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
+async fn exercise_worker_with_injected_dependencies() {
     let tmp = tempfile::tempdir().unwrap();
     let store_cfg = write_config(
         tmp.path(),

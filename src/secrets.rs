@@ -439,7 +439,28 @@ pub trait CredentialStore: Send + Sync {
 pub struct NativeCredentialStore;
 
 impl NativeCredentialStore {
-    fn entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
+    fn guard_test_access(operation: &str, name: &str) {
+        // Integration-test dependency builds do not set `cfg(test)`. Cargo's
+        // CARGO_BIN_EXE_factory runtime variable covers those processes and
+        // their children.
+        if !cfg!(test) && std::env::var_os("CARGO_BIN_EXE_factory").is_none() {
+            return;
+        }
+        let linux_integration = std::env::var("FACTORY_REQUIRE_LINUX_INTEGRATIONS")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
+        if linux_integration && cfg!(target_os = "linux") {
+            return;
+        }
+        eprintln!(
+            "FACTORY_TEST_NATIVE_CREDENTIAL_ACCESS: {operation} '{name}'; \
+             ordinary tests must use an injected credential provider"
+        );
+        std::process::abort();
+    }
+
+    fn entry(operation: &str, name: &str) -> std::result::Result<keyring::Entry, SecretError> {
+        Self::guard_test_access(operation, name);
         #[cfg(target_os = "linux")]
         {
             // Use the explicit persistent kernel-keyring cache + Secret
@@ -500,12 +521,12 @@ fn map_error(name: &str, err: keyring::Error) -> SecretError {
 
 impl CredentialStore for NativeCredentialStore {
     fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError> {
-        let entry = Self::entry(name)?;
+        let entry = Self::entry("set", name)?;
         entry.set_password(value).map_err(|e| map_error(name, e))
     }
 
     fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
-        let entry = Self::entry(name)?;
+        let entry = Self::entry("get", name)?;
         match entry.get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -514,7 +535,7 @@ impl CredentialStore for NativeCredentialStore {
     }
 
     fn delete(&self, name: &str) -> std::result::Result<bool, SecretError> {
-        let entry = Self::entry(name)?;
+        let entry = Self::entry("delete", name)?;
         match entry.delete_credential() {
             Ok(()) => Ok(true),
             Err(keyring::Error::NoEntry) => Ok(false),

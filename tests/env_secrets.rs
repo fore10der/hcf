@@ -209,6 +209,39 @@ impl CredentialStore for TrackingCreds {
     }
 }
 
+#[derive(Default)]
+struct TrackingEnv {
+    values: Mutex<BTreeMap<String, String>>,
+    requested: Mutex<Vec<String>>,
+}
+
+impl TrackingEnv {
+    fn new(entries: &[(&str, &str)]) -> Self {
+        let env = Self::default();
+        {
+            let mut values = env.values.lock().unwrap();
+            for (name, value) in entries {
+                values.insert((*name).to_string(), (*value).to_string());
+            }
+        }
+        env
+    }
+
+    fn requested(&self) -> Vec<String> {
+        self.requested.lock().unwrap().clone()
+    }
+
+    fn provider(
+        self: &Arc<Self>,
+    ) -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+        let this = self.clone();
+        Arc::new(move |name| {
+            this.requested.lock().unwrap().push(name.to_string());
+            this.values.lock().unwrap().get(name).cloned()
+        })
+    }
+}
+
 async fn seed_task(store: &Store, id: &str) {
     let _ = store
         .register_project("p", "/tmp/repo", "p", "main")
@@ -268,10 +301,7 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
     let legacy_content = "before native-secret-value after\n";
     std::fs::write(logs_dir.join("TASK-002.log"), legacy_content).unwrap();
     assert_eq!(store.migrate_legacy_logs(&logs_dir).await.unwrap(), 1);
-    assert_eq!(
-        creds.requested(),
-        vec!["API_KEY".to_string(), TELEGRAM_SECRET_NAME.to_string()]
-    );
+    assert_eq!(creds.requested(), vec!["API_KEY".to_string()]);
     let events = store
         .query_task_logs("TASK-002", &Default::default())
         .await
@@ -301,24 +331,26 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
         &format!("{env_key}={env_secret_value}\n"),
     );
     let env_config = env_home.join("config.toml");
+    let token_key = TELEGRAM_TOKEN_ENV_NAME;
     std::fs::write(
         &env_config,
         format!(
-            "[secrets]\nbackend = \"env\"\nenv_file = {:?}\ninject = [{env_key:?}]\n",
+            "[secrets]\nbackend = \"env\"\nenv_file = {:?}\ninject = [{env_key:?}, {token_key:?}]\n",
             secret_file.display().to_string()
         ),
     )
     .unwrap();
     let env_creds = Arc::new(TrackingCreds::new(&[(env_key.as_str(), "native-value")]));
+    let env = Arc::new(TrackingEnv::new(&[(
+        token_key,
+        "synthetic-env-redaction-token",
+    )]));
     let env_store = Store::open(&env_home.join("factory.db"))
         .await
         .unwrap()
         .with_machine_config_path(&env_config)
         .with_credentials(env_creds.clone())
-        .with_env_provider(Arc::new(|name| {
-            (name == TELEGRAM_TOKEN_ENV_NAME)
-                .then(|| "synthetic-env-redaction-token".to_string())
-        }));
+        .with_env_provider(env.provider());
     seed_task(&env_store, "TASK-001").await;
     let env_logs = env_home.join("logs/tasks");
     std::fs::create_dir_all(&env_logs).unwrap();
@@ -331,6 +363,11 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
     assert!(
         env_creds.requested().is_empty(),
         "env backend migration must not touch native storage"
+    );
+    assert_eq!(
+        env.requested(),
+        vec![env_key.clone(), token_key.to_string()],
+        "only explicitly configured environment names may be read"
     );
     let events = env_store
         .query_task_logs("TASK-001", &Default::default())
@@ -351,31 +388,45 @@ async fn legacy_log_migration_is_lazy_and_uses_env_backend_for_redaction() {
 }
 
 #[tokio::test]
-async fn legacy_log_migration_redacts_telegram_token_with_empty_injection() {
+async fn legacy_log_migration_with_empty_injection_performs_no_lookups() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let config_path = home.join("config.toml");
-    std::fs::write(&config_path, "").unwrap();
+    std::fs::write(&config_path, "[secrets]\ninject = []\n").unwrap();
     let creds = Arc::new(TrackingCreds::new(&[(
         TELEGRAM_SECRET_NAME,
+        "synthetic-telegram-redaction-token",
+    )]));
+    let env = Arc::new(TrackingEnv::new(&[(
+        TELEGRAM_TOKEN_ENV_NAME,
         "synthetic-telegram-redaction-token",
     )]));
     let store = Store::open(&home.join("factory.db"))
         .await
         .unwrap()
         .with_machine_config_path(&config_path)
-        .with_credentials(creds.clone());
+        .with_credentials(creds.clone())
+        .with_env_provider(env.provider());
+    assert_eq!(
+        store.machine_config_path(),
+        Some(config_path.as_path()),
+        "integration callers must retain public config-path access"
+    );
     seed_task(&store, "TASK-001").await;
     let logs_dir = home.join("logs/tasks");
     std::fs::create_dir_all(&logs_dir).unwrap();
-    std::fs::write(
-        logs_dir.join("TASK-001.log"),
-        "before synthetic-telegram-redaction-token after\n",
-    )
-    .unwrap();
+    let legacy = "before synthetic-telegram-redaction-token after\n";
+    std::fs::write(logs_dir.join("TASK-001.log"), legacy).unwrap();
 
     assert_eq!(store.migrate_legacy_logs(&logs_dir).await.unwrap(), 1);
-    assert_eq!(creds.requested(), vec![TELEGRAM_SECRET_NAME.to_string()]);
+    assert!(
+        creds.requested().is_empty(),
+        "empty injection must not trigger native credential lookups"
+    );
+    assert!(
+        env.requested().is_empty(),
+        "empty injection must not trigger environment lookups"
+    );
     let events = store
         .query_task_logs("TASK-001", &Default::default())
         .await
@@ -385,8 +436,16 @@ async fn legacy_log_migration_redacts_telegram_token_with_empty_injection() {
         .map(|event| event.payload.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!serialized.contains("synthetic-telegram-redaction-token"), "{serialized}");
-    assert!(serialized.contains("[REDACTED]"), "{serialized}");
+    assert!(
+        serialized.contains("synthetic-telegram-redaction-token"),
+        "unconfigured values must remain unchanged: {serialized}"
+    );
+    assert!(!serialized.contains("[REDACTED]"), "{serialized}");
+    assert_eq!(
+        std::fs::read_to_string(logs_dir.join("TASK-001.log")).unwrap(),
+        legacy,
+        "legacy log file must remain unchanged"
+    );
 }
 
 #[cfg(unix)]
@@ -418,25 +477,31 @@ async fn legacy_log_migration_redacts_available_env_secret_when_another_is_missi
         (present_key.as_str(), "native-present-value"),
         (missing_key.as_str(), native_value),
     ]));
+    let env = Arc::new(TrackingEnv::new(&[]));
     let store = Store::open(&home.join("factory.db"))
         .await
         .unwrap()
         .with_machine_config_path(&config_path)
         .with_credentials(creds.clone())
-        .with_env_provider(Arc::new(|name| {
-            (name == TELEGRAM_TOKEN_ENV_NAME)
-                .then(|| "synthetic-partial-env-token".to_string())
-        }));
+        .with_env_provider(env.provider());
     seed_task(&store, "TASK-001").await;
     let logs_dir = home.join("logs/tasks");
     std::fs::create_dir_all(&logs_dir).unwrap();
     let legacy = format!("before {present_value} after\n");
     std::fs::write(logs_dir.join("TASK-001.log"), &legacy).unwrap();
 
-    assert_eq!(store.migrate_legacy_logs(&logs_dir).await.unwrap(), 1);
+    assert_eq!(
+        store.migrate_legacy_logs(&logs_dir).await.unwrap(),
+        1
+    );
     assert!(
         creds.requested().is_empty(),
         "env backend migration must not touch native storage"
+    );
+    assert_eq!(
+        env.requested(),
+        vec![present_key.clone(), missing_key.clone()],
+        "partial availability must check exactly the configured names"
     );
     let events = store
         .query_task_logs("TASK-001", &Default::default())

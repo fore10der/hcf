@@ -138,6 +138,69 @@ fn linux_credential_process_child() {
     }
 }
 
+#[test]
+fn native_fallback_guard_negative_control_child() {
+    if std::env::var_os("FACTORY_NATIVE_GUARD_CHILD").is_none() {
+        return;
+    }
+    std::env::remove_var("FACTORY_REQUIRE_LINUX_INTEGRATIONS");
+    let name = std::env::var("FACTORY_NATIVE_GUARD_NAME").unwrap();
+    let operation = std::env::var("FACTORY_NATIVE_GUARD_OPERATION").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let task = tokio::spawn(async move {
+            let store = NativeCredentialStore;
+            let result = match operation.as_str() {
+                "set" => store.set(&name, TEST_VALUE),
+                "get" => store.get(&name).map(|_| ()),
+                "delete" => store.delete(&name).map(|_| ()),
+                _ => return,
+            };
+            let _ = result;
+            println!("native error was ignored after guard returned");
+        });
+        let _ = task.await;
+    });
+}
+
+#[test]
+fn native_fallback_guard_negative_control_detects_ignored_errors() {
+    for operation in ["get", "set", "delete"] {
+        let exe = std::env::current_exe().unwrap();
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "native_fallback_guard_negative_control_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("FACTORY_NATIVE_GUARD_CHILD", "1")
+            .env("FACTORY_NATIVE_GUARD_OPERATION", operation)
+            .env("FACTORY_NATIVE_GUARD_NAME", "synthetic-native-guard-probe")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            !child.status.success(),
+            "{operation} must stop before native OS access:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("FACTORY_TEST_NATIVE_CREDENTIAL_ACCESS")
+                && stderr.contains(operation)
+                && stderr.contains("synthetic-native-guard-probe"),
+            "missing pre-OS guard marker for {operation}:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("native error was ignored after guard returned"),
+            "the native operation continued after the guard marker: {stdout}"
+        );
+    }
+}
+
 fn spawn_credential_test(required: bool) -> Output {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
