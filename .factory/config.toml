@@ -62,7 +62,7 @@ jev_context,jev_course_check,jev_acceptance,\
 jev_review,jev_reaim,jev_text_review,\
 jev_anti_slop,jev_issue,jev_todo
 """
-timeout_seconds = 28800
+timeout_seconds = 115200
 
 [validation]
 commands = [
