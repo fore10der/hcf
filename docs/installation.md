@@ -84,7 +84,7 @@ All persistent state lives under a single root on both macOS and Linux:
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox and authoritative structured task logs: projects, tasks, attempts, events, `task_log_events`, notifications |
-| `config.toml` | Machine-local configuration: global executors and defaults, secret allowlist, Telegram notifications, worker concurrency |
+| `config.toml` | Machine-local configuration: global executors and defaults, global permissions, secret allowlist, Telegram notifications, worker concurrency |
 | `worktrees/<project>/<task>/` | per-task execution workspace, immutable specification, and `session/` storage |
 | `locks/tasks/<task>.lock` | Stable task ownership and workspace mutation lock files |
 | `logs/lifecycle.log` | Append-only owner lifecycle transition log (pause/resume/retry/discard) |

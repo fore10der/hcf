@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use factory::config::{ProjectConfig, SessionMode};
+use factory::executor::{ExecutionRequest, SessionRequest};
 use factory::projects::Projects;
+use factory::secrets::MachineConfig;
 use factory::storage::{NewAttempt, Store, TaskEvidence};
 use factory::task::{Stage, TaskState};
 use factory::validation::{ValidationReport, ValidationResult, ValidationVerdict};
@@ -102,7 +104,10 @@ fn ac19_init_generates_agreed_defaults_and_never_rewrites_existing_config() {
     assert!(prompt.contains("Continue working if checks are unavailable."));
     assert_eq!(parsed.validation.commands, Vec::<String>::new());
     assert_eq!(parsed.validation.timeout_seconds, 3_600);
-    assert_eq!(parsed.permissions.allow, vec!["file_write", "network"]);
+    assert_eq!(
+        parsed.permissions.as_ref().unwrap().allow,
+        vec!["file_write", "network"]
+    );
     assert_eq!(
         parsed.logging.format,
         factory::config::LoggingFormat::OmpJson
@@ -2855,6 +2860,120 @@ command = "OTHER_GLOBAL_COMMAND_MARKER"
         .unwrap()
         .unwrap();
     assert_eq!(task.executor_alias.as_deref(), Some("smart"));
+}
+
+#[test]
+fn init_omits_local_permissions_for_every_present_global_section_on_both_paths() {
+    for (global_permissions, global_default) in [
+        ("[permissions]\nallow = [\"file_write\", \"network\"]\n", false),
+        ("[permissions]\nallow = []\n", false),
+        ("[permissions]\n", false),
+        ("[permissions]\nallow = [\"file_write\", \"network\"]\n", true),
+        ("[permissions]\nallow = []\n", true),
+        ("[permissions]\n", true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = init_repo(tmp.path());
+        let executors = if global_default {
+            "[execution]\ndefault_executor = \"shared\"\n[executors.shared]\ncommand = \"shared-agent\"\n"
+        } else {
+            ""
+        };
+        write_config(
+            &home.join("config.toml"),
+            &format!("{global_permissions}{executors}"),
+        );
+        let out = factory(&home, &repo, &["init"]);
+        assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+        let generated = std::fs::read_to_string(repo.join(".factory/config.toml")).unwrap();
+        assert!(!generated.contains("[permissions]"), "{generated}");
+        let parsed = ProjectConfig::load(&repo).unwrap();
+        assert!(parsed.permissions.is_none());
+        assert_eq!(parsed.project.default_executor.as_deref(), if global_default { Some("shared") } else { Some("local") });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let out = factory(&home, &repo, &["init"]);
+    assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+    let generated = std::fs::read_to_string(repo.join(".factory/config.toml")).unwrap();
+    assert!(generated.contains("[permissions]"));
+    assert!(generated.contains("allow = [\"file_write\", \"network\"]"));
+}
+
+#[test]
+fn init_permission_inheritance_reloads_without_rewriting_and_project_override_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let machine_path = home.join("config.toml");
+    write_config(
+        &machine_path,
+        "[permissions]\nallow = [\"file_write\", \"network\"]\n",
+    );
+    let out = factory(&home, &repo, &["init"]);
+    assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+    let project_path = repo.join(".factory/config.toml");
+    let generated = std::fs::read_to_string(&project_path).unwrap();
+    assert!(!generated.contains("[permissions]"));
+
+    let request_permissions = |config: ProjectConfig, machine: &MachineConfig| {
+        ExecutionRequest::new(
+            "TASK-INIT-PERMISSIONS".into(),
+            repo.clone(),
+            "spec".into(),
+            project_path.clone(),
+            config,
+            &project_path,
+            machine,
+            &machine_path,
+            1,
+            1,
+            SessionRequest {
+                mode: SessionMode::Stateless,
+                session_dir: tmp.path().join("session"),
+                session_id: None,
+            },
+        )
+        .unwrap()
+        .effective_permission()
+        .allow
+        .clone()
+    };
+    let machine = MachineConfig::load_runtime_from(&machine_path).unwrap();
+    let config = ProjectConfig::load(&repo).unwrap();
+    assert_eq!(
+        request_permissions(config, &machine),
+        vec!["file_write".to_string(), "network".to_string()]
+    );
+
+    write_config(
+        &machine_path,
+        "[permissions]\nallow = [\"subprocess\"]\n",
+    );
+    let machine = MachineConfig::load_runtime_from(&machine_path).unwrap();
+    let config = ProjectConfig::load(&repo).unwrap();
+    assert_eq!(
+        request_permissions(config, &machine),
+        vec!["subprocess".to_string()]
+    );
+    assert_eq!(std::fs::read_to_string(&project_path).unwrap(), generated);
+
+    let mut overridden = std::fs::read_to_string(&project_path).unwrap();
+    overridden.push_str("\n[permissions]\nallow = [\"network\"]\n");
+    std::fs::write(&project_path, &overridden).unwrap();
+    write_config(
+        &machine_path,
+        "[permissions]\nallow = [\"file_write\"]\n",
+    );
+    let machine = MachineConfig::load_runtime_from(&machine_path).unwrap();
+    let config = ProjectConfig::load(&repo).unwrap();
+    assert_eq!(
+        request_permissions(config, &machine),
+        vec!["network".to_string()]
+    );
 }
 
 #[cfg(unix)]

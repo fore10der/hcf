@@ -207,11 +207,12 @@ commands = ["cargo test"]
 Existing projects work unchanged on Linux; there are no platform-specific
 configuration keys or CLI flags. The default `factory init` template invokes
 `omp`; point `command` at any harness that reads stdin, works in the
-assigned directory and exits with a status. The default
-`[permissions] allow = ["file_write", "network"]` matches macOS; add
-`subprocess` only if the executor needs to spawn processes. Protected Git
-metadata and credential paths remain denied regardless of `allow`. See
-[project setup](project-setup.md).
+assigned directory and exits with a status. If no global `[permissions]`
+section exists, the local template includes
+`allow = ["file_write", "network"]`; if a global section is present,
+including an empty `allow = []`, initialization omits the local section.
+Protected Git metadata and credential paths remain denied regardless of
+`allow`. See [project setup](project-setup.md) for precedence and examples.
 
 Registration verification:
 
@@ -236,7 +237,7 @@ All persistent state lives under that single root:
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox, projects, tasks, attempts, events, structured task logs, notifications |
-| `config.toml` | Machine-local secret allowlist, Telegram and worker concurrency configuration |
+| `config.toml` | Machine-local global executors and defaults, global permissions, secret allowlist, Telegram notifications, worker concurrency |
 | `worktrees/<project>/<task>/` | Per-task workspace, immutable specification, `session/` storage and worktree |
 | `logs/lifecycle.log` | Durable pause/resume/retry/discard transition log |
 | `logs/tasks/<task>.log` | Legacy task logs (migrated idempotently into SQLite) |
@@ -741,8 +742,9 @@ handles a denial and exits successfully, validation proceeds. A nonzero
 exit after a denial results in an `execution` failure.
 
 - Writes to ordinary files inside or outside the worktree fail with
-  "Read-only file system" when `file_write` is not in `[permissions] allow`.
-  Add `file_write` to the project configuration.
+  "Read-only file system" when `file_write` is not in the `allow` array under
+  `[permissions]`. Add `file_write` to the applicable project or global
+  configuration; a project section replaces the global section.
 - Network access fails when `network` is absent; subprocess creation fails
   with "Operation not permitted" (`fork`/`clone`) when `subprocess` is
   absent. Add only the operations the executor needs.

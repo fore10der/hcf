@@ -67,15 +67,18 @@ tool_results = true
 validation = true
 ```
 
-Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast.
+Unknown keys are rejected (`deny_unknown_fields`), so typos fail fast. The
+example includes local permissions only when no global `[permissions]`
+section exists. If a global section is present, including `allow = []`,
+`factory init` omits the local section.
+
+## Named executors and global defaults
 
 When `$FACTORY_HOME/config.toml` (default `~/.factory/config.toml`) defines
 `[execution] default_executor` and a matching `[executors.<alias>]`,
 `factory init` instead writes a project that selects that global executor
-with `[project] default_executor` and omits the local executor
-definition. Re-running `factory init` never rewrites an existing configuration.
-
-## Named executors and global defaults
+with `[project] default_executor` and omits the local executor definition.
+Re-running `factory init` never rewrites an existing configuration.
 
 Machine-wide executors live in `$FACTORY_HOME/config.toml` (default
 `~/.factory/config.toml`; a nonempty `FACTORY_HOME` overrides the whole
@@ -347,9 +350,48 @@ diagnostics.
 ### `[permissions]`
 
 `allow` lists operations the executor may perform. Recognised operations:
-`file_write`, `git_read`, `git_commit`, `network`, `subprocess`. Defaults
-when absent: `["file_write", "network"]`. An unrecognised name is a
-configuration error.
+`file_write`, `git_read`, `git_commit`, `network`, `subprocess`.
+
+Machine-wide defaults can be set in `$FACTORY_HOME/config.toml` (default
+`~/.factory/config.toml`):
+
+```toml
+[permissions]
+allow = ["file_write", "network"]
+```
+
+A project can set its own `.factory/config.toml`:
+
+```toml
+[permissions]
+allow = ["file_write", "network", "subprocess"]
+```
+
+An explicit project `[permissions]` section completely replaces the global
+section. The lists are not merged, intersected, or capped by global
+permissions; a project may grant additional operations such as `subprocess`,
+or grant fewer. If the project section is omitted, the global section is
+inherited, including after subsequent global changes are loaded on a new
+attempt. If both sections are omitted, every operation is denied.
+
+Omission and an explicit empty list are different: `allow = []` denies all.
+For compatibility, a present `[permissions]` table with no `allow` retains
+the legacy `file_write`/`network` defaults; omitting the whole table does
+not. `factory init` omits the local `[permissions]` template whenever a global
+section is present, including `allow = []`, on both executor template paths.
+Without a global section, the local template retains `file_write`/`network`.
+
+Unsupported operation names and malformed `allow` lists are configuration
+errors. Diagnostics identify the project or global source and the offending
+entry; Factory does not silently fall back after a validation failure.
+
+Permission migration is manual and must wait until the updated runtime has
+accepted the global configuration. Add the desired global section, verify it,
+and only then remove the project override. Do not overwrite conflicting
+settings, unrelated settings, or other projects' configuration. The existing
+`factory config migrate` command preserves permission-section presence while
+converting legacy executor sections; it does not migrate permissions
+automatically.
 
 The platform sandbox is selected at compile time and enforces the same
 permission semantics on both platforms:

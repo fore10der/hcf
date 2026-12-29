@@ -1,9 +1,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::config::ProjectConfig;
+use crate::config::PermissionSection;
 use crate::error::{FactoryError, Result};
-
 use super::{
     denied_read_paths, protected_write_paths, sandbox_env_enabled, SandboxLaunch, SandboxPolicy,
 };
@@ -13,8 +12,11 @@ use super::{
 /// Everything is allowed by default; the profile denies what the project
 /// configuration does not permit, so unsupported operations fail immediately
 /// with "Operation not permitted" instead of prompting.
-pub fn sandbox_profile(config: &ProjectConfig, worktree: &Path) -> String {
-    let policy = SandboxPolicy::from_config(config);
+pub fn sandbox_profile(
+    permissions: &PermissionSection,
+    worktree: &Path,
+) -> String {
+    let policy = SandboxPolicy::from_permissions(permissions);
     let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
     if !policy.network {
         lines.push("(deny network*)".to_string());
@@ -54,7 +56,7 @@ pub fn unavailable_message() -> String {
 }
 
 pub fn prepare(
-    config: &ProjectConfig,
+    permissions: &PermissionSection,
     worktree: &Path,
     command: &str,
     skip_check: bool,
@@ -69,7 +71,7 @@ pub fn prepare(
             message: unavailable_message(),
         });
     }
-    let profile = sandbox_profile(config, worktree);
+    let profile = sandbox_profile(permissions, worktree);
     let script = format!(
         "exec /usr/bin/sandbox-exec -p {} /bin/sh -c {}",
         crate::executor::shell_quote(&profile),

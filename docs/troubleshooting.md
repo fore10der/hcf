@@ -21,17 +21,20 @@ slug of `project.name`. Check `factory projects`.
 
 TOML parse error, unknown key, or empty `project.name`/`executor.command`.
 `deny_unknown_fields` catches typos like `[validation] command` (singular).
-The same applies to `$FACTORY_HOME/config.toml`: `[worker]
-max_concurrent_tasks` must be a positive integer (`0`, `-1`, `3.5` and
+The same applies to `$FACTORY_HOME/config.toml`: `[worker]`
+`max_concurrent_tasks` must be a positive integer (`0`, `-1`, `3.5` and
 `"3"` are rejected), and the worker fails to start until it is fixed —
 runtime operations (`factory secrets list`, notifications, redaction) keep
 working from the same file, because the startup-only `[worker]` value is
 ignored outside worker startup.
 
-### 5. `unsupported operation 'foo'; supported operations: ...` (exit 2)
+### 5. Permission configuration errors
 
-`[permissions] allow` contains a name outside the recognised set
-(`file_write`, `git_read`, `git_commit`, `network`, `subprocess`).
+An unsupported operation name or malformed `allow` value in either the
+project or machine configuration is an invalid-configuration error. The
+diagnostic identifies `project` or `global`, the configuration path, and the
+offending entry. CLI configuration errors exit 2; a task encountering invalid
+permissions fails before executor invocation. There is no silent fallback.
 
 ### 6. `local base branch 'main' not found in ...` (task fails at `workspace_creation`)
 
@@ -59,23 +62,25 @@ do not trigger automatic repair.
 
 ### 9. Task fails at `permission_enforcement`
 
-`permission_enforcement` indicates a sandbox setup or startup failure.
-Check for unsupported operations in `[permissions] allow` and ensure
+`permission_enforcement` indicates a sandbox setup or startup failure. Ensure
 `FACTORY_SANDBOX=0` is absent from the worker environment. On macOS, verify
 that `/usr/bin/sandbox-exec` is available. On Linux, check the diagnostic
 for missing Bubblewrap, restricted namespaces or seccomp initialization
-failures. Factory refuses to run restricted executors unsandboxed.
+failures. Factory refuses to run restricted executors unsandboxed. Invalid
+permission names or malformed lists are configuration errors, not this stage.
 
 Factory does not scan executor output for permission-denial phrases. A
 prohibited operation is denied by the OS sandbox, but an executor that
 handles the denial and exits 0 proceeds to normal validation. If the
 executor exits non-zero after a denied operation, the task fails at
 `execution` with the executor exit code. Permission-related text remains in
-`factory logs <task>` for diagnosis. To permit an operation, add it to
-`[permissions] allow` (for example `network`) or change the executor's
-approach. Harness-specific tools (such as OMP `--tools`) must also be
-allowed in `[executor] command`. Tasks recorded by older versions may still
-show a historical `permission_enforcement` failure inferred from output.
+`factory logs <task>` for diagnosis. To permit an operation, add it to the
+`allow` array under `[permissions]` in the applicable project or global
+configuration. A project section replaces the global section; an explicit
+empty array denies all. For example: `allow = ["network"]`. Harness-specific
+tools (such as OMP `--tools`) must also be allowed in `[executor] command`.
+Tasks recorded by older versions may still show a historical
+`permission_enforcement` failure inferred from output.
 
 ### 10. Task fails at `execution_timeout`
 

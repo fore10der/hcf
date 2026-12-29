@@ -147,10 +147,11 @@ async fn setup_with_config(config_template: &str, files: &[(&str, &str)]) -> Cas
     std::fs::write(config_dir.join("config.toml"), config).unwrap();
 
     let db_path = tmp.path().join("factory.db");
+    let machine_path = tmp.path().join("absent-machine.toml");
     let store = Store::open(&db_path)
         .await
         .unwrap()
-        .with_machine_config_path(tmp.path().join("absent-machine.toml"))
+        .with_machine_config_path(machine_path)
         .with_credentials(Arc::new(NoCreds));
     let projects = Projects::new(&store);
     let (parsed, created) = projects.init(&repo).await.unwrap();
@@ -3266,4 +3267,121 @@ fn d2_t4_panic_failure_surfaces_and_cli_never_expose_secret() {
     let secret = "FACTORY-PANIC-SECRET-4db17a39";
     let output = run_d2_subprocess("inspect", secret, false);
     assert_sanitized_panic_output(&output, secret, &["TASK-001"]);
+}
+
+#[tokio::test]
+async fn permission_reload_updates_custom_executor_snapshot_without_rewriting_project() {
+    let config = r#"
+[project]
+name = "{NAME}"
+base_branch = "main"
+
+[executor]
+command = "unused-agent"
+timeout_seconds = 30
+max_attempts = 2
+
+[validation]
+commands = ["test -f fixed.txt"]
+timeout_seconds = 10
+"#;
+    let case = setup_with_config(config, &[]).await;
+    let machine_path = case._tmp.path().join("absent-machine.toml");
+    std::fs::write(
+        &machine_path,
+        "[permissions]\nallow = [\"file_write\", \"network\"]\n",
+    )
+    .unwrap();
+    let _task = submit(&case, "PermissionReload", "# Spec\nPermission reload.\n").await;
+    let project_path = case.repo.join(".factory").join("config.toml");
+    let project_before = std::fs::read(&project_path).unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_by_attempt = observed.clone();
+    let machine_for_executor = machine_path.clone();
+    let executor = ScriptedExecutor::new(move |req| {
+        observed_by_attempt
+            .lock()
+            .unwrap()
+            .push(req.effective_permission().allow.clone());
+        assert_eq!(
+            req.config.executor.as_ref().unwrap().command.as_str(),
+            "unused-agent"
+        );
+        if req.attempt == 1 {
+            std::fs::write(req.worktree.join("working.txt"), "work").unwrap();
+            std::fs::write(
+                &machine_for_executor,
+                "[permissions]\nallow = [\"subprocess\"]\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(req.worktree.join("fixed.txt"), "fixed").unwrap();
+        }
+        Ok(ok(None))
+    });
+    let done = drive(&case, executor).await;
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+    let snapshots = observed.lock().unwrap().clone();
+    assert_eq!(
+        snapshots,
+        vec![
+            vec!["file_write".to_string(), "network".to_string()],
+            vec!["subprocess".to_string()],
+        ]
+    );
+    assert_eq!(done.executor_alias.as_deref(), Some("legacy"));
+    assert_eq!(std::fs::read(&project_path).unwrap(), project_before);
+}
+
+#[tokio::test]
+async fn invalid_permissions_stop_before_custom_executor_invocation() {
+    for source in ["project", "global"] {
+        for (permission, marker) in [
+            ("allow = [\"not_valid\"]", "not_valid"),
+            ("allow = \"not_valid\"", "not_valid"),
+            ("allow = [1]", "allow[0]"),
+        ] {
+            let config = r#"
+[project]
+name = "{NAME}"
+base_branch = "main"
+
+[executor]
+command = "unused-agent"
+timeout_seconds = 30
+max_attempts = 1
+
+[validation]
+commands = []
+timeout_seconds = 10
+"#;
+            let case = setup_with_config(config, &[]).await;
+            let _task = submit(&case, "InvalidPermissions", "# Spec\nInvalid permissions.\n").await;
+            let project_path = case.repo.join(".factory").join("config.toml");
+            let machine_path = case._tmp.path().join("absent-machine.toml");
+            if source == "project" {
+                let mut text = std::fs::read_to_string(&project_path).unwrap();
+                text.push_str(&format!("\n[permissions]\n{permission}\n"));
+                std::fs::write(&project_path, text).unwrap();
+            } else {
+                std::fs::write(
+                    &machine_path,
+                    format!("[permissions]\n{permission}\n"),
+                )
+                .unwrap();
+            }
+            let executor = ScriptedExecutor::new(|_| Ok(ok(None)));
+            let done = drive(&case, executor.clone()).await;
+            assert!(executor.calls().is_empty(), "{source}: {permission}");
+            let detail = done.failure_detail.unwrap_or_default();
+            assert!(detail.contains(&format!("{source}.permissions.allow")), "{detail}");
+            assert!(detail.contains(marker), "{detail}");
+            let expected_path = if source == "project" {
+                &project_path
+            } else {
+                &machine_path
+            };
+            assert!(detail.contains(&expected_path.display().to_string()), "{detail}");
+        }
+    }
 }

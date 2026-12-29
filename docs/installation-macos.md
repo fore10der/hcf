@@ -89,7 +89,9 @@ factory projects        # confirm registration
 
 `factory init` never overwrites an existing `.factory/config.toml`.
 Review `[executor] command` and configure validation commands in the
-existing `[validation]` section, for example:
+existing `[validation]` section. The example includes local permissions only
+when no global `[permissions]` section exists; `factory init` omits that local
+section whenever a global section is present. For example:
 
 ```toml
 [project]
@@ -137,7 +139,7 @@ affect Factory storage.
 | Path | Purpose |
 | --- | --- |
 | `factory.db` | SQLite inbox, projects, tasks, attempts, events, structured task logs, notifications |
-| `config.toml` | Machine-local secret allowlist, Telegram and worker concurrency configuration |
+| `config.toml` | Machine-local global executors and defaults, global permissions, secret allowlist, Telegram and worker concurrency configuration |
 | `worktrees/<project>/<task>/` | Per-task workspace, immutable specification, `session/` storage and worktree |
 | `logs/lifecycle.log` | Durable pause/resume/retry/discard transition log |
 | `logs/tasks/<task>.log` | Legacy task logs (migrated idempotently into SQLite) |
@@ -356,8 +358,9 @@ group and its descendants are terminated on shutdown.
   the plist.
 - A permission denial from an executor command appears as
   "Operation not permitted". Add the operation (`network`, `subprocess`, or
-  `file_write`) to `[permissions] allow` only when appropriate; Git metadata
-  and `.factory` writes remain denied regardless.
+  `file_write`) to the `allow` array under `[permissions]` in the applicable
+  project or global configuration only when appropriate; Git metadata and
+  `.factory` writes remain denied regardless.
 - There is no unsandboxed fallback.
 
 ### Executor or commands not found (`executor_startup`)

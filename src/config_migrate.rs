@@ -938,4 +938,28 @@ command = "global-agent"
         assert!(backup_entries(fx.config_path.parent().unwrap()).is_empty());
         let _ = &fx.repo;
     }
+
+    #[test]
+    fn migration_preserves_permission_section_presence_distinctions() {
+        for permission_section in [
+            "",
+            "[permissions]\nallow = []\n",
+            "[permissions]\n",
+        ] {
+            let fx = Fixture::new();
+            let text = format!(
+                "[project]\nname = \"demo\"\n\n[executor]\ncommand = \"agent --run\"\ntimeout_seconds = 42\nmax_attempts = 3\n\n{permission_section}"
+            );
+            std::fs::write(&fx.config_path, &text).unwrap();
+            let original: ProjectConfig = toml::from_str(&text).unwrap();
+            let plan = ConfigMigrationPlan::plan_path(&fx.config_path, &fx.machine).unwrap();
+            let proposed = plan.proposed_text().unwrap();
+            let migrated: ProjectConfig = toml::from_str(proposed).unwrap();
+            assert_eq!(migrated.permissions, original.permissions, "{permission_section}");
+            assert!(plan.apply().is_ok());
+            let after = std::fs::read_to_string(&fx.config_path).unwrap();
+            let parsed: ProjectConfig = toml::from_str(&after).unwrap();
+            assert_eq!(parsed.permissions, original.permissions, "{permission_section}");
+        }
+    }
 }

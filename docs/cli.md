@@ -20,6 +20,12 @@ under `[project]`. The template
 comments document global executors, project-local overrides, optional
 descriptions and legacy `[executor]` support.
 
+If the machine configuration has any `[permissions]` section, including
+`allow = []`, `factory init` omits the local permission template on both
+executor template paths. Without a global section, it retains the local
+`file_write`/`network` template. See `docs/project-setup.md` for replacement,
+inheritance, empty-list, validation and migration semantics.
+
 ### `factory projects`
 
 List registered projects: id, base branch, repository path.
@@ -437,13 +443,16 @@ confirmed discard cleans up Git resources and deletes the row.
 
 `workspace_creation`, `executor_startup`, `execution`,
 `permission_enforcement`, `execution_timeout`, `session`, `validation`,
-`change_verification`, `commit_creation`. A terminal failure records stage
-+ detail. `permission_enforcement` reports explicit sandbox enforcement or
+`change_verification`, `commit_creation`. A terminal failure records `stage`
+and `detail`. `permission_enforcement` reports explicit sandbox enforcement or
 initialization failures (and remains readable on historical records);
 Factory does not infer permission violations from executor output.
 Permission-related messages are still retained in `factory logs` as
-diagnostic output. Intermediate validation failures during automatic repair
-are recorded per attempt and do not stop the task or emit terminal failure
-notifications. Manual `factory task retry` starts a fresh attempt budget
-and session; the worker continues with the next queued task after any
-terminal outcome.
+diagnostic output. Invalid permission names or malformed lists are
+configuration errors, not `permission_enforcement`; at the execution request
+boundary they are reported as `executor_startup` with the source path. See
+`docs/troubleshooting.md` for diagnostics. Intermediate validation failures
+during automatic repair are recorded per attempt and do not stop the task or
+emit terminal failure notifications. Manual `factory task retry` starts a
+fresh attempt budget and session; the worker continues with the next queued
+task after any terminal outcome.

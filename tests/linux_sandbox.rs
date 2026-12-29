@@ -71,9 +71,9 @@ fn config(command: &str, allow: &[&str]) -> ProjectConfig {
         }),
         executors: Default::default(),
         validation: Default::default(),
-        permissions: PermissionSection {
+        permissions: Some(PermissionSection {
             allow: allow.iter().map(|s| s.to_string()).collect(),
-        },
+        }),
         logging: Default::default(),
     }
 }
@@ -124,20 +124,25 @@ async fn run_command(
     allow: &[&str],
 ) -> Result<ExecutionOutcome> {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let request = ExecutionRequest {
-        task_id: format!("TASK-LINUX-{id}"),
-        worktree: worktree.to_path_buf(),
-        specification: "spec".into(),
-        spec_path: tmp.join("spec.md"),
-        config: config(command, allow),
-        attempt: 1,
-        max_attempts: 10,
-        session: factory::executor::SessionRequest {
+    let project = config(command, allow);
+    let request = ExecutionRequest::new(
+        format!("TASK-LINUX-{id}"),
+        worktree.to_path_buf(),
+        "spec".into(),
+        tmp.join("spec.md"),
+        project,
+        &tmp.join(".factory/config.toml"),
+        &factory::secrets::MachineConfig::default(),
+        &tmp.join("absent-machine-config.toml"),
+        1,
+        10,
+        factory::executor::SessionRequest {
             mode: SessionMode::Stateless,
             session_dir: tmp.join("session"),
             session_id: None,
         },
-    };
+    )
+    .unwrap();
     executor.execute(request).await
 }
 
@@ -367,20 +372,26 @@ esac
     let session_dir = tmp.path().join("session dir");
     let executor = executor(tmp.path());
     let initial = executor
-        .execute(ExecutionRequest {
-            task_id: "TASK-LINUX-PERSIST".into(),
-            worktree: wt.clone(),
-            specification: "Initial prompt".into(),
-            spec_path: tmp.path().join("spec.md"),
-            config: cfg.clone(),
-            attempt: 1,
-            max_attempts: 10,
-            session: factory::executor::SessionRequest {
-                mode: SessionMode::Persistent,
-                session_dir: session_dir.clone(),
-                session_id: None,
-            },
-        })
+        .execute(
+            ExecutionRequest::new(
+                "TASK-LINUX-PERSIST".into(),
+                wt.clone(),
+                "Initial prompt".into(),
+                tmp.path().join("spec.md"),
+                cfg.clone(),
+                &tmp.path().join(".factory/config.toml"),
+                &factory::secrets::MachineConfig::default(),
+                &tmp.path().join("absent-machine-config.toml"),
+                1,
+                10,
+                factory::executor::SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir: session_dir.clone(),
+                    session_id: None,
+                },
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -394,20 +405,26 @@ esac
         format!("--session-dir={}", session_dir.display())
     );
     let repair = executor
-        .execute(ExecutionRequest {
-            task_id: "TASK-LINUX-PERSIST".into(),
-            worktree: wt.clone(),
-            specification: "Repair prompt".into(),
-            spec_path: tmp.path().join("spec.md"),
-            config: cfg,
-            attempt: 2,
-            max_attempts: 10,
-            session: factory::executor::SessionRequest {
-                mode: SessionMode::Persistent,
-                session_dir,
-                session_id: Some(session_path.clone()),
-            },
-        })
+        .execute(
+            ExecutionRequest::new(
+                "TASK-LINUX-PERSIST".into(),
+                wt.clone(),
+                "Repair prompt".into(),
+                tmp.path().join("spec.md"),
+                cfg,
+                &tmp.path().join(".factory/config.toml"),
+                &factory::secrets::MachineConfig::default(),
+                &tmp.path().join("absent-machine-config.toml"),
+                2,
+                10,
+                factory::executor::SessionRequest {
+                    mode: SessionMode::Persistent,
+                    session_dir,
+                    session_id: Some(session_path.clone()),
+                },
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -483,20 +500,26 @@ async fn sandbox_timeout_terminates_descendants() {
     );
     cfg.executor.as_mut().unwrap().timeout_seconds = 1;
     let outcome = executor
-        .execute(ExecutionRequest {
-            task_id: format!("TASK-LINUX-TIMEOUT-{id}"),
-            worktree: wt.clone(),
-            specification: "spec".into(),
-            spec_path: tmp.path().join("spec.md"),
-            config: cfg,
-            attempt: 1,
-            max_attempts: 10,
-            session: factory::executor::SessionRequest {
-                mode: SessionMode::Stateless,
-                session_dir: tmp.path().join("session"),
-                session_id: None,
-            },
-        })
+        .execute(
+            ExecutionRequest::new(
+                format!("TASK-LINUX-TIMEOUT-{id}"),
+                wt.clone(),
+                "spec".into(),
+                tmp.path().join("spec.md"),
+                cfg,
+                &tmp.path().join(".factory/config.toml"),
+                &factory::secrets::MachineConfig::default(),
+                &tmp.path().join("absent-machine-config.toml"),
+                1,
+                10,
+                factory::executor::SessionRequest {
+                    mode: SessionMode::Stateless,
+                    session_dir: tmp.path().join("session"),
+                    session_id: None,
+                },
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(outcome.timed_out, "expected timeout: {}", outcome.output);

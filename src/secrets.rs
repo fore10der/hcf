@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ExecutorSection;
+use crate::config::{ExecutorSection, PermissionSection};
 use crate::error::{FactoryError, Result};
 use crate::paths;
 
@@ -29,6 +29,9 @@ pub struct MachineConfig {
     pub execution: ExecutionSection,
     #[serde(default)]
     pub executors: BTreeMap<String, ExecutorSection>,
+    /// Optional machine-wide permissions. Projects replace these as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionSection>,
     #[serde(default)]
     pub secrets: SecretsSection,
     #[serde(default)]
@@ -229,10 +232,18 @@ impl MachineConfig {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let cfg: MachineConfig = match read_config_text(path)? {
-            Some(text) => toml::from_str(&text).map_err(|e| FactoryError::InvalidConfig {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            })?,
+            Some(text) => {
+                let document: toml::Table =
+                    text.parse().map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
+                        path: path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                crate::config::validate_permission_list_shape(&document, "global", path)?;
+                toml::from_str(&text).map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                })?
+            }
             None => return Ok(Self::default()),
         };
         cfg.validate(path)?;
@@ -261,14 +272,15 @@ impl MachineConfig {
     pub fn load_runtime_from(path: &Path) -> Result<Self> {
         let cfg: MachineConfig = match read_config_text(path)? {
             Some(text) => {
-                // `toml::Table` parses a whole document (`[worker]` tables);
-                // `toml::Value::from_str` parses only an inline value.
+                // Parse the complete document first so startup-only worker
+                // settings can be ignored without weakening other sections.
                 let mut document: toml::Table =
                     text.parse().map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
                         path: path.display().to_string(),
                         message: e.to_string(),
                     })?;
                 document.remove("worker");
+                crate::config::validate_permission_list_shape(&document, "global", path)?;
                 document.try_into().map_err(|e: toml::de::Error| FactoryError::InvalidConfig {
                     path: path.display().to_string(),
                     message: e.to_string(),
@@ -281,6 +293,9 @@ impl MachineConfig {
     }
 
     pub fn validate(&self, path: &Path) -> Result<()> {
+        if let Some(permissions) = &self.permissions {
+            permissions.validate_at("global", path)?;
+        }
         for name in &self.secrets.inject {
             if let Some(reason) = invalid_name_reason(name) {
                 return Err(FactoryError::InvalidConfig {
@@ -1195,6 +1210,51 @@ mod tests {
         let cfg = MachineConfig::load_from(&tmp.path().join("config.toml")).unwrap();
         assert!(cfg.secrets.inject.is_empty());
         assert!(cfg.unique_names().is_empty());
+    }
+
+    #[test]
+    fn machine_permissions_preserve_section_presence_and_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (text, expected) in [
+            ("[permissions]\nallow = [\"file_write\", \"network\"]\n", vec!["file_write".to_string(), "network".to_string()]),
+            ("[permissions]\nallow = []\n", Vec::<String>::new()),
+            ("[permissions]\n", vec!["file_write".to_string(), "network".to_string()]),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let cfg = MachineConfig::load_from(&path).unwrap();
+            assert_eq!(cfg.permissions.as_ref().unwrap().allow, expected);
+            let serialized = toml::to_string(&cfg).unwrap();
+            let roundtrip: MachineConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip.permissions, cfg.permissions);
+            let runtime = MachineConfig::load_runtime_from(&path).unwrap();
+            assert_eq!(runtime.permissions, cfg.permissions);
+        }
+
+        std::fs::write(&path, "[secrets]\ninject = []\n").unwrap();
+        assert!(MachineConfig::load_from(&path).unwrap().permissions.is_none());
+        assert!(!toml::to_string(&MachineConfig::default()).unwrap().contains("[permissions]"));
+    }
+
+    #[test]
+    fn machine_permissions_reject_unknown_names_and_malformed_lists_with_source_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (text, marker) in [
+            ("[permissions]\nallow = [\"unknown_operation\"]\n", "unknown_operation"),
+            ("[permissions]\nallow = \"file_write\"\n", "file_write"),
+            ("[permissions]\nallow = [1]\n", "allow[0]"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            for error in [
+                MachineConfig::load_from(&path).unwrap_err().to_string(),
+                MachineConfig::load_runtime_from(&path).unwrap_err().to_string(),
+            ] {
+                assert!(error.contains(&path.display().to_string()), "{error}");
+                assert!(error.contains("global.permissions.allow"), "{error}");
+                assert!(error.contains(marker), "{error}");
+            }
+        }
     }
 
     #[test]

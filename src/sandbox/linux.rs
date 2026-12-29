@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::config::ProjectConfig;
+use crate::config::PermissionSection;
 use crate::error::{FactoryError, Result};
 
 use super::{
@@ -27,7 +27,7 @@ fn sandbox_err(message: impl Into<String>) -> FactoryError {
 }
 
 pub fn prepare(
-    config: &ProjectConfig,
+    permissions: &PermissionSection,
     worktree: &Path,
     command: &str,
     skip_probe: bool,
@@ -38,7 +38,7 @@ pub fn prepare(
         ));
     }
     let bwrap = find_bwrap()?;
-    let policy = SandboxPolicy::from_config(config);
+    let policy = SandboxPolicy::from_permissions(permissions);
     if !skip_probe {
         verify_bwrap(&bwrap, &policy)?;
     }

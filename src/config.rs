@@ -21,8 +21,10 @@ pub struct ProjectConfig {
     pub executors: BTreeMap<String, ExecutorSection>,
     #[serde(default)]
     pub validation: ValidationSection,
-    #[serde(default)]
-    pub permissions: PermissionSection,
+    /// Explicit project permissions replace global permissions. Omission is
+    /// distinct from an explicitly empty `allow` list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionSection>,
     #[serde(default)]
     pub logging: LoggingSection,
 }
@@ -329,7 +331,7 @@ impl ExecutorCatalog {
             executor: None,
             executors: BTreeMap::new(),
             validation: ValidationSection::default(),
-            permissions: PermissionSection::default(),
+            permissions: None,
             logging: LoggingSection::default(),
         };
         Self::new(&project, machine)
@@ -575,6 +577,91 @@ impl PermissionSection {
     pub fn is_allowed(&self, op: &str) -> bool {
         self.allow.iter().any(|a| a == op)
     }
+
+    /// Validate operation names with the configuration source in the error.
+    pub fn validate_at(&self, source: &str, path: &Path) -> Result<()> {
+        for op in &self.allow {
+            if !KNOWN_OPERATIONS.contains(&op.as_str()) {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: format!(
+                        "{source}.permissions.allow contains unsupported operation '{op}'; supported operations: {}",
+                        KNOWN_OPERATIONS.join(", ")
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve permissions without merging the two configuration levels.
+///
+/// An explicit project section replaces the whole global section. Without a
+/// project section, global permissions apply; without either, execution is
+/// denied for every operation.
+pub fn resolve_permissions(
+    project: Option<&PermissionSection>,
+    global: Option<&PermissionSection>,
+) -> PermissionSection {
+    project
+        .or(global)
+        .cloned()
+        .unwrap_or_else(|| PermissionSection { allow: Vec::new() })
+}
+
+/// Resolve and validate the permission snapshot shared by execution paths.
+pub fn effective_permissions(
+    project: Option<&PermissionSection>,
+    project_path: &Path,
+    global: Option<&PermissionSection>,
+    global_path: &Path,
+) -> Result<PermissionSection> {
+    if let Some(permissions) = project {
+        permissions.validate_at("project", project_path)?;
+    }
+    if let Some(permissions) = global {
+        permissions.validate_at("global", global_path)?;
+    }
+    Ok(resolve_permissions(project, global))
+}
+
+/// Reject malformed permission lists before typed deserialization so the
+/// diagnostic identifies the configuration source and offending value.
+pub(crate) fn validate_permission_list_shape(
+    document: &toml::Table,
+    source: &str,
+    path: &Path,
+) -> Result<()> {
+    let Some(toml::Value::Table(permissions)) = document.get("permissions") else {
+        return Ok(());
+    };
+    let Some(allow) = permissions.get("allow") else {
+        return Ok(());
+    };
+    match allow {
+        toml::Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                if !matches!(value, toml::Value::String(_)) {
+                    return Err(FactoryError::InvalidConfig {
+                        path: path.display().to_string(),
+                        message: format!(
+                            "{source}.permissions.allow[{index}] must be an operation name string; found {value:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        value => {
+            return Err(FactoryError::InvalidConfig {
+                path: path.display().to_string(),
+                message: format!(
+                    "{source}.permissions.allow must be an array of operation name strings; found {value:?}"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ProjectConfig {
@@ -597,15 +684,28 @@ impl ProjectConfig {
                 }
             }
         })?;
-        let cfg: ProjectConfig = toml::from_str(&text).map_err(|e| FactoryError::InvalidConfig {
-            path: path.display().to_string(),
-            message: e.to_string(),
+        let document: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+            FactoryError::InvalidConfig {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            }
         })?;
-        cfg.validate()?;
+        validate_permission_list_shape(&document, "project", &path)?;
+        let cfg: ProjectConfig = toml::from_str(&text).map_err(|e: toml::de::Error| {
+            FactoryError::InvalidConfig {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            }
+        })?;
+        cfg.validate_at(&path)?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_at(Path::new("."))
+    }
+
+    pub fn validate_at(&self, path: &Path) -> Result<()> {
         if self.project.name.trim().is_empty() {
             return Err(FactoryError::user("project.name must not be empty"));
         }
@@ -635,19 +735,30 @@ impl ProjectConfig {
                 "validation.timeout_seconds must be greater than 0",
             ));
         }
-        for op in &self.permissions.allow {
-            if !KNOWN_OPERATIONS.contains(&op.as_str()) {
-                return Err(FactoryError::UnsupportedOperation {
-                    name: op.clone(),
-                    supported: KNOWN_OPERATIONS.iter().map(|s| s.to_string()).collect(),
-                });
-            }
+        if let Some(permissions) = &self.permissions {
+            permissions.validate_at("project", path)?;
         }
         Ok(())
     }
 
     /// Default configuration template written by `factory init`.
     pub fn template(name: &str) -> String {
+        Self::template_with_permissions(name, true)
+    }
+
+    fn template_with_permissions(name: &str, include_permissions: bool) -> String {
+        let permissions = if include_permissions {
+            r#"
+[permissions]
+# Recognised operations: file_write, git_read, git_commit, network, subprocess.
+# Operations outside this list fail execution without interactive prompting.
+# Executors never modify Git metadata or history; Code Factory owns every
+# commit regardless of this list, so git_commit grants no commit ability.
+allow = ["file_write", "network"]
+"#
+        } else {
+            ""
+        };
         format!(
             r###"# Code Factory project configuration
 # Documentation: docs/project-setup.md
@@ -713,14 +824,7 @@ resume_args = '--resume="$FACTORY_SESSION_PATH"'
 # pytest, jest, vitest, gotest.
 commands = []
 timeout_seconds = 3600
-
-[permissions]
-# Recognised operations: file_write, git_read, git_commit, network, subprocess.
-# Operations outside this list fail execution without interactive prompting.
-# Executors never modify Git metadata or history; Code Factory owns every
-# commit regardless of this list, so git_commit grants no commit ability.
-allow = ["file_write", "network"]
-
+{permissions}
 [logging]
 # Execution output format: "text" (generic stdout/stderr) or "omp-json"
 # (structured OMP JSON event stream; requires --mode=json in command).
@@ -739,16 +843,33 @@ validation = true
     /// `[executors.local]` template is written so initialization works without any
     /// global executors.
     pub fn template_for(name: &str, machine: &MachineConfig) -> String {
+        let include_permissions = machine.permissions.is_none();
         match machine.execution.default_executor.as_deref() {
             Some(alias) if machine.executors.contains_key(alias) => {
-                Self::global_template(name, alias)
+                Self::global_template(name, alias, include_permissions)
             }
-            _ => Self::template(name),
+            _ => Self::template_with_permissions(name, include_permissions),
         }
     }
 
-    fn global_template(name: &str, default_executor: &str) -> String {
+    fn global_template(
+        name: &str,
+        default_executor: &str,
+        include_permissions: bool,
+    ) -> String {
         let alias = toml_basic_string(default_executor);
+        let permissions = if include_permissions {
+            r#"
+[permissions]
+# Recognised operations: file_write, git_read, git_commit, network, subprocess.
+# Operations outside this list fail execution without interactive prompting.
+# Executors never modify Git metadata or history; Code Factory owns every
+# commit regardless of this list, so git_commit grants no commit ability.
+allow = ["file_write", "network"]
+"#
+        } else {
+            ""
+        };
         format!(
             r###"# Code Factory project configuration
 # Documentation: docs/project-setup.md
@@ -780,14 +901,7 @@ default_executor = {alias}
 # pytest, jest, vitest, gotest.
 commands = []
 timeout_seconds = 3600
-
-[permissions]
-# Recognised operations: file_write, git_read, git_commit, network, subprocess.
-# Operations outside this list fail execution without interactive prompting.
-# Executors never modify Git metadata or history; Code Factory owns every
-# commit regardless of this list, so git_commit grants no commit ability.
-allow = ["file_write", "network"]
-
+{permissions}
 [logging]
 # Execution output format: "text" (generic stdout/stderr) or "omp-json"
 # (structured OMP JSON event stream; requires --mode=json in command).
@@ -800,6 +914,7 @@ validation = true
         )
     }
 }
+
 
 fn toml_basic_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -886,7 +1001,10 @@ mod tests {
         }
         assert!(config.validation.commands.is_empty());
         assert_eq!(config.validation.timeout_seconds, 3_600);
-        assert_eq!(config.permissions.allow, vec!["file_write", "network"]);
+        assert_eq!(
+            config.permissions.as_ref().unwrap().allow,
+            vec!["file_write".to_string(), "network".to_string()]
+        );
         assert_eq!(config.logging.format, LoggingFormat::OmpJson);
         assert!(config.logging.thoughts);
         assert!(config.logging.tools);
@@ -1010,7 +1128,7 @@ commands = ["make test"]
         assert_eq!(executor.session.mode, SessionMode::Stateless);
         assert_eq!(config.validation.timeout_seconds, 3_600);
         assert_eq!(config.validation.runner, ValidationRunner::Auto);
-        assert_eq!(config.permissions.allow, vec!["file_write", "network"]);
+        assert!(config.permissions.is_none());
         assert_eq!(config.logging.format, LoggingFormat::Text);
         assert!(!config.logging.thoughts);
         assert!(config.logging.tools);
@@ -1335,5 +1453,172 @@ max_attempts = 4
         assert_eq!(resolved.executor.timeout_seconds, 120);
         assert_eq!(resolved.executor.max_attempts, 4);
         assert!(resolved.executor.session.mode == SessionMode::Stateless);
+    }
+
+    #[test]
+    fn permission_sections_preserve_omitted_empty_and_legacy_default_distinctions() {
+        let project: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "p"
+[permissions]
+allow = []
+"#,
+        )
+        .unwrap();
+        assert_eq!(project.permissions.as_ref().unwrap().allow, Vec::<String>::new());
+        let serialized = toml::to_string(&project).unwrap();
+        let reparsed: ProjectConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.permissions, project.permissions);
+
+        let legacy: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "p"
+[permissions]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.permissions.as_ref().unwrap().allow,
+            vec!["file_write".to_string(), "network".to_string()]
+        );
+        let omitted: ProjectConfig = toml::from_str(
+            r#"
+[project]
+name = "p"
+"#,
+        )
+        .unwrap();
+        assert!(omitted.permissions.is_none());
+        assert!(!toml::to_string(&omitted).unwrap().contains("[permissions]"));
+    }
+
+    #[test]
+    fn permission_precedence_covers_all_section_presence_combinations() {
+        let global = PermissionSection {
+            allow: vec!["file_write".into(), "network".into()],
+        };
+        let global_file_write = PermissionSection {
+            allow: vec!["file_write".into()],
+        };
+        let global_empty = PermissionSection { allow: Vec::new() };
+        let project = PermissionSection {
+            allow: vec!["file_write".into()],
+        };
+        let project_additional = PermissionSection {
+            allow: vec!["network".into(), "subprocess".into()],
+        };
+        let project_network = PermissionSection {
+            allow: vec!["network".into()],
+        };
+        let empty = PermissionSection { allow: Vec::new() };
+        let cases: [(
+            Option<&PermissionSection>,
+            Option<&PermissionSection>,
+            Vec<String>,
+        ); 9] = [
+            // global file_write, network | project omitted | inherit both
+            (None, Some(&global), vec!["file_write".into(), "network".into()]),
+            // global file_write, network | project file_write | replace
+            (Some(&project), Some(&global), vec!["file_write".into()]),
+            // global file_write | project network, subprocess | additional grants
+            (Some(&project_additional), Some(&global_file_write), vec!["network".into(), "subprocess".into()]),
+            // global file_write, network | project [] | deny all
+            (Some(&empty), Some(&global), Vec::new()),
+            // global [] | project network | project still replaces
+            (Some(&project_network), Some(&global_empty), vec!["network".into()]),
+            // global [] | project omitted | deny all
+            (None, Some(&global_empty), Vec::new()),
+            // global omitted | project network | project applies
+            (Some(&project_network), None, vec!["network".into()]),
+            // global omitted | project [] | deny all
+            (Some(&empty), None, Vec::new()),
+            // both omitted | deny all
+            (None, None, Vec::new()),
+        ];
+        for (project_section, global_section, expected) in cases {
+            let effective = effective_permissions(
+                project_section,
+                Path::new("project.toml"),
+                global_section,
+                Path::new("machine.toml"),
+            )
+            .unwrap();
+            assert_eq!(effective.allow, expected);
+        }
+    }
+
+    #[test]
+    fn project_loader_reports_malformed_permission_lists_with_source_and_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let path = ProjectConfig::config_path(&repo);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (text, marker) in [
+            ("[project]\nname = \"p\"\n[permissions]\nallow = \"file_write\"\n", "file_write"),
+            ("[project]\nname = \"p\"\n[permissions]\nallow = [1]\n", "allow[0]"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = ProjectConfig::load(&repo).unwrap_err().to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("project.permissions.allow"), "{error}");
+            assert!(error.contains(marker), "{error}");
+        }
+    }
+
+    #[test]
+    fn permission_validation_identifies_each_source_and_path() {
+        let invalid = PermissionSection {
+            allow: vec!["not_an_operation".into()],
+        };
+        let project_error = invalid
+            .validate_at("project", Path::new("repo/.factory/config.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(project_error.contains("project.permissions.allow"), "{project_error}");
+        assert!(project_error.contains("repo/.factory/config.toml"), "{project_error}");
+        assert!(project_error.contains("not_an_operation"), "{project_error}");
+
+        let global_error = invalid
+            .validate_at("global", Path::new("home/config.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(global_error.contains("global.permissions.allow"), "{global_error}");
+        assert!(global_error.contains("home/config.toml"), "{global_error}");
+        assert!(global_error.contains("not_an_operation"), "{global_error}");
+    }
+
+    #[test]
+    fn any_present_global_permissions_suppress_local_template_on_both_paths() {
+        for global_permissions in [
+            "[permissions]\nallow = [\"file_write\", \"network\"]\n",
+            "[permissions]\nallow = []\n",
+            "[permissions]\n",
+        ] {
+            for global_default in [false, true] {
+                let machine: MachineConfig = toml::from_str(&format!(
+                    r#"
+{global_permissions}
+{}
+"#,
+                    if global_default {
+                        "[execution]\ndefault_executor = \"shared\"\n[executors.shared]\ncommand = \"shared-agent\"\n"
+                    } else {
+                        ""
+                    }
+                ))
+                .unwrap();
+                let template = ProjectConfig::template_for("demo", &machine);
+                assert!(!template.contains("[permissions]"), "{template}");
+                let parsed: ProjectConfig = toml::from_str(&template).unwrap();
+                assert!(parsed.permissions.is_none());
+                assert_eq!(parsed.project.default_executor.as_deref(), if global_default { Some("shared") } else { Some("local") });
+            }
+        }
+
+        let absent = ProjectConfig::template_for("demo", &MachineConfig::default());
+        assert!(absent.contains("[permissions]"));
+        assert!(absent.contains("allow = [\"file_write\", \"network\"]"));
     }
 }

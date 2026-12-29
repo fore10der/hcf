@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::config::{LoggingFormat, LoggingSection, ProjectConfig, SessionMode, KNOWN_OPERATIONS};
+use crate::config::{
+    LoggingFormat, LoggingSection, PermissionSection, ProjectConfig, SessionMode,
+};
 use crate::error::{FactoryError, Result};
 use crate::log_adapters::omp::OmpAdapter;
 use crate::log_event::LogKind;
@@ -245,10 +247,52 @@ pub struct ExecutionRequest {
     /// inside it so it cannot pollute the implementation diff).
     pub spec_path: PathBuf,
     pub config: ProjectConfig,
+    effective_permission: PermissionSection,
     /// 1-based attempt number within the current attempt budget.
     pub attempt: u32,
     pub max_attempts: u32,
     pub session: SessionRequest,
+}
+
+impl ExecutionRequest {
+    /// Construct a request with one validated effective-permission snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        task_id: String,
+        worktree: PathBuf,
+        specification: String,
+        spec_path: PathBuf,
+        config: ProjectConfig,
+        project_path: &Path,
+        machine: &MachineConfig,
+        machine_path: &Path,
+        attempt: u32,
+        max_attempts: u32,
+        session: SessionRequest,
+    ) -> Result<Self> {
+        let effective_permission = crate::config::effective_permissions(
+            config.permissions.as_ref(),
+            project_path,
+            machine.permissions.as_ref(),
+            machine_path,
+        )?;
+        Ok(Self {
+            task_id,
+            worktree,
+            specification,
+            spec_path,
+            config,
+            effective_permission,
+            attempt,
+            max_attempts,
+            session,
+        })
+    }
+
+    /// Effective permissions shared by custom executors and sandbox setup.
+    pub fn effective_permission(&self) -> &PermissionSection {
+        &self.effective_permission
+    }
 }
 
 /// Replaceable executor integration (R3, A3).
@@ -354,11 +398,10 @@ impl CommandExecutor {
     /// Resolve machine-wide allowlisted secrets immediately before spawn
     /// through the configured backend (native store or process env/env file).
     /// Never consults project configuration.
-    fn resolve_secrets(&self) -> Result<secrets::ResolvedSecrets> {
-        let config = match &self.machine_config_path {
-            Some(path) => MachineConfig::load_runtime_from(path)?,
-            None => MachineConfig::load_runtime()?,
-        };
+    fn resolve_secrets(
+        &self,
+        config: &MachineConfig,
+    ) -> Result<secrets::ResolvedSecrets> {
         let names: Vec<String> = config
             .unique_names()
             .into_iter()
@@ -473,20 +516,18 @@ impl CommandExecutor {
             specification,
             spec_path,
             config,
+            effective_permission,
             attempt,
             max_attempts,
             session,
         } = req;
 
-        // Unknown operation names never reach the sandbox: fail fast.
-        for op in &config.permissions.allow {
-            if !KNOWN_OPERATIONS.contains(&op.as_str()) {
-                return Err(FactoryError::UnsupportedOperation {
-                    name: op.clone(),
-                    supported: KNOWN_OPERATIONS.iter().map(|s| s.to_string()).collect(),
-                });
-            }
-        }
+        // Secret rotation remains a separate runtime concern. Permissions are
+        // supplied by the validated request boundary shared with executors.
+        let machine_config = match &self.machine_config_path {
+            Some(path) => MachineConfig::load_runtime_from(path)?,
+            None => MachineConfig::load_runtime()?,
+        };
 
         if self.sandbox_override == Some(false) {
             return Err(FactoryError::SandboxUnavailable {
@@ -521,8 +562,12 @@ impl CommandExecutor {
         // Mandatory platform sandbox: refuse startup before any session or
         // process side effects when it cannot be constructed or enforced.
         let skip_probe = self.sandbox_override == Some(true);
-        let mut launch =
-            crate::sandbox::prepare(&config, &worktree, &effective_command, skip_probe)?;
+        let mut launch = crate::sandbox::prepare(
+            &effective_permission,
+            &worktree,
+            &effective_command,
+            skip_probe,
+        )?;
         if let Some(existing) = session.session_id.as_deref() {
             if !Path::new(existing).exists() {
                 return Err(FactoryError::Session(format!(
@@ -566,7 +611,7 @@ impl CommandExecutor {
         // backend immediately before each spawn so rotation applies to the
         // next task. Values go only into this child's environment and the
         // streaming redactor, never the worker's global environment.
-        let resolved = self.resolve_secrets()?;
+        let resolved = self.resolve_secrets(&machine_config)?;
         let allowed: BTreeSet<String> = resolved
             .values
             .iter()
@@ -853,7 +898,7 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ExecutorSection, PermissionSection, ProjectSection, SessionSection};
+    use crate::config::{ExecutorSection, ProjectSection, SessionSection};
 
     fn base_config(command: &str) -> ProjectConfig {
         ProjectConfig {
@@ -872,9 +917,9 @@ mod tests {
             }),
             executors: Default::default(),
             validation: Default::default(),
-            permissions: PermissionSection {
+            permissions: Some(PermissionSection {
                 allow: vec!["file_write".into(), "git_read".into()],
-            },
+            }),
             logging: Default::default(),
         }
     }
@@ -883,8 +928,8 @@ mod tests {
     #[test]
     fn profile_denies_unlisted() {
         let mut config = base_config("true");
-        config.permissions.allow = vec!["file_write".into()];
-        let p = sandbox_profile(&config, std::path::Path::new("/wt"));
+        config.permissions.as_mut().unwrap().allow = vec!["file_write".into()];
+        let p = sandbox_profile(config.permissions.as_ref().unwrap(), std::path::Path::new("/wt"));
         assert!(p.contains("(deny network*)"));
         assert!(p.contains("(deny process-fork)"));
         #[cfg(target_os = "macos")]
@@ -902,9 +947,9 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stderr).contains("Operation not permitted"));
         }
         assert!(!p.contains("(deny file-write*)"));
-        config.permissions.allow.push("network".into());
-        config.permissions.allow.push("subprocess".into());
-        let p = sandbox_profile(&config, std::path::Path::new("/wt"));
+        config.permissions.as_mut().unwrap().allow.push("network".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
+        let p = sandbox_profile(config.permissions.as_ref().unwrap(), std::path::Path::new("/wt"));
         assert!(!p.contains("(deny network*)"));
         assert!(!p.contains("(deny process-fork)"));
     }
@@ -1063,12 +1108,12 @@ mod tests {
         );
 
         let mut config = base_config("true");
-        config.permissions.allow = vec![
+        config.permissions.as_mut().unwrap().allow = vec![
             "file_write".into(),
             "git_read".into(),
             "subprocess".into(),
         ];
-        let profile = sandbox_profile(&config, &wt);
+        let profile = sandbox_profile(config.permissions.as_ref().unwrap(), &wt);
         let run = |script: &str| {
             Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", &profile, "/bin/sh", "-c", script])
@@ -1244,25 +1289,176 @@ mod tests {
         config: ProjectConfig,
         log: Option<Arc<LogReporter>>,
     ) -> Result<ExecutionOutcome> {
-        executor
-            .execute_logged(
-                ExecutionRequest {
-                    task_id: task_id.into(),
-                    worktree: worktree.to_path_buf(),
-                    specification: "spec".into(),
-                    spec_path: worktree.join("spec.md"),
-                    config,
-                    attempt: 1,
-                    max_attempts: 10,
-                    session: SessionRequest {
-                        mode: SessionMode::Stateless,
-                        session_dir: worktree.join("session"),
-                        session_id: None,
-                    },
-                },
-                log,
-            )
-            .await
+        let machine = MachineConfig::default();
+        let request = ExecutionRequest::new(
+            task_id.into(),
+            worktree.to_path_buf(),
+            "spec".into(),
+            worktree.join("spec.md"),
+            config,
+            &worktree.join(".factory/config.toml"),
+            &machine,
+            &worktree.join("machine-config.toml"),
+            1,
+            10,
+            SessionRequest {
+                mode: SessionMode::Stateless,
+                session_dir: worktree.join("session"),
+                session_id: None,
+            },
+        )?;
+        executor.execute_logged(request, log).await
+    }
+
+    fn request_with_permissions(
+        tmp: &Path,
+        config: ProjectConfig,
+        machine: &MachineConfig,
+    ) -> Result<ExecutionRequest> {
+        ExecutionRequest::new(
+            "TASK-PERMISSIONS".into(),
+            tmp.join("worktree"),
+            "spec".into(),
+            tmp.join("spec.md"),
+            config,
+            &tmp.join("repo/.factory/config.toml"),
+            machine,
+            &tmp.join("machine/config.toml"),
+            1,
+            1,
+            SessionRequest {
+                mode: SessionMode::Stateless,
+                session_dir: tmp.join("session"),
+                session_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn request_uses_project_replacement_or_inherited_global_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine: MachineConfig = toml::from_str(
+            "[permissions]\nallow = [\"network\", \"subprocess\"]\n",
+        )
+        .unwrap();
+        let mut config = base_config("true");
+        config.permissions = None;
+        let inherited = request_with_permissions(tmp.path(), config.clone(), &machine).unwrap();
+        assert_eq!(
+            inherited.effective_permission().allow,
+            vec!["network".to_string(), "subprocess".to_string()]
+        );
+
+        config.permissions = Some(PermissionSection {
+            allow: vec!["file_write".into()],
+        });
+        let replaced = request_with_permissions(tmp.path(), config.clone(), &machine).unwrap();
+        assert_eq!(replaced.effective_permission().allow, vec!["file_write".to_string()]);
+        assert_eq!(
+            crate::sandbox::SandboxPolicy::from_permissions(replaced.effective_permission()),
+            crate::sandbox::SandboxPolicy {
+                file_write: true,
+                network: false,
+                subprocess: false,
+            }
+        );
+
+        config.permissions = Some(PermissionSection { allow: Vec::new() });
+        let denied = request_with_permissions(tmp.path(), config, &machine).unwrap();
+        assert!(denied.effective_permission().allow.is_empty());
+        assert_eq!(
+            crate::sandbox::SandboxPolicy::from_permissions(denied.effective_permission()),
+            crate::sandbox::SandboxPolicy {
+                file_write: false,
+                network: false,
+                subprocess: false,
+            }
+        );
+    }
+
+    #[test]
+    fn request_rejects_invalid_permissions_with_source_and_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine: MachineConfig = toml::from_str(
+            "[permissions]\nallow = [\"unknown_global\"]\n",
+        )
+        .unwrap();
+        let mut config = base_config("true");
+        config.permissions = None;
+        let error = request_with_permissions(tmp.path(), config.clone(), &machine)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("global.permissions.allow"), "{error}");
+        assert!(error.contains("unknown_global"), "{error}");
+        assert!(error.contains("machine/config.toml"), "{error}");
+
+        config.permissions = Some(PermissionSection {
+            allow: vec!["unknown_project".into()],
+        });
+        let error = request_with_permissions(tmp.path(), config, &machine)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("project.permissions.allow"), "{error}");
+        assert!(error.contains("unknown_project"), "{error}");
+        assert!(error.contains("repo/.factory/config.toml"), "{error}");
+    }
+
+    #[test]
+    fn real_loaders_share_replacement_and_inherited_snapshot_with_sandbox_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let project_path = ProjectConfig::config_path(&repo);
+        std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        let machine_path = tmp.path().join("machine/config.toml");
+        std::fs::create_dir_all(machine_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &machine_path,
+            "[permissions]\nallow = [\"file_write\", \"network\"]\n",
+        )
+        .unwrap();
+        let project = r#"
+[project]
+name = "p"
+[executor]
+command = "true"
+[permissions]
+allow = ["subprocess"]
+"#;
+        std::fs::write(&project_path, project).unwrap();
+        let machine = MachineConfig::load_runtime_from(&machine_path).unwrap();
+        let config = ProjectConfig::load(&repo).unwrap();
+        let overridden = request_with_permissions(tmp.path(), config, &machine).unwrap();
+        assert_eq!(overridden.effective_permission().allow, vec!["subprocess".to_string()]);
+        assert_eq!(
+            crate::sandbox::SandboxPolicy::from_permissions(overridden.effective_permission()),
+            crate::sandbox::SandboxPolicy {
+                file_write: false,
+                network: false,
+                subprocess: true,
+            }
+        );
+
+        std::fs::write(
+            &project_path,
+            "[project]\nname = \"p\"\n[executor]\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let machine = MachineConfig::load_runtime_from(&machine_path).unwrap();
+        let config = ProjectConfig::load(&repo).unwrap();
+        assert!(config.permissions.is_none());
+        let inherited = request_with_permissions(tmp.path(), config, &machine).unwrap();
+        assert_eq!(
+            inherited.effective_permission().allow,
+            vec!["file_write".to_string(), "network".to_string()]
+        );
+        assert_eq!(
+            crate::sandbox::SandboxPolicy::from_permissions(inherited.effective_permission()),
+            crate::sandbox::SandboxPolicy {
+                file_write: true,
+                network: true,
+                subprocess: false,
+            }
+        );
     }
 
     async fn test_reporter(tmp: &Path, task_id: &str) -> (crate::storage::Store, Arc<LogReporter>) {
@@ -1535,7 +1731,7 @@ mod tests {
             .with_task_logs_dir(tmp.path().join("task-logs"))
             .with_env_provider(provider);
         let mut config = test_executor_config("env > child-env.txt");
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let outcome = execute_with(&executor, &worktree, config).await.unwrap();
         assert!(outcome.success, "output: {}", outcome.output);
         let child_env = std::fs::read_to_string(worktree.join("child-env.txt")).unwrap();
@@ -1810,7 +2006,7 @@ mod tests {
         let mut config = test_executor_config(
             "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'",
         );
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
@@ -1834,7 +2030,7 @@ mod tests {
         let mut config = test_executor_config(
             "printf 'HEAD-'; i=0; while [ $i -lt 1000 ]; do printf '0123456789'; i=$((i+1)); done; printf '%s' '-TAIL'",
         );
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
@@ -1885,7 +2081,7 @@ mod tests {
         let (log_store, reporter) = test_reporter(tmp.path(), "TASK-001").await;
         let mut config = test_executor_config("printf 'partial-before-timeout\\n'; sleep 30");
         config.executor.as_mut().unwrap().timeout_seconds = 1;
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let started = std::time::Instant::now();
         let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
@@ -1931,7 +2127,7 @@ mod tests {
         let mut config = test_executor_config(
             "printf 'before chunked-'; sleep 0.1; printf 'secret-value after'",
         );
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let outcome = execute_with_task_log(
             &executor,
             &worktree,
@@ -1977,7 +2173,7 @@ printf 'work\n' > made.txt
             "sh {}",
             shell_quote(&script.to_string_lossy())
         ));
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let outcome = execute_with_task_log(
             &isolated_executor(tmp.path()),
             &worktree,
@@ -2044,7 +2240,7 @@ printf 'work\n' > made.txt
             "sh {}",
             shell_quote(&script.to_string_lossy())
         ));
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Persistent,
             start_args: None,
@@ -2052,20 +2248,26 @@ printf 'work\n' > made.txt
         };
         let session_dir = tmp.path().join("session");
         let outcome = isolated_executor(tmp.path())
-            .execute(ExecutionRequest {
-                task_id: "TASK-P".into(),
-                worktree,
-                specification: "Implement feature X".into(),
-                spec_path: tmp.path().join("spec.md"),
-                config,
-                attempt: 1,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir: session_dir.clone(),
-                    session_id: None,
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    "TASK-P".into(),
+                    worktree,
+                    "Implement feature X".into(),
+                    tmp.path().join("spec.md"),
+                    config,
+                    &tmp.path().join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.path().join("absent-machine-config.toml"),
+                    1,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: session_dir.clone(),
+                        session_id: None,
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(outcome.success, "output: {}", outcome.output);
@@ -2098,7 +2300,7 @@ printf 'work\n' > work.txt
                 "sh {}",
                 shell_quote(&script.to_string_lossy())
             ));
-            config.permissions.allow.push("subprocess".into());
+            config.permissions.as_mut().unwrap().allow.push("subprocess".into());
             config.executor.as_mut().unwrap().session = SessionSection {
                 mode: SessionMode::Persistent,
                 start_args: Some("--start".into()),
@@ -2110,39 +2312,51 @@ printf 'work\n' > work.txt
             let executor = isolated_executor(tmp.path());
             let session_dir = tmp.path().join("session");
             let first = executor
-                .execute(ExecutionRequest {
-                    task_id: "TASK-P".into(),
-                    worktree: worktree.clone(),
-                    specification: "Implement feature X".into(),
-                    spec_path: tmp.path().join("spec.md"),
-                    config: config.clone(),
-                    attempt: 1,
-                    max_attempts: 10,
-                    session: SessionRequest {
-                        mode: SessionMode::Persistent,
-                        session_dir: session_dir.clone(),
-                        session_id: None,
-                    },
-                })
+                .execute(
+                    ExecutionRequest::new(
+                        "TASK-P".into(),
+                        worktree.clone(),
+                        "Implement feature X".into(),
+                        tmp.path().join("spec.md"),
+                        config.clone(),
+                        &tmp.path().join(".factory/config.toml"),
+                        &MachineConfig::default(),
+                        &tmp.path().join("absent-machine-config.toml"),
+                        1,
+                        10,
+                        SessionRequest {
+                            mode: SessionMode::Persistent,
+                            session_dir: session_dir.clone(),
+                            session_id: None,
+                        },
+                    )
+                    .unwrap(),
+                )
                 .await
                 .unwrap();
             assert!(first.success, "output: {}", first.output);
             let session_path = first.session_id.expect("session discovered");
             let second = executor
-                .execute(ExecutionRequest {
-                    task_id: "TASK-P".into(),
-                    worktree: worktree.clone(),
-                    specification: "Repair attempt prompt".into(),
-                    spec_path: tmp.path().join("spec.md"),
-                    config,
-                    attempt: 2,
-                    max_attempts: 10,
-                    session: SessionRequest {
-                        mode: SessionMode::Persistent,
-                        session_dir,
-                        session_id: Some(session_path),
-                    },
-                })
+                .execute(
+                    ExecutionRequest::new(
+                        "TASK-P".into(),
+                        worktree.clone(),
+                        "Repair attempt prompt".into(),
+                        tmp.path().join("spec.md"),
+                        config.clone(),
+                        &tmp.path().join(".factory/config.toml"),
+                        &MachineConfig::default(),
+                        &tmp.path().join("absent-machine-config.toml"),
+                        2,
+                        10,
+                        SessionRequest {
+                            mode: SessionMode::Persistent,
+                            session_dir,
+                            session_id: Some(session_path),
+                        },
+                    )
+                    .unwrap(),
+                )
                 .await
                 .unwrap();
             assert!(second.success, "output: {}", second.output);
@@ -2236,7 +2450,12 @@ inject = ["TYPESAFE_API_KEY"]
             let worktree = tempfile::tempdir().unwrap();
             let config = test_executor_config("true");
             assert!(matches!(
-                crate::sandbox::prepare(&config, worktree.path(), "true", false),
+                crate::sandbox::prepare(
+                    config.permissions.as_ref().unwrap(),
+                    worktree.path(),
+                    "true",
+                    false,
+                ),
                 Err(FactoryError::SandboxUnavailable { .. })
             ));
             return;
@@ -2313,7 +2532,7 @@ printf 'ok\n' > done.txt
         )
         .unwrap();
         let mut config = base_config(&format!("sh {}", shell_quote(&script.to_string_lossy())));
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         config.executor.as_mut().unwrap().session = SessionSection {
             mode: SessionMode::Persistent,
             start_args: Some(r#"--session-dir="$FACTORY_SESSION_DIR""#.into()),
@@ -2322,20 +2541,26 @@ printf 'ok\n' > done.txt
         let executor = isolated_executor(tmp.path());
         let session_dir = tmp.path().join("session");
         let initial = executor
-            .execute(ExecutionRequest {
-                task_id: "TASK-P".into(),
-                worktree: worktree.clone(),
-                specification: "Implement feature X".into(),
-                spec_path: tmp.path().join("spec.md"),
-                config: config.clone(),
-                attempt: 1,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir: session_dir.clone(),
-                    session_id: None,
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    "TASK-P".into(),
+                    worktree.clone(),
+                    "Implement feature X".into(),
+                    tmp.path().join("spec.md"),
+                    config.clone(),
+                    &tmp.path().join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.path().join("absent-machine-config.toml"),
+                    1,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: session_dir.clone(),
+                        session_id: None,
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(initial.success, "{}", initial.output);
@@ -2347,20 +2572,26 @@ printf 'ok\n' > done.txt
         assert!(first_content.contains("Code Factory Git ownership rules"));
 
         let repair = executor
-            .execute(ExecutionRequest {
-                task_id: "TASK-P".into(),
-                worktree: worktree.clone(),
-                specification: "Validation failed: expected 1 got 2".into(),
-                spec_path: tmp.path().join("spec.md"),
-                config,
-                attempt: 2,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir: session_dir.clone(),
-                    session_id: Some(session_path.clone()),
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    "TASK-P".into(),
+                    worktree.clone(),
+                    "Validation failed: expected 1 got 2".into(),
+                    tmp.path().join("spec.md"),
+                    config.clone(),
+                    &tmp.path().join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.path().join("absent-machine-config.toml"),
+                    2,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: session_dir.clone(),
+                        session_id: Some(session_path.clone()),
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(repair.success, "{}", repair.output);
@@ -2384,20 +2615,26 @@ printf 'ok\n' > done.txt
         };
         let missing = tmp.path().join("missing.session");
         let err = isolated_executor(tmp.path())
-            .execute(ExecutionRequest {
-                task_id: "TASK-P".into(),
-                worktree: worktree.clone(),
-                specification: "repair".into(),
-                spec_path: tmp.path().join("spec.md"),
-                config,
-                attempt: 2,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir: tmp.path().join("session"),
-                    session_id: Some(missing.to_string_lossy().to_string()),
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    "TASK-P".into(),
+                    worktree.clone(),
+                    "repair".into(),
+                    tmp.path().join("spec.md"),
+                    config,
+                    &tmp.path().join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.path().join("absent-machine-config.toml"),
+                    2,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: tmp.path().join("session"),
+                        session_id: Some(missing.to_string_lossy().to_string()),
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, FactoryError::Session(_)), "{err}");
@@ -2464,27 +2701,33 @@ fi
     ) {
         let mut config = resolved_template_config(config_text);
         assert!(config.executor.as_ref().unwrap().session.is_persistent());
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let worktree = tmp.join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let session_dir = tmp.join("session dir");
         let executor = isolated_executor(tmp);
 
         let initial = executor
-            .execute(ExecutionRequest {
-                task_id: format!("TASK-{tag}"),
-                worktree: worktree.clone(),
-                specification: "Implement feature X".into(),
-                spec_path: tmp.join("spec.md"),
-                config: config.clone(),
-                attempt: 1,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir: session_dir.clone(),
-                    session_id: None,
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    format!("TASK-{tag}"),
+                    worktree.clone(),
+                    "Implement feature X".into(),
+                    tmp.join("spec.md"),
+                    config.clone(),
+                    &tmp.join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.join("absent-machine-config.toml"),
+                    1,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir: session_dir.clone(),
+                        session_id: None,
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(initial.success, "output: {}", initial.output);
@@ -2497,20 +2740,26 @@ fi
         assert_eq!(Path::new(&session_path), session_dir.join("mock.session").as_path());
 
         let repair = executor
-            .execute(ExecutionRequest {
-                task_id: format!("TASK-{tag}"),
-                worktree: worktree.clone(),
-                specification: "Validation failed".into(),
-                spec_path: tmp.join("spec.md"),
-                config,
-                attempt: 2,
-                max_attempts: 10,
-                session: SessionRequest {
-                    mode: SessionMode::Persistent,
-                    session_dir,
-                    session_id: Some(session_path.clone()),
-                },
-            })
+            .execute(
+                ExecutionRequest::new(
+                    format!("TASK-{tag}"),
+                    worktree.clone(),
+                    "Validation failed".into(),
+                    tmp.join("spec.md"),
+                    config,
+                    &tmp.join(".factory/config.toml"),
+                    &MachineConfig::default(),
+                    &tmp.join("absent-machine-config.toml"),
+                    2,
+                    10,
+                    SessionRequest {
+                        mode: SessionMode::Persistent,
+                        session_dir,
+                        session_id: Some(session_path.clone()),
+                    },
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(repair.success, "output: {}", repair.output);
@@ -2565,7 +2814,7 @@ fi
             template_with_mock_command(&ProjectConfig::template("demo"), &mock);
         let mut config = resolved_template_config(&config_text);
         config.executor.as_mut().unwrap().session = SessionSection::default();
-        config.permissions.allow.push("subprocess".into());
+        config.permissions.as_mut().unwrap().allow.push("subprocess".into());
         let worktree = tmp.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
 

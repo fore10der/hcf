@@ -8,8 +8,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::config::ProjectConfig;
-
+use crate::config::PermissionSection;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -31,7 +30,7 @@ mod unsupported {
     }
 
     pub fn prepare(
-        _config: &ProjectConfig,
+        _permissions: &PermissionSection,
         _worktree: &Path,
         _command: &str,
         _skip_probe: bool,
@@ -45,7 +44,7 @@ mod unsupported {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use unsupported::{prepare, unavailable_message};
 
-/// Permission decisions derived once from the shared project configuration.
+/// Permission decisions derived once from the shared effective configuration.
 ///
 /// `git_read` and `git_commit` keep their existing semantics on both
 /// platforms: read-only Git operations are allowed and the executor can never
@@ -58,11 +57,11 @@ pub struct SandboxPolicy {
 }
 
 impl SandboxPolicy {
-    pub fn from_config(config: &ProjectConfig) -> Self {
+    pub fn from_permissions(permissions: &PermissionSection) -> Self {
         Self {
-            file_write: config.permissions.is_allowed("file_write"),
-            network: config.permissions.is_allowed("network"),
-            subprocess: config.permissions.is_allowed("subprocess"),
+            file_write: permissions.is_allowed("file_write"),
+            network: permissions.is_allowed("network"),
+            subprocess: permissions.is_allowed("subprocess"),
         }
     }
 }
@@ -396,33 +395,25 @@ mod tests {
     }
 
     #[test]
-    fn policy_derives_existing_permission_defaults() {
-        let config: ProjectConfig = toml::from_str(
-            r#"
-[project]
-name = "p"
-[executor]
-command = "true"
-[permissions]
-allow = ["file_write", "network"]
-"#,
-        )
-        .unwrap();
-        let policy = SandboxPolicy::from_config(&config);
+    fn policy_derives_effective_permissions_and_denies_absence() {
+        let permissions = PermissionSection {
+            allow: vec!["file_write".into(), "network".into()],
+        };
+        let policy = SandboxPolicy::from_permissions(&permissions);
         assert!(policy.file_write);
         assert!(policy.network);
         assert!(!policy.subprocess);
 
-        let defaults: ProjectConfig = toml::from_str(
-            r#"
-[project]
-name = "p"
-[executor]
-command = "true"
-"#,
-        )
-        .unwrap();
-        let policy = SandboxPolicy::from_config(&defaults);
-        assert_eq!(policy, SandboxPolicy { file_write: true, network: true, subprocess: false });
+        let denied = SandboxPolicy::from_permissions(&PermissionSection {
+            allow: Vec::new(),
+        });
+        assert_eq!(
+            denied,
+            SandboxPolicy {
+                file_write: false,
+                network: false,
+                subprocess: false,
+            }
+        );
     }
 }

@@ -357,7 +357,15 @@ impl Orchestrator {
                     format!("registered project '{}' no longer exists", task.project_id),
                 )
             })?;
-        let mut config = ProjectConfig::load(Path::new(&project.repo_path)).map_err(|e| {
+        let repo = Path::new(&project.repo_path);
+        let project_config_path = ProjectConfig::config_path(repo);
+        let machine_config_path = match self.store.machine_config_path() {
+            Some(path) => path.to_path_buf(),
+            None => crate::paths::machine_config_path().map_err(|e| {
+                setup(Stage::ExecutorStartup, e.to_string())
+            })?,
+        };
+        let mut config = ProjectConfig::load(repo).map_err(|e| {
             setup(
                 Stage::WorkspaceCreation,
                 format!("invalid configuration: {e}"),
@@ -436,7 +444,7 @@ impl Orchestrator {
 
         let mut ws = TaskWorkspace::new(&project.id, &task.id, &task.title)
             .map_err(|e| setup(Stage::WorkspaceCreation, e.to_string()))?;
-        let repo = Path::new(&project.repo_path);
+
 
         // Workspace recovery shared by resume, retry, and repair attempts.
         // Serialized with owner lifecycle handoffs and stale execution
@@ -1013,6 +1021,12 @@ impl Orchestrator {
             }
             let attempt = attempts_used + 1;
             let started_at = now_iso();
+            let machine = self.store.load_machine_config().map_err(|e| {
+                setup(
+                    Stage::ExecutorStartup,
+                    format!("invalid machine configuration: {e}"),
+                )
+            })?;
             let is_persistent = executor.session.is_persistent();
 
             let prompt = if attempt == 1 {
@@ -1092,20 +1106,34 @@ impl Orchestrator {
                 }
             };
 
-            let request = ExecutionRequest {
-                task_id: task.id.clone(),
-                worktree: ws.worktree.clone(),
-                specification: prompt,
-                spec_path: spec_path.clone(),
-                config: config.clone(),
+            let request = ExecutionRequest::new(
+                task.id.clone(),
+                ws.worktree.clone(),
+                prompt,
+                spec_path.clone(),
+                config.clone(),
+                &project_config_path,
+                &machine,
+                &machine_config_path,
                 attempt,
                 max_attempts,
-                session: SessionRequest {
+                SessionRequest {
                     mode: executor.session.mode,
                     session_dir: ws.session_dir(),
                     session_id: session_id.clone(),
                 },
-            };
+            )
+            .map_err(|e| {
+                let (stage, detail) = classify_executor_error(&e);
+                stage_fail_full(
+                    FailureOutcome::Error,
+                    stage,
+                    detail,
+                    &ws,
+                    latest_validation_json.clone(),
+                    latest_output_tail.clone(),
+                )
+            })?;
 
             let outcome = match self.executor.execute_logged(request, Some(reporter.clone())).await {
                 Ok(outcome) => outcome,
@@ -1953,7 +1981,9 @@ fn latest_session_backend(events: &[crate::storage::TaskEvent]) -> Option<String
 
 fn classify_executor_error(e: &FactoryError) -> (Stage, String) {
     match e {
-        FactoryError::ExecutorStartup { .. } | FactoryError::Secret(_) => {
+        FactoryError::ExecutorStartup { .. }
+        | FactoryError::Secret(_)
+        | FactoryError::InvalidConfig { .. } => {
             (Stage::ExecutorStartup, e.to_string())
         }
         FactoryError::SandboxUnavailable { .. } | FactoryError::UnsupportedOperation { .. } => {

@@ -225,14 +225,16 @@ compatible command can replace it without touching Factory.
 - `CI=1` set; it must not prompt for input. `$FACTORY_ATTEMPT` and
   `$FACTORY_MAX_ATTEMPTS` expose attempt progress.
 - Seatbelt (`/usr/bin/sandbox-exec`) on macOS and Bubblewrap + seccomp on
-  Linux enforce project permissions. Prohibited operations are
-  denied by the OS rather than hanging on a prompt; the executor may handle
-  a denial and still exit successfully. Factory does not infer runtime
-  permission violations from executor output, and permission-related text
-  remains visible in execution logs for diagnostics. When OS sandbox
-  enforcement is unavailable or fails to initialize, restricted execution
-  fails at `permission_enforcement` with a diagnostic instead of running
-  unsandboxed.
+  Linux enforce the effective permissions: an explicit project section
+  replaces global permissions, otherwise global permissions are inherited,
+  and when both sections are omitted all operations are denied.
+  Prohibited operations are denied by the OS rather than hanging on a prompt;
+  the executor may handle a denial and still exit successfully. Factory does
+  not infer runtime permission violations from executor output, and
+  permission-related text remains visible in execution logs for diagnostics.
+  When OS sandbox enforcement is unavailable or fails to initialize,
+  restricted execution fails at `permission_enforcement` with a diagnostic
+  instead of running unsandboxed.
 - Every executor prompt starts with mandatory Git ownership rules that take
   precedence over conflicting task instructions: the executor must not
   commit, push, merge, or create branches, and all implementation changes
@@ -250,9 +252,11 @@ compatible command can replace it without touching Factory.
   and verifies them after execution. Any change stops the task with
   `ERROR` at `change_verification` and Factory creates no implementation
   commit.
-- Configurable `[permissions]` defaults allow file writes and network
-  access and exclude terminal/shell subprocesses. Harness tool allowlists
-  live in `[executor] command` (the generated OMP configuration exposes
+- Custom executors and sandbox policy construction use the same validated
+  effective permission snapshot. The generated local template's
+  `file_write`/`network` default applies only when no global permission
+  section is present; harness tool allowlists live in `[executor] command`
+  (the generated OMP configuration exposes
   only `read`, `write`, `edit`, `grep`, `glob` and the approved Jevstice
   tools). OMP calls Jevstice directly through its native tool interface.
   The allowlist excludes `eval`. `--no-extensions` and `--no-lsp` disable
