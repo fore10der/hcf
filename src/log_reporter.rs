@@ -440,7 +440,9 @@ mod tests {
     use crate::storage::NewTask;
 
     async fn seed_store(tmp: &tempfile::TempDir) -> Store {
-        let store = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+        let store = Store::open(&tmp.path().join("factory.db"))
+            .await
+            .unwrap();
         store
             .register_project("p", "/tmp/repo", "p", "main")
             .await

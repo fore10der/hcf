@@ -400,6 +400,23 @@ needs to reload or persist an entry.
   `telegram-bot-token`. See
   [Telegram notifications](installation.md#telegram-notifications).
 
+### Native credential integration tests
+
+The ordinary test suite is designed to use synthetic credentials and controlled
+dependencies instead of native credentials or Telegram requests. The dedicated
+real Linux native credential integration test is explicitly opt-in:
+
+```sh
+FACTORY_REQUIRE_LINUX_INTEGRATIONS=1 cargo test --locked --test linux_credentials -- --nocapture
+```
+
+This mode uses the real native credential store, including a separate-child
+retrieval and CLI checks, and requires an unlocked Secret Service/D-Bus
+session. It fails if those prerequisites are unavailable. Without the opt-in,
+the integration test is skipped; the forced-unavailable regression checks
+remain available. The test removes its temporary credential during cleanup.
+
+
 ## Install the background service
 
 The Linux background worker is a systemd **user** service named

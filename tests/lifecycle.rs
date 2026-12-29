@@ -4,7 +4,8 @@
 //! transactional deletion performed by discard.
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use factory::secrets::{CredentialStore, SecretError};
 
 use factory::error::FactoryError;
 use factory::lifecycle;
@@ -13,6 +14,22 @@ use factory::task::{Stage, TaskState};
 
 #[path = "../src/executor_group.rs"]
 mod executor_group;
+
+struct NoCreds;
+
+impl CredentialStore for NoCreds {
+    fn set(&self, _name: &str, _value: &str) -> std::result::Result<(), SecretError> {
+        Ok(())
+    }
+
+    fn get(&self, _name: &str) -> std::result::Result<Option<String>, SecretError> {
+        Ok(None)
+    }
+
+    fn delete(&self, _name: &str) -> std::result::Result<bool, SecretError> {
+        Ok(false)
+    }
+}
 
 /// One shared FACTORY_HOME for the whole test binary: lifecycle logging
 /// and pid files resolve through `paths::factory_home()`.
@@ -45,8 +62,12 @@ async fn open_store(dir: &Path, telegram_enabled: bool) -> Store {
         ),
     )
     .unwrap();
-    let store = Store::open(&dir.join("factory.db")).await.unwrap();
-    store.with_machine_config_path(config)
+    let store = Store::open(&dir.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(config.clone())
+        .with_credentials(Arc::new(NoCreds));
+    store
 }
 
 async fn seed_task(store: &Store, project_id: &str, task_id: &str) {
@@ -99,7 +120,11 @@ async fn pause_stops_scheduling_and_resume_requeues() {
 
     // The scheduler must skip the paused task (also across a fresh store
     // handle, proving the state is durable, not in-memory).
-    let reopened = Store::open(&tmp.path().join("factory.db")).await.unwrap();
+    let reopened = Store::open(&tmp.path().join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.path().join("config.toml"))
+        .with_credentials(Arc::new(NoCreds));
     assert!(reopened.claim_next_task().await.unwrap().is_none());
 
     let record = lifecycle::resume(&store, "TASK-L1").await.unwrap();

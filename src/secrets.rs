@@ -438,8 +438,124 @@ pub trait CredentialStore: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeCredentialStore;
 
+#[cfg(any(test, feature = "factory_test_isolation"))]
+mod test_isolation {
+    use std::io::Write;
+
+    fn record(variable: &str, operation: &str, name: &str) {
+        let Some(path) = std::env::var_os(variable) else {
+            return;
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{operation} {name}");
+        }
+    }
+
+    pub fn violation(operation: &str, name: &str) {
+        record(
+            "FACTORY_TEST_CREDENTIAL_VIOLATION_LOG",
+            operation,
+            name,
+        );
+        eprintln!(
+            "FACTORY_TEST_NATIVE_CREDENTIAL_ACCESS: {operation} '{name}'; \
+             ordinary tests must use an injected credential provider"
+        );
+    }
+
+    pub fn native_attempt(operation: &str, name: &str) {
+        record(
+            "FACTORY_TEST_NATIVE_CALL_LOG",
+            operation,
+            name,
+        );
+        eprintln!(
+            "FACTORY_TEST_NATIVE_CREDENTIAL_BACKEND: {operation} '{name}'; \
+             synthetic test backend was reached"
+        );
+    }
+
+    /// Regression backstop: if the pre-construction guard is removed, this
+    /// synthetic credential records the attempt without touching an OS store.
+    #[derive(Debug)]
+    pub struct TestCredential {
+        name: String,
+    }
+
+    impl TestCredential {
+        pub fn new(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+            }
+        }
+
+        fn fail(&self, operation: &str) -> keyring::Error {
+            native_attempt(operation, &self.name);
+            keyring::Error::Invalid(
+                "synthetic-test-backend".to_string(),
+                "the test credential boundary regressed".to_string(),
+            )
+        }
+    }
+
+    impl keyring::credential::CredentialApi for TestCredential {
+        fn set_secret(&self, _secret: &[u8]) -> keyring::Result<()> {
+            Err(self.fail("set"))
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            Err(self.fail("get"))
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            Err(self.fail("delete"))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    pub fn entry(name: &str) -> keyring::Entry {
+        keyring::Entry::new_with_credential(Box::new(TestCredential::new(name)))
+    }
+}
+
 impl NativeCredentialStore {
+    #[cfg(any(test, feature = "factory_test_isolation"))]
+    pub(crate) fn guard_test_access(
+        operation: &str,
+        name: &str,
+    ) -> std::result::Result<(), SecretError> {
+        test_isolation::violation(operation, name);
+        Err(blocked_test_access(operation, name))
+    }
+
+    #[cfg(not(any(test, feature = "factory_test_isolation")))]
+    pub(crate) fn guard_test_access(
+        _operation: &str,
+        _name: &str,
+    ) -> std::result::Result<(), SecretError> {
+        Ok(())
+    }
+
     fn entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
+        #[cfg(any(test, feature = "factory_test_isolation"))]
+        {
+            return Ok(test_isolation::entry(name));
+        }
+        #[cfg(not(any(test, feature = "factory_test_isolation")))]
+        {
+            Self::production_entry(name)
+        }
+    }
+
+    #[cfg(not(any(test, feature = "factory_test_isolation")))]
+    fn production_entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
         #[cfg(target_os = "linux")]
         {
             // Use the explicit persistent kernel-keyring cache + Secret
@@ -459,6 +575,71 @@ impl NativeCredentialStore {
         {
             keyring::Entry::new(KEYRING_SERVICE, name).map_err(|e| map_error(name, e))
         }
+    }
+}
+
+/// Explicit real native integration used only by the opted-in Linux test.
+/// Ordinary test-built `NativeCredentialStore` values never select this backend.
+#[cfg(all(target_os = "linux", any(test, feature = "factory_test_isolation")))]
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxIntegrationCredentialStore;
+
+#[cfg(all(target_os = "linux", any(test, feature = "factory_test_isolation")))]
+impl LinuxIntegrationCredentialStore {
+    fn entry(name: &str) -> std::result::Result<keyring::Entry, SecretError> {
+        if !matches!(
+            std::env::var("FACTORY_REQUIRE_LINUX_INTEGRATIONS").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        ) {
+            return Err(SecretError::Failure {
+                name: name.to_string(),
+                message: "Linux credential integration is opt-in; set FACTORY_REQUIRE_LINUX_INTEGRATIONS=1".to_string(),
+            });
+        }
+        let credential = keyring::keyutils_persistent::KeyutilsPersistentCredential::new_with_target(
+            None,
+            KEYRING_SERVICE,
+            name,
+        )
+        .map_err(|e| map_error(name, e))?;
+        Ok(keyring::Entry::new_with_credential(Box::new(credential)))
+    }
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "factory_test_isolation")))]
+impl CredentialStore for LinuxIntegrationCredentialStore {
+    fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError> {
+        let entry = Self::entry(name)?;
+        entry.set_password(value).map_err(|e| map_error(name, e))
+    }
+
+    fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
+        let entry = Self::entry(name)?;
+        match entry.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(map_error(name, e)),
+        }
+    }
+
+    fn delete(&self, name: &str) -> std::result::Result<bool, SecretError> {
+        let entry = Self::entry(name)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(map_error(name, e)),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "factory_test_isolation"))]
+fn blocked_test_access(operation: &str, name: &str) -> SecretError {
+    SecretError::Failure {
+        name: name.to_string(),
+        message: format!(
+            "ordinary test native credential {operation} was blocked before OS access; inject CredentialStore"
+        ),
     }
 }
 
@@ -500,11 +681,13 @@ fn map_error(name: &str, err: keyring::Error) -> SecretError {
 
 impl CredentialStore for NativeCredentialStore {
     fn set(&self, name: &str, value: &str) -> std::result::Result<(), SecretError> {
+        Self::guard_test_access("set", name)?;
         let entry = Self::entry(name)?;
         entry.set_password(value).map_err(|e| map_error(name, e))
     }
 
     fn get(&self, name: &str) -> std::result::Result<Option<String>, SecretError> {
+        Self::guard_test_access("get", name)?;
         let entry = Self::entry(name)?;
         match entry.get_password() {
             Ok(value) => Ok(Some(value)),
@@ -514,6 +697,7 @@ impl CredentialStore for NativeCredentialStore {
     }
 
     fn delete(&self, name: &str) -> std::result::Result<bool, SecretError> {
+        Self::guard_test_access("delete", name)?;
         let entry = Self::entry(name)?;
         match entry.delete_credential() {
             Ok(()) => Ok(true),

@@ -245,6 +245,10 @@ pub enum SecretsAction {
     },
     /// List configured secret names and availability without revealing values
     List,
+    /// Explicitly exercise the real Linux store in opted-in integration tests.
+    #[cfg(all(target_os = "linux", any(test, feature = "factory_test_isolation")))]
+    #[command(hide = true)]
+    LinuxIntegrationList,
     /// Remove a secret from the OS native credential store
     Remove {
         /// Environment variable name, e.g. TYPESAFE_API_KEY
@@ -1409,10 +1413,11 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
                 return Err(env_managed_secrets_error("set", &name, &config));
             }
             secrets::validate_secret_name(&name)?;
-            let value = rpassword::prompt_password(format!("Enter value for {name}: "))
-                .map_err(|e| {
-                    FactoryError::user(format!("cannot securely prompt for secret '{name}': {e}"))
-                })?;
+            #[cfg(any(test, feature = "factory_test_isolation"))]
+            NativeCredentialStore::guard_test_access("set", &name).map_err(secret_err)?;
+            let value = rpassword::prompt_password(format!("Enter value for {name}: ")).map_err(|e| {
+                FactoryError::user(format!("cannot securely prompt for secret '{name}': {e}"))
+            })?;
             if value.is_empty() {
                 return Err(FactoryError::user("secret value must not be empty"));
             }
@@ -1420,27 +1425,19 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
             println!("secret '{name}' stored in native credential storage");
         }
         SecretsAction::List => {
-            let names = config.unique_names();
-            if names.is_empty() {
-                println!(
-                    "no secrets configured in {}",
-                    paths::machine_config_path()?.display()
-                );
-                return Ok(exit_ok());
+            cmd_secrets_list(&config, &store)?;
+        }
+        #[cfg(all(target_os = "linux", any(test, feature = "factory_test_isolation")))]
+        SecretsAction::LinuxIntegrationList => {
+            if !matches!(
+                std::env::var("FACTORY_REQUIRE_LINUX_INTEGRATIONS").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes")
+            ) {
+                return Err(FactoryError::user(
+                    "Linux credential integration is opt-in; set FACTORY_REQUIRE_LINUX_INTEGRATIONS=1",
+                ));
             }
-            println!("{:<32} {:<12} {}", "NAME", "CONFIGURED", "AVAILABILITY");
-            let mut details = Vec::new();
-            for name in names {
-                let (available, detail) =
-                    secrets::availability_for_config(&config.secrets, &store, &name, &secrets::system_env);
-                println!("{:<32} {:<12} {}", name, "configured", available.label());
-                if let Some(detail) = detail {
-                    details.push(detail);
-                }
-            }
-            for detail in details {
-                eprintln!("warning: {detail}");
-            }
+            cmd_secrets_list(&config, &secrets::LinuxIntegrationCredentialStore)?;
         }
         SecretsAction::Remove { name } => {
             if env_managed {
@@ -1456,6 +1453,39 @@ fn cmd_secrets(action: SecretsAction) -> Result<std::process::ExitCode> {
     }
     Ok(exit_ok())
 }
+
+fn cmd_secrets_list(
+    config: &MachineConfig,
+    store: &dyn CredentialStore,
+) -> Result<()> {
+    let names = config.unique_names();
+    if names.is_empty() {
+        println!(
+            "no secrets configured in {}",
+            paths::machine_config_path()?.display()
+        );
+        return Ok(());
+    }
+    println!("{:<32} {:<12} {}", "NAME", "CONFIGURED", "AVAILABILITY");
+    let mut details = Vec::new();
+    for name in names {
+        let (available, detail) = secrets::availability_for_config(
+            &config.secrets,
+            store,
+            &name,
+            &secrets::system_env,
+        );
+        println!("{:<32} {:<12} {}", name, "configured", available.label());
+        if let Some(detail) = detail {
+            details.push(detail);
+        }
+    }
+    for detail in details {
+        eprintln!("warning: {detail}");
+    }
+    Ok(())
+}
+
 
 async fn cmd_notifications(action: NotificationsAction) -> Result<std::process::ExitCode> {
     match action {

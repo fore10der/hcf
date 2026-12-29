@@ -15,6 +15,7 @@ pub struct Worker {
     /// Maximum tasks active at the same time across all projects
     /// (`[worker] max_concurrent_tasks`; 1 keeps sequential execution).
     pub max_concurrent_tasks: u32,
+    notification_dispatcher: Option<crate::notifications::Dispatcher>,
 }
 
 /// Persistent shutdown observation over a broadcast channel (R1).
@@ -76,7 +77,16 @@ impl Worker {
             orchestrator,
             poll_interval: Duration::from_secs(5),
             max_concurrent_tasks: 1,
+            notification_dispatcher: None,
         }
+    }
+
+    pub fn with_notification_dispatcher(
+        mut self,
+        dispatcher: crate::notifications::Dispatcher,
+    ) -> Self {
+        self.notification_dispatcher = Some(dispatcher);
+        self
     }
 
     /// Run until cancelled. Reconciles interrupted executions from a
@@ -84,7 +94,7 @@ impl Worker {
     /// order; each slot is held until the task's whole pipeline (executor,
     /// validation, repairs) finishes.
     pub async fn run(
-        self,
+        mut self,
         shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> anyhow::Result<()> {
         // Install the sanitized panic hook before any protected pipeline can
@@ -98,23 +108,39 @@ impl Worker {
                 t.id
             );
         }
-        let notification_config = match crate::secrets::MachineConfig::load_runtime() {
+        let mut shutdown = Shutdown::new(shutdown_rx);
+        let injected_dispatcher = self.notification_dispatcher.take();
+        let notification_config = match injected_dispatcher.as_ref() {
+            Some(dispatcher) => dispatcher.notification_config(),
+            None => store.load_machine_config(),
+        };
+        let notification_config = match notification_config {
             Ok(config) => config,
             Err(e) => {
                 tracing::warn!("cannot load notification configuration: {e}");
                 crate::secrets::MachineConfig::default()
             }
         };
-        let mut shutdown = Shutdown::new(shutdown_rx);
-        if notification_config.notifications.telegram.enabled {
+        let mut dispatcher_task = if notification_config.notifications.telegram.enabled {
             let dispatch_shutdown = shutdown.rx.resubscribe();
-            let dispatcher = crate::notifications::Dispatcher::new(store.clone());
-            tokio::spawn(async move {
-                if let Err(e) = dispatcher.run(dispatch_shutdown).await {
-                    tracing::error!("notification dispatcher stopped: {e}");
-                }
-            });
-        }
+            if let Some(dispatcher) = injected_dispatcher {
+                Some(tokio::spawn(async move {
+                    if let Err(e) = dispatcher.run(dispatch_shutdown).await {
+                        tracing::error!("notification dispatcher stopped: {e}");
+                    }
+                }))
+            } else {
+                let dispatcher = crate::notifications::Dispatcher::new(store.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = dispatcher.run(dispatch_shutdown).await {
+                        tracing::error!("notification dispatcher stopped: {e}");
+                    }
+                });
+                None
+            }
+        } else {
+            None
+        };
         let limit = self.max_concurrent_tasks.max(1) as usize;
         tracing::info!(
             "worker started (poll interval {}s, max {} concurrent task(s))",
@@ -210,6 +236,10 @@ impl Worker {
             if shutting_down {
                 if active.is_empty() {
                     tracing::info!("worker shutting down");
+                    if let Some(task) = dispatcher_task.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
                     return Ok(());
                 }
                 tracing::info!(
@@ -238,6 +268,10 @@ impl Worker {
                             }
                         }
                     }
+                }
+                if let Some(task) = dispatcher_task.take() {
+                    task.abort();
+                    let _ = task.await;
                 }
                 return Ok(());
             }
@@ -291,9 +325,7 @@ impl Worker {
                                     );
                                 }
                                 Err(finish_err) => {
-                                    tracing::error!(
-                                        "cannot record worker error for task {id}: {finish_err}"
-                                    );
+                                    tracing::error!("cannot record worker error for task {id}: {finish_err}");
                                 }
                             }
                         }
