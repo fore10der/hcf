@@ -88,8 +88,6 @@ jobs:
 
   systemd-integration:
     runs-on: ubuntu-24.04
-    env:
-      FACTORY_REQUIRE_LINUX_INTEGRATIONS: "1"
     steps:
       - uses: actions/checkout@v6
       - name: Install Linux build and runtime dependencies
@@ -164,6 +162,8 @@ jobs:
           cargo test --locked --test linux_service
           cargo test --locked --test linux_sandbox
       - name: Run native Linux credential integration
+        env:
+          FACTORY_REQUIRE_LINUX_INTEGRATIONS: "1"
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/linux-credentials.log"
@@ -171,6 +171,8 @@ jobs:
           grep -Fq 'completed native credential round trip and cleanup' "$log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
       - name: Run real systemd user service integration
+        env:
+          FACTORY_REQUIRE_LINUX_INTEGRATIONS: "1"
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/linux-systemd-real.log"

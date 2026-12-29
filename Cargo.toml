@@ -35,7 +35,11 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"] }
+[features]
+factory_test_isolation = []
+
 [dev-dependencies]
+factory = { path = ".", features = ["factory_test_isolation"] }
 tempfile = "3"
 
 [profile.release]

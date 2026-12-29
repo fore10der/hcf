@@ -805,6 +805,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "factory",
  "keyring",
  "libc",
  "reqwest",

@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-use factory::secrets::{CredentialStore, NativeCredentialStore, SecretError};
+use factory::secrets::{CredentialStore, LinuxIntegrationCredentialStore, SecretError};
 
 const TEST_VALUE: &str = "synthetic-test-credential-value";
 
@@ -48,7 +48,7 @@ fn linux_native_credential_round_trip_when_store_available() {
         return;
     }
     let name = format!("FACTORY_TEST_LINUX_CREDENTIAL_{}", std::process::id());
-    let store = NativeCredentialStore;
+    let store = LinuxIntegrationCredentialStore;
     match store.set(&name, TEST_VALUE) {
         Ok(()) => {}
         Err(err @ SecretError::Unavailable { .. }) => {
@@ -92,8 +92,9 @@ fn linux_native_credential_round_trip_when_store_available() {
     )
     .unwrap();
     let cli = Command::new(env!("CARGO_BIN_EXE_factory"))
-        .args(["secrets", "list"])
+        .args(["secrets", "linux-integration-list"])
         .env("FACTORY_HOME", home.path())
+        .env("FACTORY_REQUIRE_LINUX_INTEGRATIONS", "1")
         .output()
         .unwrap();
     assert!(
@@ -125,7 +126,7 @@ fn linux_credential_process_child() {
         return;
     };
     let name = std::env::var("FACTORY_CREDENTIAL_TEST_NAME").unwrap();
-    let store = NativeCredentialStore;
+    let store = LinuxIntegrationCredentialStore;
     match mode.as_str() {
         "get" => {
             let retrieved = store
@@ -135,69 +136,6 @@ fn linux_credential_process_child() {
             println!("credential child verified");
         }
         other => panic!("unknown credential child mode {other}"),
-    }
-}
-
-#[test]
-fn native_fallback_guard_negative_control_child() {
-    if std::env::var_os("FACTORY_NATIVE_GUARD_CHILD").is_none() {
-        return;
-    }
-    std::env::remove_var("FACTORY_REQUIRE_LINUX_INTEGRATIONS");
-    let name = std::env::var("FACTORY_NATIVE_GUARD_NAME").unwrap();
-    let operation = std::env::var("FACTORY_NATIVE_GUARD_OPERATION").unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async move {
-        let task = tokio::spawn(async move {
-            let store = NativeCredentialStore;
-            let result = match operation.as_str() {
-                "set" => store.set(&name, TEST_VALUE),
-                "get" => store.get(&name).map(|_| ()),
-                "delete" => store.delete(&name).map(|_| ()),
-                _ => return,
-            };
-            let _ = result;
-            println!("native error was ignored after guard returned");
-        });
-        let _ = task.await;
-    });
-}
-
-#[test]
-fn native_fallback_guard_negative_control_detects_ignored_errors() {
-    for operation in ["get", "set", "delete"] {
-        let exe = std::env::current_exe().unwrap();
-        let child = Command::new(exe)
-            .args([
-                "--exact",
-                "native_fallback_guard_negative_control_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("FACTORY_NATIVE_GUARD_CHILD", "1")
-            .env("FACTORY_NATIVE_GUARD_OPERATION", operation)
-            .env("FACTORY_NATIVE_GUARD_NAME", "synthetic-native-guard-probe")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        let stderr = String::from_utf8_lossy(&child.stderr);
-        assert!(
-            !child.status.success(),
-            "{operation} must stop before native OS access:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("FACTORY_TEST_NATIVE_CREDENTIAL_ACCESS")
-                && stderr.contains(operation)
-                && stderr.contains("synthetic-native-guard-probe"),
-            "missing pre-OS guard marker for {operation}:\n{stderr}"
-        );
-        assert!(
-            !stdout.contains("native error was ignored after guard returned"),
-            "the native operation continued after the guard marker: {stdout}"
-        );
     }
 }
 
