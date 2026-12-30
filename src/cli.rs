@@ -153,10 +153,34 @@ pub enum Commands {
         /// Task identifier
         task: String,
     },
-    /// Show execution history events for a task
+    /// Show execution history events, attempts and Advisor review chronology for a task
     History {
-        /// Task identifier
+        /// Task identifier, e.g. TASK-042
         task: String,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Advisor rounds, findings and unresolved blockers for a task
+    #[command(after_help = "Examples:\n  factory advisory TASK-042\n  factory advisory TASK-042 --unresolved\n  factory advisory TASK-042 --round 2\n  factory advisory TASK-042 --finding F2\n  factory advisory TASK-042 --unresolved --json\n  factory advisory TASK-042 --run 1 --finding F1")]
+    Advisory {
+        /// Task identifier, e.g. TASK-042
+        task: String,
+        /// Select a prior manual-retry Advisor run (defaults to the latest run)
+        #[arg(long)]
+        run: Option<u32>,
+        /// Restrict history to one review round
+        #[arg(long)]
+        round: Option<u32>,
+        /// Show detailed history for one stable finding ID
+        #[arg(long)]
+        finding: Option<String>,
+        /// Select remaining blockers in the current or latest run
+        #[arg(long)]
+        unresolved: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Display collected execution logs for a task
     Logs {
@@ -168,7 +192,13 @@ pub enum Commands {
         /// Restrict to one execution attempt
         #[arg(long)]
         attempt: Option<u32>,
-        /// Restrict to a category: tools, validation, messages, output, lifecycle
+        /// Restrict to one execution role: executor or advisor
+        #[arg(long)]
+        role: Option<String>,
+        /// Restrict to one Advisor review round
+        #[arg(long)]
+        round: Option<u32>,
+        /// Restrict to a category: tools, validation, messages, output, lifecycle, advisory
         #[arg(long)]
         only: Option<String>,
         /// Show only the last N matching events
@@ -299,15 +329,30 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         Commands::List { project, json } => cmd_list(project, json).await,
         Commands::Show { task, json } => cmd_show(&task, json).await,
         Commands::Remove { task } => cmd_remove(&task).await,
-        Commands::History { task } => cmd_history(&task).await,
+        Commands::History { task, json } => cmd_history(&task, json).await,
+        Commands::Advisory {
+            task,
+            run,
+            round,
+            finding,
+            unresolved,
+            json,
+        } => cmd_advisory(&task, run, round, finding, unresolved, json).await,
         Commands::Logs {
             task,
             follow,
             attempt,
+            role,
+            round,
             only,
             tail,
             json,
-        } => cmd_logs(&task, follow, attempt, only, tail, json).await,
+        } => {
+            cmd_logs(
+                &task, follow, attempt, role, round, only, tail, json,
+            )
+            .await
+        }
         Commands::LogsThoughts { task, follow } => cmd_logs_thoughts(&task, follow).await,
         Commands::Worker { poll_seconds } => cmd_worker(poll_seconds).await,
         Commands::Mcp => cmd_mcp().await,
@@ -688,6 +733,7 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
             "executor_output_tail": t.executor_output_tail,
             "advisory": &advisory,
+            "advisory_recorded": !advisor_runs.is_empty(),
             "advisor_runs": &advisor_runs,
             "attempts": attempts,
             "events": events,
@@ -783,16 +829,31 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             );
         }
     }
-    if let Some(summary) = &advisory {
-        let reviewer = summary
-            .reviewer
-            .as_deref()
-            .map(|r| format!(", reviewer {r}"))
-            .unwrap_or_default();
+    if advisor_runs.is_empty() {
+        println!("advisory:    not recorded (no Advisor review history; not an approval)");
+    } else if let Some(summary) = &advisory {
+        let reviewer = summary.reviewer.as_deref().unwrap_or("-");
+        let strict = if summary.strict { "strict" } else { "non-strict" };
+        let duration = summary
+            .duration_seconds
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "unknown".to_string());
         println!(
-            "advisory:    {} ({}/{} rounds{reviewer})",
-            summary.status, summary.used_rounds, summary.max_rounds
+            "advisory:    {} — {} (rounds {}/{}, reviewer {reviewer}, {strict}, duration {duration})",
+            summary.status,
+            advisory_outcome_label(&summary.review_outcome),
+            summary.used_rounds,
+            summary.allowed_rounds
         );
+        println!(
+            "advisory findings: {} total, {} open, {} resolved",
+            summary.finding_counts.total,
+            summary.finding_counts.open,
+            summary.finding_counts.resolved
+        );
+        if let Some(candidate) = &summary.candidate_identity {
+            println!("advisory candidate: {candidate}");
+        }
         if let Some(cause) = &summary.exhaustion_cause {
             println!("advisory exhaustion: {cause}");
         }
@@ -800,9 +861,21 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             println!("advisory error: {detail}");
         }
         if !summary.unresolved.is_empty() {
-            println!("advisory unresolved warnings:");
+            println!("advisory unresolved blockers:");
             for warning in &summary.unresolved {
-                println!("  {}: {} — {}", warning.id, warning.statement, warning.reason);
+                let location = warning
+                    .location
+                    .as_deref()
+                    .map(|location| format!(" (location: {location})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {}: {}{} [criterion: {}]",
+                    warning.id, warning.statement, location, warning.requirement
+                );
+                println!(
+                    "      open for {} round(s) since round {}; last reason: {}",
+                    warning.open_rounds, warning.discovered_round, warning.reason
+                );
             }
         }
     }
@@ -823,6 +896,8 @@ async fn cmd_logs(
     task: &str,
     follow: bool,
     attempt: Option<u32>,
+    role: Option<String>,
+    round: Option<u32>,
     only: Option<String>,
     tail: Option<usize>,
     json: bool,
@@ -832,6 +907,14 @@ async fn cmd_logs(
         .get_task(task)
         .await?
         .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
+    let role = match role.as_deref() {
+        Some(value) => Some(crate::log_event::LogRole::parse(value).ok_or_else(|| {
+            FactoryError::user(format!(
+                "unknown log role '{value}'; expected executor or advisor"
+            ))
+        })?),
+        None => None,
+    };
     let kinds = match only.as_deref() {
         Some(category) => {
             let normalized = category.trim().to_ascii_lowercase();
@@ -847,6 +930,8 @@ async fn cmd_logs(
     let query = crate::log_event::LogQuery {
         after_seq: 0,
         attempt,
+        role,
+        round,
         kinds,
         tail,
         limit: None,
@@ -876,6 +961,8 @@ async fn cmd_logs_thoughts(task: &str, follow: bool) -> Result<std::process::Exi
     let query = crate::log_event::LogQuery {
         after_seq: 0,
         attempt: None,
+        role: None,
+        round: None,
         kinds: Some(vec![crate::log_event::LogKind::AgentThinking]),
         tail: None,
         limit: None,
@@ -988,6 +1075,9 @@ fn emit_log_events(events: &[crate::log_event::LogEvent], json: bool) -> Result<
             if let Some((last, combined)) = groups.last_mut() {
                 if last.kind == event.kind
                     && last.attempt == event.attempt
+                    && last.role == event.role
+                    && last.run == event.run
+                    && last.round == event.round
                     && last.stream == event.stream
                 {
                     combined.push_str(&body);
@@ -1023,6 +1113,15 @@ fn format_log_event_body(event: &crate::log_event::LogEvent, body: &str) -> Stri
     line.push(']');
     if let Some(attempt) = event.attempt {
         line.push_str(&format!(" attempt={attempt}"));
+    }
+    if let Some(role) = event.role {
+        line.push_str(&format!(" role={}", role.as_str()));
+    }
+    if let Some(run) = event.run {
+        line.push_str(&format!(" run={run}"));
+    }
+    if let Some(round) = event.round {
+        line.push_str(&format!(" round={round}"));
     }
     if let Some(stream) = &event.stream {
         line.push_str(&format!(" stream={stream}"));
@@ -1133,6 +1232,97 @@ fn format_log_payload(
         LogKind::TaskFinished => {
             let mut parts = Vec::new();
             for key in ["outcome", "state", "failure_stage", "failure_detail"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::ReviewStarted => {
+            let mut parts = Vec::new();
+            for key in [
+                "round",
+                "mode",
+                "attempt",
+                "reviewer",
+                "candidate_identity",
+            ] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::ReviewFinished => {
+            let mut parts = Vec::new();
+            for key in [
+                "round",
+                "mode",
+                "attempt",
+                "verdict",
+                "run_status",
+                "exhaustion_cause",
+                "candidate_identity",
+            ] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::ReviewSkipped => {
+            let mut parts = Vec::new();
+            for key in ["attempt", "reason", "rounds_used", "max_rounds"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::ReviewFailed => {
+            let mut parts = Vec::new();
+            for key in ["round", "attempt", "error_kind", "detail"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::FindingCreated => {
+            let mut parts = Vec::new();
+            for key in ["round", "attempt", "id", "origin", "statement", "location"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::FindingResolved | LogKind::FindingRejected => {
+            let mut parts = Vec::new();
+            for key in ["round", "attempt", "id", "decision", "reason"] {
+                if let Some(value) = get(key) {
+                    if !value.is_null() {
+                        parts.push(format!("{key}={}", json_value(Some(value))));
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        LogKind::ReviewExhausted => {
+            let mut parts = Vec::new();
+            for key in ["round", "exhaustion_cause", "strict", "unresolved"] {
                 if let Some(value) = get(key) {
                     if !value.is_null() {
                         parts.push(format!("{key}={}", json_value(Some(value))));
@@ -1252,12 +1442,39 @@ fn confirm_discard(t: &crate::storage::TaskRecord) -> Result<bool> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
-async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
+async fn cmd_history(task: &str, json: bool) -> Result<std::process::ExitCode> {
     let store = open_store().await?;
     if store.get_task(task).await?.is_none() {
         return Err(FactoryError::UnknownTask(task.to_string()));
     }
     let events = store.task_events(task).await?;
+    let attempts = store.task_attempts(task).await?;
+    let runs = store.advisor_runs(task).await?;
+    let mut reports = Vec::new();
+    for run in &runs {
+        reports.push(
+            crate::advisory::build_report(
+                &store,
+                task,
+                &crate::advisory::AdvisoryFilter {
+                    run: Some(run.run_number),
+                    ..Default::default()
+                },
+            )
+            .await?,
+        );
+    }
+    if json {
+        let v = serde_json::json!({
+            "task_id": task,
+            "events": events,
+            "attempts": attempts,
+            "advisory_recorded": !reports.is_empty(),
+            "advisor_runs": reports,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        return Ok(exit_ok());
+    }
     println!("{:<22} {:<24} DETAIL", "TIME", "EVENT");
     for e in &events {
         println!(
@@ -1267,7 +1484,6 @@ async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
             e.detail.clone().unwrap_or_default()
         );
     }
-    let attempts = store.task_attempts(task).await?;
     if !attempts.is_empty() {
         println!();
         println!(
@@ -1287,7 +1503,297 @@ async fn cmd_history(task: &str) -> Result<std::process::ExitCode> {
             );
         }
     }
+    println!();
+    if reports.is_empty() {
+        println!("advisory review history: not recorded (legacy or pre-Advisor task; not an approval)");
+        return Ok(exit_ok());
+    }
+    for report in &reports {
+        print_advisory_run_header(report);
+        for round in &report.rounds {
+            print_advisory_round(round);
+        }
+    }
     Ok(exit_ok())
+}
+
+async fn cmd_advisory(
+    task: &str,
+    run: Option<u32>,
+    round: Option<u32>,
+    finding: Option<String>,
+    unresolved: bool,
+    json: bool,
+) -> Result<std::process::ExitCode> {
+    let store = open_store().await?;
+    if store.get_task(task).await?.is_none() {
+        return Err(FactoryError::UnknownTask(task.to_string()));
+    }
+    let filter = crate::advisory::AdvisoryFilter {
+        run,
+        round,
+        finding: finding.clone(),
+        unresolved,
+    };
+    let report = crate::advisory::build_report(&store, task, &filter).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return Ok(exit_ok());
+    }
+    if !report.recorded {
+        println!(
+            "{}: {}",
+            task,
+            report
+                .note
+                .as_deref()
+                .unwrap_or("no Advisor review records; this is not an approval")
+        );
+        return Ok(exit_ok());
+    }
+    print_advisory_run_header(&report);
+    for round in &report.rounds {
+        print_advisory_round(round);
+    }
+    if report.findings.is_empty() {
+        if let Some(note) = &report.note {
+            println!("{note}");
+        }
+        return Ok(exit_ok());
+    }
+    if unresolved || finding.is_some() {
+        for view in &report.findings {
+            print_advisory_finding_detail(view);
+        }
+    } else {
+        println!("findings:");
+        for view in &report.findings {
+            let location = view
+                .location
+                .as_deref()
+                .map(|location| format!(" location={location}"))
+                .unwrap_or_default();
+            println!(
+                "  {} [{}] origin={} discovered=round {}/attempt {} open_rounds={}{}",
+                view.id,
+                view.status,
+                view.origin,
+                view.discovered_round,
+                view.discovered_attempt,
+                view.open_rounds,
+                location
+            );
+            println!("    statement: {}", view.statement);
+            if let Some(last) = view.evaluations.last() {
+                println!("    last decision: {} — {}", last.decision, last.reason);
+            }
+        }
+    }
+    Ok(exit_ok())
+}
+
+fn advisory_outcome_label(outcome: &str) -> &'static str {
+    match outcome {
+        "approved" => "approved",
+        "advisory_warnings" => "completed with advisory warnings",
+        "strict_exhaustion" => "strict exhaustion",
+        "execution_failure" => "execution failure",
+        "skipped" => "skipped review",
+        "interrupted" => "interrupted",
+        "in_progress" => "in progress",
+        _ => "unknown",
+    }
+}
+
+fn print_advisory_run_header(report: &crate::advisory::AdvisoryReport) {
+    if let Some(summary) = &report.run {
+        let duration = summary
+            .duration_seconds
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "unknown".to_string());
+        println!(
+            "advisor run {} ({}) — {} [{}] strict={} reviewer={} rounds={}/{} duration={}",
+            summary.run_number,
+            summary.run_uid,
+            summary.status,
+            advisory_outcome_label(&summary.review_outcome),
+            summary.strict,
+            summary.reviewer.as_deref().unwrap_or("-"),
+            summary.used_rounds,
+            summary.allowed_rounds,
+            duration
+        );
+        if let Some(candidate) = &summary.candidate_identity {
+            println!("  candidate: {candidate}");
+        }
+        if let Some(cause) = &summary.exhaustion_cause {
+            println!("  exhaustion_cause: {cause}");
+        }
+        if let Some(detail) = &summary.error_detail {
+            println!("  error: {detail}");
+        }
+    } else {
+        println!("advisor run requested for {} (no summary recorded)", report.task_id);
+    }
+}
+
+fn print_advisory_round(round: &crate::advisory::AdvisorRoundView) {
+    let duration = round
+        .duration_seconds
+        .map(|seconds| format!("{seconds}s"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let decision = if round.valid {
+        format!(
+            "verdict={}",
+            round.verdict.as_deref().unwrap_or("unknown")
+        )
+    } else if round.status == "error" {
+        format!(
+            "ERROR invalid/failed invocation ({})",
+            round.error_kind.as_deref().unwrap_or("error")
+        )
+    } else {
+        format!("STATUS {} (no valid decision)", round.status.to_uppercase())
+    };
+    println!(
+        "  round {} invocation {} at {}: mode={} attempt={} {} duration={} status={} candidate={}",
+        round.round_number,
+        round.invocation,
+        round.started_at,
+        round.mode,
+        round.attempt_number,
+        decision,
+        duration,
+        round.status,
+        round.candidate_identity
+    );
+    if let Some(detail) = &round.error_detail {
+        println!("    error_detail: {detail}");
+    }
+    if let Some(validation) = &round.validation_outcome {
+        println!("    validation: {validation}");
+    }
+    if let Some(context) = &round.context {
+        if let Some(summary) = context.get("repair_summary").and_then(|v| v.as_str()) {
+            if !summary.trim().is_empty() {
+                println!("    repair_summary: {}", summary.trim());
+            }
+        }
+        if let Some(open_ids) = context.get("open_ids").and_then(|v| v.as_array()) {
+            let ids = open_ids
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !ids.is_empty() {
+                println!("    open_ids: {ids}");
+            }
+        }
+    }
+    for transition in &round.transitions {
+        match transition.action.as_str() {
+            "created" => {
+                println!(
+                    "    + {} created: {}",
+                    transition.id,
+                    transition.statement.as_deref().unwrap_or("")
+                );
+            }
+            other => {
+                println!(
+                    "    {} {}: {}",
+                    other,
+                    transition.id,
+                    transition.reason.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+}
+
+fn print_advisory_finding_detail(view: &crate::advisory::AdvisorFindingView) {
+    println!(
+        "finding {} [{}] run={} origin={} discovered=round {}/attempt {} open_rounds={}",
+        view.id,
+        view.status,
+        view.run_number,
+        view.origin,
+        view.discovered_round,
+        view.discovered_attempt,
+        view.open_rounds
+    );
+    println!("  statement: {}", view.statement);
+    println!("  criterion: {}", view.requirement);
+    if let Some(location) = &view.location {
+        println!("  location: {location}");
+    }
+    println!("  expected: {}", view.expected);
+    println!("  evidence: {}", view.evidence);
+    println!("  consequence: {}", view.consequence);
+    if let Some(basis) = &view.basis {
+        println!("  basis: {basis}");
+    }
+    if let Some(causal) = &view.causal_evidence {
+        println!("  causal_evidence: {causal}");
+    }
+    if let Some(candidate) = &view.candidate_identity {
+        println!("  candidate_identity: {candidate}");
+    }
+    if let Some(candidate) = &view.first_candidate_identity {
+        if view.candidate_identity.as_deref() != Some(candidate.as_str()) {
+            println!("  first_candidate: {candidate}");
+        }
+    }
+    if view.evaluations.is_empty() {
+        println!("  evaluations: (none recorded)");
+    } else {
+        println!("  evaluations:");
+        for evaluation in &view.evaluations {
+            println!(
+                "    round {} (review {} attempt {} mode {} candidate {}): {} — {}",
+                evaluation.round_number,
+                evaluation.review_id,
+                evaluation.attempt_number,
+                evaluation.mode,
+                evaluation.candidate_identity,
+                evaluation.decision,
+                evaluation.reason
+            );
+            if let Some(validation) = &evaluation.validation_outcome {
+                println!("      validation: {validation}");
+            }
+        }
+    }
+    if view.repairs.is_empty() {
+        println!("  repair instructions: (none recorded)");
+    } else {
+        println!("  repairs:");
+        for repair in &view.repairs {
+            println!(
+                "    from round {} to attempt {} (recorded {}):",
+                repair.round_number, repair.attempt_number, repair.created_at
+            );
+            for line in repair.instructions.lines() {
+                if !line.trim().is_empty() {
+                    println!("      {line}");
+                }
+            }
+            match &repair.execution {
+                Some(execution) => {
+                    println!(
+                        "      execution: outcome={} validation={} finished={}",
+                        execution.attempt_outcome.as_deref().unwrap_or("-"),
+                        execution.validation_verdict.as_deref().unwrap_or("-"),
+                        execution.finished_at
+                    );
+                    if let Some(error) = &execution.error_detail {
+                        println!("      error: {error}");
+                    }
+                }
+                None => println!("      execution: not recorded (no attempt summary)"),
+            }
+        }
+    }
 }
 
 async fn cmd_worker(poll_seconds: u64) -> Result<std::process::ExitCode> {

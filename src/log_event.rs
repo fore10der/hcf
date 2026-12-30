@@ -22,6 +22,42 @@ pub enum LogKind {
     ValidationFinished,
     AttemptFinished,
     TaskFinished,
+    ReviewStarted,
+    ReviewFinished,
+    ReviewSkipped,
+    ReviewFailed,
+    FindingCreated,
+    FindingResolved,
+    FindingRejected,
+    ReviewExhausted,
+}
+
+/// The execution role that produced one log event. Historical rows without
+/// recorded role stay `None` instead of being attributed by guesswork.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LogRole {
+    Executor,
+    Advisor,
+}
+
+impl LogRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogRole::Executor => "executor",
+            LogRole::Advisor => "advisor",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "executor" => Some(LogRole::Executor),
+            "advisor" => Some(LogRole::Advisor),
+            _ => None,
+        }
+    }
 }
 
 impl LogKind {
@@ -38,6 +74,14 @@ impl LogKind {
         LogKind::ValidationFinished,
         LogKind::AttemptFinished,
         LogKind::TaskFinished,
+        LogKind::ReviewStarted,
+        LogKind::ReviewFinished,
+        LogKind::ReviewSkipped,
+        LogKind::ReviewFailed,
+        LogKind::FindingCreated,
+        LogKind::FindingResolved,
+        LogKind::FindingRejected,
+        LogKind::ReviewExhausted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -54,6 +98,14 @@ impl LogKind {
             LogKind::ValidationFinished => "validation_finished",
             LogKind::AttemptFinished => "attempt_finished",
             LogKind::TaskFinished => "task_finished",
+            LogKind::ReviewStarted => "review_started",
+            LogKind::ReviewFinished => "review_finished",
+            LogKind::ReviewSkipped => "review_skipped",
+            LogKind::ReviewFailed => "review_failed",
+            LogKind::FindingCreated => "finding_created",
+            LogKind::FindingResolved => "finding_resolved",
+            LogKind::FindingRejected => "finding_rejected",
+            LogKind::ReviewExhausted => "review_exhausted",
         }
     }
 
@@ -69,6 +121,20 @@ impl LogKind {
             .filter(|kind| !matches!(kind, LogKind::AgentThinking))
             .collect()
     }
+
+    /// Structured review lifecycle and finding transition events.
+    pub fn advisory_kinds() -> Vec<LogKind> {
+        vec![
+            LogKind::ReviewStarted,
+            LogKind::ReviewFinished,
+            LogKind::ReviewSkipped,
+            LogKind::ReviewFailed,
+            LogKind::FindingCreated,
+            LogKind::FindingResolved,
+            LogKind::FindingRejected,
+            LogKind::ReviewExhausted,
+        ]
+    }
 }
 
 /// One persisted task-log event.
@@ -79,6 +145,15 @@ pub struct LogEvent {
     pub seq: i64,
     /// Execution attempt associated with the event when applicable.
     pub attempt: Option<u32>,
+    /// Producing role (executor or advisor) when recorded.
+    #[serde(default)]
+    pub role: Option<LogRole>,
+    /// Advisor run number associated with the event when applicable.
+    #[serde(default)]
+    pub run: Option<u32>,
+    /// Advisor review round associated with the event when applicable.
+    #[serde(default)]
+    pub round: Option<u32>,
     /// RFC 3339 timestamp with milliseconds; `None` for migrated legacy text.
     pub timestamp: Option<String>,
     pub kind: LogKind,
@@ -95,6 +170,10 @@ pub struct LogQuery {
     /// Return only events with `seq > after_seq`.
     pub after_seq: i64,
     pub attempt: Option<u32>,
+    /// Restrict to events recorded with this execution role.
+    pub role: Option<LogRole>,
+    /// Restrict to events associated with this Advisor review round.
+    pub round: Option<u32>,
     /// Restrict to these kinds. `None` means all kinds.
     pub kinds: Option<Vec<LogKind>>,
     /// Return only the last N matching events (ordered chronologically).
@@ -137,9 +216,10 @@ pub fn kinds_for_category(
             LogKind::TaskFinished,
         ],
         "thinking" | "thoughts" => vec![LogKind::AgentThinking],
+        "advisory" | "review" | "reviews" => LogKind::advisory_kinds(),
         other => {
             return Err(FactoryError::user(format!(
-                "unknown log category '{other}'; expected tools, validation, messages, output, lifecycle, thinking, or all"
+                "unknown log category '{other}'; expected tools, validation, messages, output, lifecycle, advisory, thinking, or all"
             )))
         }
     };

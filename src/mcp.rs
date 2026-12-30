@@ -13,11 +13,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::advisory::{AdvisoryFilter, AdvisoryReport};
 use crate::config::ExecutorCatalog;
 use crate::error::FactoryError;
-use crate::log_event::{kinds_for_category, LogEvent, LogQuery};
+use crate::log_event::{kinds_for_category, LogEvent, LogQuery, LogRole};
 use crate::projects::Projects;
-use crate::storage::{display_state, Store, TaskRecord};
+use crate::storage::{display_state, AdvisorSummary, Store, TaskRecord};
 
 /// Local MCP server over stdio (R10). The discussion client manages this
 /// process; there is no HTTP endpoint.
@@ -112,7 +113,13 @@ pub struct TaskLogsArgs {
     /// Restrict to one execution attempt
     #[serde(default)]
     pub attempt: Option<u32>,
-    /// Category filter: all, tools, validation, messages, output, lifecycle, thinking
+    /// Restrict to one execution role: executor or advisor
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Restrict to one Advisor review round
+    #[serde(default)]
+    pub round: Option<u32>,
+    /// Category filter: all, tools, validation, messages, output, lifecycle, advisory, thinking
     #[serde(default)]
     pub category: Option<String>,
     /// Maximum events to return (default 200, capped at 1000)
@@ -122,6 +129,24 @@ pub struct TaskLogsArgs {
     /// set false to exclude them, or use category "thinking" alone)
     #[serde(default = "default_include_thinking")]
     pub include_thinking: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskAdvisoryArgs {
+    /// Task identifier, e.g. "TASK-042"
+    pub task_id: String,
+    /// Select a prior manual-retry Advisor run (defaults to the latest run)
+    #[serde(default)]
+    pub run: Option<u32>,
+    /// Restrict to one review round
+    #[serde(default)]
+    pub round: Option<u32>,
+    /// Restrict to one stable finding ID within the selected run
+    #[serde(default)]
+    pub finding: Option<String>,
+    /// Select remaining open blockers in the selected run
+    #[serde(default)]
+    pub unresolved: bool,
 }
 
 fn default_include_thinking() -> bool {
@@ -218,6 +243,12 @@ pub struct TaskDetail {
     pub follow_ups: Vec<String>,
     pub attempts: Vec<crate::storage::TaskAttempt>,
     pub events: Vec<crate::storage::TaskEvent>,
+    /// Latest Advisor run summary (never fabricated for legacy tasks).
+    pub advisory: Option<AdvisorSummary>,
+    /// Every retained Advisor run for the task's retry history.
+    pub advisor_runs: Vec<AdvisorSummary>,
+    /// False only when no Advisor record exists (legacy/pre-Advisor task).
+    pub advisory_recorded: bool,
 }
 
 fn to_error(e: FactoryError) -> ErrorData {
@@ -284,6 +315,7 @@ fn detail(
     t: TaskRecord,
     events: Vec<crate::storage::TaskEvent>,
     attempts: Vec<crate::storage::TaskAttempt>,
+    advisor_runs: Vec<AdvisorSummary>,
 ) -> TaskDetail {
     let state = display_state(&t);
     let report = t
@@ -331,6 +363,9 @@ fn detail(
         follow_ups,
         attempts,
         events,
+        advisory: advisor_runs.last().cloned(),
+        advisory_recorded: !advisor_runs.is_empty(),
+        advisor_runs,
     }
 }
 
@@ -491,10 +526,47 @@ impl FactoryServer {
             .task_attempts(&args.task_id)
             .await
             .map_err(to_error)?;
-        Ok(Json(detail(task, events, attempts)))
+        let advisor_runs = self
+            .store
+            .advisor_summaries(&args.task_id)
+            .await
+            .map_err(to_error)?;
+        Ok(Json(detail(task, events, attempts, advisor_runs)))
     }
 
-    #[tool(description = "Retrieve structured task execution logs with sequence-based pagination, attempt/category filters, and explicit thinking access")]
+    #[tool(description = "Inspect Advisor review summaries, ordered round history and detailed finding history (original statement, evidence, decisions with reasons, repair instructions and execution summaries, validation outcomes and candidate identity) from persisted records. Supports selecting a prior manual-retry run, a round, a finding ID, or only unresolved blockers. Missing explicit selectors return an error and are never reported as approval")]
+    async fn get_task_advisory(
+        &self,
+        Parameters(args): Parameters<TaskAdvisoryArgs>,
+    ) -> Result<Json<AdvisoryReport>, ErrorData> {
+        let task = self
+            .store
+            .get_task(&args.task_id)
+            .await
+            .map_err(to_error)?
+            .ok_or_else(|| {
+                ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    format!(
+                        "unknown task '{}'; inspect `list_tasks` for valid identifiers",
+                        args.task_id
+                    ),
+                    None,
+                )
+            })?;
+        let filter = AdvisoryFilter {
+            run: args.run,
+            round: args.round,
+            finding: args.finding,
+            unresolved: args.unresolved,
+        };
+        let report = crate::advisory::build_report(&self.store, &task.id, &filter)
+            .await
+            .map_err(to_error)?;
+        Ok(Json(report))
+    }
+
+    #[tool(description = "Retrieve structured task execution logs with sequence-based pagination, attempt/role/round/category filters, and explicit thinking access. Each event identifies its recorded role (executor or advisor), attempt, run and review round where applicable; historical rows without role evidence remain null")]
     async fn get_task_logs(
         &self,
         Parameters(args): Parameters<TaskLogsArgs>,
@@ -514,6 +586,14 @@ impl FactoryServer {
                     None,
                 )
             })?;
+        let role = match args.role.as_deref() {
+            Some(value) => Some(LogRole::parse(value).ok_or_else(|| {
+                to_error(FactoryError::user(format!(
+                    "unknown log role '{value}'; expected executor or advisor"
+                )))
+            })?),
+            None => None,
+        };
         let category = args.category.as_deref().unwrap_or("all");
         let kinds = kinds_for_category(category, args.include_thinking).map_err(to_error)?;
         let limit = args.limit.unwrap_or(200).clamp(1, 1000) as usize;
@@ -521,6 +601,8 @@ impl FactoryServer {
         let query = LogQuery {
             after_seq,
             attempt: args.attempt,
+            role,
+            round: args.round,
             kinds,
             tail: None,
             limit: Some(limit + 1),

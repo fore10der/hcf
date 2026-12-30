@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{FactoryError, Result};
-use crate::log_event::{LogEvent, LogKind};
+use crate::log_event::{LogEvent, LogKind, LogRole};
 use crate::storage::{now_iso_millis, Store};
 use crate::task_log::{redact_text, StreamRedactor};
 
@@ -23,27 +23,55 @@ const BATCH_MAX_EVENTS: usize = 100;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const PERSIST_RETRIES: usize = 5;
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LogContext {
+    role: Option<LogRole>,
+    run: Option<u32>,
+    round: Option<u32>,
+    attempt: Option<u32>,
+}
+
 enum ReporterMessage {
     Stream {
         kind: LogKind,
         stream: Option<String>,
         bytes: Vec<u8>,
+        context: LogContext,
     },
     Event {
         kind: LogKind,
         stream: Option<String>,
         payload: Value,
+        context: LogContext,
     },
     FinishStream {
         kind: LogKind,
         stream: Option<String>,
+        context: LogContext,
     },
     Flush {
         ack: oneshot::Sender<Result<()>>,
     },
     Finish {
         ack: oneshot::Sender<Result<()>>,
+        context: LogContext,
     },
+}
+
+/// Restores the previous log scope when dropped.
+pub struct LogScopeGuard<'a> {
+    context: &'a Mutex<LogContext>,
+    previous: LogContext,
+}
+
+impl Drop for LogScopeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.context.lock() {
+            guard.role = self.previous.role;
+            guard.run = self.previous.run;
+            guard.round = self.previous.round;
+        }
+    }
 }
 
 /// Shared producer handle for one task's structured log stream.
@@ -52,6 +80,7 @@ pub struct LogReporter {
     tx: mpsc::Sender<ReporterMessage>,
     secrets: Arc<RwLock<Vec<String>>>,
     attempt: Arc<AtomicU32>,
+    context: Arc<Mutex<LogContext>>,
     error: Arc<Mutex<Option<String>>>,
     join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -82,6 +111,7 @@ impl LogReporter {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let secrets = Arc::new(RwLock::new(Vec::new()));
         let attempt = Arc::new(AtomicU32::new(0));
+        let context = Arc::new(Mutex::new(LogContext::default()));
         let error = Arc::new(Mutex::new(None));
         let consumer = Consumer {
             store,
@@ -90,7 +120,6 @@ impl LogReporter {
             batch: Vec::new(),
             redactors: HashMap::new(),
             secrets: secrets.clone(),
-            attempt: attempt.clone(),
             error: error.clone(),
             claim_generation,
         };
@@ -100,6 +129,7 @@ impl LogReporter {
             tx,
             secrets,
             attempt,
+            context,
             error,
             join: Mutex::new(Some(handle)),
         }))
@@ -120,6 +150,44 @@ impl LogReporter {
     /// Associate subsequent events with an execution attempt.
     pub fn set_attempt(&self, attempt: u32) {
         self.attempt.store(attempt, Ordering::SeqCst);
+        if let Ok(mut guard) = self.context.lock() {
+            guard.attempt = (attempt > 0).then_some(attempt);
+        }
+    }
+
+    fn current_context(&self) -> LogContext {
+        self.context
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default()
+    }
+
+    /// Set the role/run/round scope applied to subsequently enqueued events.
+    pub fn set_scope(&self, role: Option<LogRole>, run: Option<u32>, round: Option<u32>) {
+        if let Ok(mut guard) = self.context.lock() {
+            let attempt = guard.attempt;
+            *guard = LogContext {
+                role,
+                run,
+                round,
+                attempt,
+            };
+        }
+    }
+
+    /// Apply a temporary log scope, restoring the previous scope on drop.
+    pub fn enter_scope(
+        &self,
+        role: Option<LogRole>,
+        run: Option<u32>,
+        round: Option<u32>,
+    ) -> LogScopeGuard<'_> {
+        let previous = self.current_context();
+        self.set_scope(role, run, round);
+        LogScopeGuard {
+            context: self.context.as_ref(),
+            previous,
+        }
     }
 
     pub(crate) fn secret_values(&self) -> Vec<String> {
@@ -155,6 +223,32 @@ impl LogReporter {
             kind,
             stream: stream.map(str::to_string),
             payload,
+            context: self.current_context(),
+        })
+        .await
+    }
+
+    /// Enqueue a structured event with an explicit role/run/round scope
+    /// without changing the reporter's current scope.
+    pub async fn emit_scoped(
+        &self,
+        kind: LogKind,
+        stream: Option<&str>,
+        payload: Value,
+        role: Option<LogRole>,
+        run: Option<u32>,
+        round: Option<u32>,
+    ) -> Result<()> {
+        self.send(ReporterMessage::Event {
+            kind,
+            stream: stream.map(str::to_string),
+            payload,
+            context: LogContext {
+                role,
+                run,
+                round,
+                attempt: self.current_context().attempt,
+            },
         })
         .await
     }
@@ -168,6 +262,7 @@ impl LogReporter {
             kind,
             stream: stream.map(str::to_string),
             bytes: bytes.to_vec(),
+            context: self.current_context(),
         })
         .await
     }
@@ -177,6 +272,7 @@ impl LogReporter {
         self.send(ReporterMessage::FinishStream {
             kind,
             stream: stream.map(str::to_string),
+            context: self.current_context(),
         })
         .await
     }
@@ -200,7 +296,11 @@ impl LogReporter {
             return self.recorded_error();
         };
         let (ack_tx, ack_rx) = oneshot::channel();
-        if let Err(e) = self.send(ReporterMessage::Finish { ack: ack_tx }).await {
+        let message = ReporterMessage::Finish {
+            ack: ack_tx,
+            context: self.current_context(),
+        };
+        if let Err(e) = self.send(message).await {
             let _ = handle.await;
             return Err(e);
         }
@@ -239,7 +339,6 @@ struct Consumer {
     batch: Vec<LogEvent>,
     redactors: HashMap<(LogKind, String), StreamRedactor>,
     secrets: Arc<RwLock<Vec<String>>>,
-    attempt: Arc<AtomicU32>,
     error: Arc<Mutex<Option<String>>>,
     claim_generation: Option<i64>,
 }
@@ -257,22 +356,22 @@ impl Consumer {
                         return;
                     };
                     match message {
-                        ReporterMessage::Stream { kind, stream, bytes } => {
-                            self.push_stream(kind, stream, &bytes);
+                        ReporterMessage::Stream { kind, stream, bytes, context } => {
+                            self.push_stream(kind, stream, &bytes, context);
                         }
-                        ReporterMessage::Event { kind, stream, payload } => {
+                        ReporterMessage::Event { kind, stream, payload, context } => {
                             let payload = self.redact_value(&payload);
-                            self.push_event(kind, stream, payload);
+                            self.push_event(kind, stream, payload, context);
                         }
-                        ReporterMessage::FinishStream { kind, stream } => {
-                            self.finish_stream(kind, stream.as_deref());
+                        ReporterMessage::FinishStream { kind, stream, context } => {
+                            self.finish_stream(kind, stream.as_deref(), context);
                         }
                         ReporterMessage::Flush { ack } => {
                             let result = self.flush_batch().await;
                             let _ = ack.send(result);
                         }
-                        ReporterMessage::Finish { ack } => {
-                            self.finish_all_streams();
+                        ReporterMessage::Finish { ack, context } => {
+                            self.finish_all_streams(context);
                             let result = self.flush_batch().await;
                             let _ = ack.send(result);
                             return;
@@ -296,12 +395,21 @@ impl Consumer {
             .unwrap_or_default()
     }
 
-    fn push_event(&mut self, kind: LogKind, stream: Option<String>, payload: Value) {
-        let attempt = self.attempt.load(Ordering::SeqCst);
+    fn push_event(
+        &mut self,
+        kind: LogKind,
+        stream: Option<String>,
+        payload: Value,
+        context: LogContext,
+    ) {
+        let attempt = context.attempt;
         let event = LogEvent {
             task_id: self.task_id.clone(),
             seq: self.next_seq,
-            attempt: (attempt > 0).then_some(attempt),
+            attempt,
+            role: context.role,
+            run: context.run,
+            round: context.round,
             timestamp: Some(now_iso_millis()),
             kind,
             stream,
@@ -311,7 +419,13 @@ impl Consumer {
         self.batch.push(event);
     }
 
-    fn push_stream(&mut self, kind: LogKind, stream: Option<String>, bytes: &[u8]) {
+    fn push_stream(
+        &mut self,
+        kind: LogKind,
+        stream: Option<String>,
+        bytes: &[u8],
+        context: LogContext,
+    ) {
         let key = (kind, stream.clone().unwrap_or_default());
         if !self.redactors.contains_key(&key) {
             let secrets = self.secret_values();
@@ -324,11 +438,16 @@ impl Consumer {
         };
         if !redacted.is_empty() {
             let text = String::from_utf8_lossy(&redacted).into_owned();
-            self.push_event(kind, stream, serde_json::json!({ "text": text }));
+            self.push_event(
+                kind,
+                stream,
+                serde_json::json!({ "text": text }),
+                context,
+            );
         }
     }
 
-    fn finish_stream(&mut self, kind: LogKind, stream: Option<&str>) {
+    fn finish_stream(&mut self, kind: LogKind, stream: Option<&str>, context: LogContext) {
         let key = (kind, stream.unwrap_or_default().to_string());
         let Some(mut redactor) = self.redactors.remove(&key) else {
             return;
@@ -336,11 +455,16 @@ impl Consumer {
         let redacted = redactor.finish();
         if !redacted.is_empty() {
             let text = String::from_utf8_lossy(&redacted).into_owned();
-            self.push_event(kind, stream.map(str::to_string), serde_json::json!({ "text": text }));
+            self.push_event(
+                kind,
+                stream.map(str::to_string),
+                serde_json::json!({ "text": text }),
+                context,
+            );
         }
     }
 
-    fn finish_all_streams(&mut self) {
+    fn finish_all_streams(&mut self, context: LogContext) {
         let keys: Vec<(LogKind, String)> = self.redactors.keys().cloned().collect();
         for key in keys {
             let Some(mut redactor) = self.redactors.remove(&key) else {
@@ -351,7 +475,7 @@ impl Consumer {
                 let text = String::from_utf8_lossy(&redacted).into_owned();
                 let (kind, stream) = key;
                 let stream = if stream.is_empty() { None } else { Some(stream) };
-                self.push_event(kind, stream, serde_json::json!({ "text": text }));
+                self.push_event(kind, stream, serde_json::json!({ "text": text }), context);
             }
         }
     }

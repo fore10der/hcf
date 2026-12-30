@@ -9,12 +9,12 @@ use crate::config::{
 };
 use crate::error::{FactoryError, Result};
 use crate::executor::{
-    build_advisory_repair_prompt, build_executor_prompt, build_follow_up_prompt,
-    build_repair_prompt, AdvisorRequest, ExecutionOutcome, ExecutionRequest, Executor,
-    SessionRequest,
+    advisory_repair_finding_instructions, build_advisory_repair_prompt, build_executor_prompt,
+    build_follow_up_prompt, build_repair_prompt, AdvisorRequest, ExecutionOutcome,
+    ExecutionRequest, Executor, SessionRequest,
 };
 use crate::git::Git;
-use crate::log_event::LogKind;
+use crate::log_event::{LogKind, LogRole};
 use crate::log_reporter::LogReporter;
 use crate::storage::{
     now_iso, AdvisorDecision, AdvisorFinding, AdvisorReviewCompletion, FinalizationOutcome,
@@ -106,10 +106,20 @@ enum ReviewStep {
         warnings: Vec<String>,
     },
     Repair {
+        run_id: i64,
+        round_number: u32,
         findings: Vec<AdvisorFinding>,
         validation_report: Option<ValidationReport>,
     },
     Stopped,
+}
+
+/// Blocking findings and run identity carried into the next repair attempt.
+struct PendingAdvisoryRepair {
+    run_id: i64,
+    round_number: u32,
+    findings: Vec<AdvisorFinding>,
+    validation_report: Option<ValidationReport>,
 }
 
 enum ReviewAttemptResult {
@@ -229,6 +239,8 @@ impl Orchestrator {
         tracing::info!("task {} starting execution", task.id);
         let reporter =
             LogReporter::start_owned(self.store.clone(), &task.id, task.claim_generation).await?;
+        let run_number = self.store.advisor_run_number(&task.id).await?;
+        reporter.set_scope(Some(LogRole::Executor), Some(run_number), None);
         match self.run_pipeline(&task, &reporter).await {
             Ok(()) => {
                 if let Err(e) = reporter.finish().await {
@@ -1120,8 +1132,7 @@ impl Orchestrator {
         let mut latest_report: Option<ValidationReport> = latest_validation_json
             .as_deref()
             .and_then(ValidationReport::from_json);
-        let mut pending_advisory_repair: Option<(Vec<AdvisorFinding>, Option<ValidationReport>)> =
-            None;
+        let mut pending_advisory_repair: Option<PendingAdvisoryRepair> = None;
 
         if attempts_used >= max_attempts {
             let detail = format!(
@@ -1170,11 +1181,28 @@ impl Orchestrator {
                         .await
                         .map_err(|e| setup(Stage::Advisory, e.to_string()))?;
                 }
-                if let Some((findings, report)) = pending_advisory_repair.take() {
+                if let Some(repair) = pending_advisory_repair.take() {
+                    for finding in &repair.findings {
+                        let instructions = format!(
+                            "{}\nRepair instructions (mandatory): repair the existing implementation in place so this blocking finding is resolved; address only the stated findings; do not weaken assertions, skip or delete tests, or change acceptance criteria.",
+                            advisory_repair_finding_instructions(finding)
+                        );
+                        let redacted = reporter.redact_text(&instructions);
+                        self.store
+                            .record_advisor_repair(
+                                repair.run_id,
+                                repair.round_number,
+                                &finding.finding_key,
+                                attempt,
+                                &redacted,
+                            )
+                            .await
+                            .map_err(|e| setup(Stage::Advisory, e.to_string()))?;
+                    }
                     build_advisory_repair_prompt(
                         &task.specification,
-                        &findings,
-                        report.as_ref(),
+                        &repair.findings,
+                        repair.validation_report.as_ref(),
                         attempt,
                         max_attempts,
                         is_persistent,
@@ -1619,10 +1647,17 @@ impl Orchestrator {
                             .await;
                     }
                     ReviewStep::Repair {
+                        run_id,
+                        round_number,
                         findings,
                         validation_report,
                     } => {
-                        pending_advisory_repair = Some((findings, validation_report));
+                        pending_advisory_repair = Some(PendingAdvisoryRepair {
+                            run_id,
+                            round_number,
+                            findings,
+                            validation_report,
+                        });
                         attempts_used = attempt;
                         continue;
                     }
@@ -1756,10 +1791,17 @@ impl Orchestrator {
                                 .await;
                         }
                         ReviewStep::Repair {
+                            run_id,
+                            round_number,
                             findings,
                             validation_report,
                         } => {
-                            pending_advisory_repair = Some((findings, validation_report));
+                            pending_advisory_repair = Some(PendingAdvisoryRepair {
+                                run_id,
+                                round_number,
+                                findings,
+                                validation_report,
+                            });
                             attempts_used = attempt;
                             continue;
                         }
@@ -2008,7 +2050,7 @@ impl Orchestrator {
         &self,
         task: &TaskRecord,
         advisor: &AdvisorResolution,
-    ) -> Result<Option<(Vec<AdvisorFinding>, Option<ValidationReport>)>> {
+    ) -> Result<Option<PendingAdvisoryRepair>> {
         if !advisor.enabled {
             return Ok(None);
         }
@@ -2042,7 +2084,12 @@ impl Orchestrator {
                 return Ok(None);
             }
         }
-        Ok(Some((open, last_report)))
+        Ok(Some(PendingAdvisoryRepair {
+            run_id: run.id,
+            round_number: latest.round_number,
+            findings: open,
+            validation_report: last_report,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2080,7 +2127,7 @@ impl Orchestrator {
         if !advisor.enabled {
             let policy_json = serde_json::to_string(&advisor.policy)
                 .unwrap_or_else(|_| "{}".to_string());
-            let _ = self
+            let run = self
                 .store
                 .get_or_create_advisor_run(
                     &task.id,
@@ -2094,6 +2141,23 @@ impl Orchestrator {
                 )
                 .await
                 .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+            let _ = reporter
+                .emit_scoped(
+                    LogKind::ReviewSkipped,
+                    None,
+                    serde_json::json!({
+                        "run": run.run_number,
+                        "attempt": attempt,
+                        "reason": "advisor review is not enabled",
+                        "rounds_used": 0,
+                        "max_rounds": 0,
+                        "strict": run.strict,
+                    }),
+                    Some(LogRole::Advisor),
+                    Some(run.run_number),
+                    None,
+                )
+                .await;
             return Ok(ReviewStep::Finalize {
                 expected_candidate: None,
                 warnings: Vec::new(),
@@ -2351,8 +2415,36 @@ impl Orchestrator {
             permission: effective_permission,
             round: round_number,
             mode: mode.as_str().to_string(),
+            logging: config.logging.clone(),
         };
+        let _ = reporter
+            .emit_scoped(
+                LogKind::ReviewStarted,
+                None,
+                serde_json::json!({
+                    "review_id": review_id,
+                    "run": run.run_number,
+                    "round": round_number,
+                    "mode": mode.as_str(),
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "max_rounds": max_rounds,
+                    "reviewer": &resolved_advisor.alias,
+                    "strict": strict,
+                    "candidate_identity": &capture.identity,
+                    "spec_identity": &spec_identity,
+                }),
+                Some(LogRole::Advisor),
+                Some(run.run_number),
+                Some(round_number),
+            )
+            .await;
+        let review_scope =
+            reporter.enter_scope(Some(LogRole::Advisor), Some(run.run_number), Some(round_number));
+        let review_clock = std::time::Instant::now();
         let review_result = self.executor.review(request, Some(reporter.clone())).await;
+        let review_duration_ms = review_clock.elapsed().as_millis() as u64;
+        drop(review_scope);
         let finished_at = now_iso();
 
         let current = self
@@ -2389,6 +2481,25 @@ impl Orchestrator {
                             review_id,
                             task.claim_generation,
                             &redacted,
+                        )
+                        .await;
+                    let _ = reporter
+                        .emit_scoped(
+                            LogKind::ReviewFailed,
+                            None,
+                            serde_json::json!({
+                                "review_id": review_id,
+                                "run": run.run_number,
+                                "round": round_number,
+                                "mode": mode.as_str(),
+                                "attempt": attempt,
+                                "error_kind": "interrupted",
+                                "detail": redacted,
+                                "candidate_identity": &capture.identity,
+                            }),
+                            Some(LogRole::Advisor),
+                            Some(run.run_number),
+                            Some(round_number),
                         )
                         .await;
                 }
@@ -2470,6 +2581,25 @@ impl Orchestrator {
                 if !recorded {
                     return Ok(ReviewStep::Stopped);
                 }
+                let _ = reporter
+                    .emit_scoped(
+                        LogKind::ReviewFailed,
+                        None,
+                        serde_json::json!({
+                            "review_id": review_id,
+                            "run": run.run_number,
+                            "round": round_number,
+                            "mode": mode.as_str(),
+                            "attempt": attempt,
+                            "error_kind": &kind,
+                            "detail": &detail,
+                            "candidate_identity": &capture.identity,
+                        }),
+                        Some(LogRole::Advisor),
+                        Some(run.run_number),
+                        Some(round_number),
+                    )
+                    .await;
                 let _ = self
                     .store
                     .record_event_owned(
@@ -2638,6 +2768,96 @@ impl Orchestrator {
                 if !committed {
                     return Ok(ReviewStep::Stopped);
                 }
+                let created_keys: Vec<String> = completion
+                    .findings
+                    .iter()
+                    .map(|finding| finding.finding_key.clone())
+                    .collect();
+                let unresolved_decision_keys: Vec<String> = completion
+                    .decisions
+                    .iter()
+                    .filter(|decision| decision.decision != "resolved")
+                    .map(|decision| decision.finding_key.clone())
+                    .collect();
+                let _ = reporter
+                    .emit_scoped(
+                        LogKind::ReviewFinished,
+                        None,
+                        serde_json::json!({
+                            "review_id": review_id,
+                            "run": run.run_number,
+                            "round": round_number,
+                            "mode": mode.as_str(),
+                            "attempt": attempt,
+                            "verdict": &completion.verdict,
+                            "run_status": &completion.run_status,
+                            "strict": strict,
+                            "exhaustion_cause": &completion.exhaustion_cause,
+                            "candidate_identity": &capture.identity,
+                            "duration_ms": review_duration_ms,
+                            "created": &created_keys,
+                            "resolved": &completion.resolved_finding_keys,
+                            "unresolved": &unresolved_decision_keys,
+                        }),
+                        Some(LogRole::Advisor),
+                        Some(run.run_number),
+                        Some(round_number),
+                    )
+                    .await;
+                for finding in &completion.findings {
+                    let _ = reporter
+                        .emit_scoped(
+                            LogKind::FindingCreated,
+                            None,
+                            serde_json::json!({
+                                "review_id": review_id,
+                                "run": run.run_number,
+                                "round": round_number,
+                                "attempt": attempt,
+                                "id": &finding.finding_key,
+                                "origin": &finding.origin,
+                                "basis": &finding.basis,
+                                "statement": &finding.statement,
+                                "requirement": &finding.requirement,
+                                "evidence": &finding.evidence,
+                                "location": &finding.location,
+                                "consequence": &finding.consequence,
+                                "expected": &finding.expected,
+                                "causal_evidence": &finding.causal_evidence,
+                                "discovered_round": finding.discovered_round,
+                                "discovered_attempt": finding.discovered_attempt,
+                            }),
+                            Some(LogRole::Advisor),
+                            Some(run.run_number),
+                            Some(round_number),
+                        )
+                        .await;
+                }
+                for decision in &completion.decisions {
+                    let kind = if decision.decision == "resolved" {
+                        LogKind::FindingResolved
+                    } else {
+                        LogKind::FindingRejected
+                    };
+                    let _ = reporter
+                        .emit_scoped(
+                            kind,
+                            None,
+                            serde_json::json!({
+                                "review_id": review_id,
+                                "run": run.run_number,
+                                "round": round_number,
+                                "attempt": attempt,
+                                "id": &decision.finding_key,
+                                "decision": &decision.decision,
+                                "reason": &decision.reason,
+                            }),
+                            Some(LogRole::Advisor),
+                            Some(run.run_number),
+                            Some(round_number),
+                        )
+                        .await;
+                }
                 if approved {
                     let _ = self
                         .store
@@ -2719,6 +2939,8 @@ impl Orchestrator {
                         )
                         .await;
                     return Ok(ReviewStep::Repair {
+                        run_id: run.id,
+                        round_number,
                         findings: open_after,
                         validation_report: validation_report.cloned(),
                     });
@@ -2730,6 +2952,27 @@ impl Orchestrator {
                     .filter(|finding| finding.status == "open")
                     .map(|finding| finding.finding_key.clone())
                     .collect();
+                let _ = reporter
+                    .emit_scoped(
+                        LogKind::ReviewExhausted,
+                        None,
+                        serde_json::json!({
+                            "review_id": review_id,
+                            "run": run.run_number,
+                            "round": round_number,
+                            "attempt": attempt,
+                            "rounds_used": round_number,
+                            "max_rounds": max_rounds,
+                            "max_attempts": max_attempts,
+                            "exhaustion_cause": cause,
+                            "strict": strict,
+                            "unresolved": &ids,
+                        }),
+                        Some(LogRole::Advisor),
+                        Some(run.run_number),
+                        Some(round_number),
+                    )
+                    .await;
                 let _ = self
                     .store
                     .record_event_owned(

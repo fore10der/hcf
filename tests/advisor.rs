@@ -5,9 +5,10 @@
 //! decisions, durable records, interruption, retry and stale-candidate
 //! protection.
 
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -160,6 +161,119 @@ impl Fixture {
         store
     }
 
+    async fn reopen_store(&self) -> Store {
+        Store::open(&self.db)
+            .await
+            .unwrap()
+            .with_machine_config_path(&self.machine)
+            .with_credentials(Arc::new(NoCreds))
+    }
+
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_factory"))
+            .current_dir(&self.repo)
+            .env("FACTORY_HOME", &self.tmp)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn cli_json(&self, args: &[&str]) -> serde_json::Value {
+        let out = self.cli(args);
+        assert!(
+            out.status.success(),
+            "factory {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from factory {:?}: {e}\n{}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    fn mcp_calls(&self, calls: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_factory"))
+            .current_dir(&self.repo)
+            .env("FACTORY_HOME", &self.tmp)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "advisor-test", "version": "1"}
+                    }
+                })
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                    "params": {}
+                })
+            )
+            .unwrap();
+            for (index, (name, arguments)) in calls.iter().enumerate() {
+                let id = index as i64 + 2;
+                writeln!(
+                    stdin,
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments}
+                    })
+                )
+                .unwrap();
+            }
+            stdin.flush().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "mcp exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut responses = std::collections::HashMap::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(id) = value.get("id").and_then(|v| v.as_i64()) {
+                    responses.insert(id, value);
+                }
+            }
+        }
+        (0..calls.len())
+            .map(|index| {
+                let id = index as i64 + 2;
+                responses
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("missing MCP response id {id}"))
+            })
+            .collect()
+    }
+
     fn executor(&self) -> CommandExecutor {
         CommandExecutor::with_machine_config(Arc::new(NoCreds), self.machine.clone())
             .with_task_logs_dir(self.tmp.join("task-logs"))
@@ -253,6 +367,21 @@ fn ok_impl() -> ExecutionOutcome {
         output: "ok".to_string(),
         session_id: None,
     }
+}
+
+fn mcp_tool_json(response: &serde_json::Value) -> serde_json::Value {
+    if let Some(structured) = response
+        .get("result")
+        .and_then(|result| result.get("structuredContent"))
+    {
+        if !structured.is_null() {
+            return structured.clone();
+        }
+    }
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing MCP tool content: {response}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid MCP tool JSON {text}: {e}"))
 }
 
 type ImplBehavior =
@@ -1559,6 +1688,31 @@ async fn a6_pause_resume_interrupts_review_and_preserves_budgets() {
     );
     assert!(store.advisor_findings(run.id).await.unwrap().iter().all(|f| f.status == "open"));
     assert!(store.advisor_decisions(run.id).await.unwrap().is_empty());
+    let paused_report = fixture.cli_json(&["advisory", &task.id, "--round", "2", "--json"]);
+    assert_eq!(paused_report["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(paused_report["rounds"][0]["status"], "interrupted");
+    assert_eq!(paused_report["rounds"][0]["valid"], false);
+    assert_eq!(paused_report["rounds"][0]["error_kind"], "interrupted");
+    assert_eq!(paused_report["rounds"][0]["attempt_number"], 2);
+    assert!(paused_report["rounds"][0]["decisions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let paused_unresolved =
+        fixture.cli_json(&["advisory", &task.id, "--unresolved", "--json"]);
+    assert_eq!(paused_unresolved["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(paused_unresolved["findings"][0]["id"], "F1");
+    assert_eq!(paused_unresolved["findings"][0]["status"], "open");
+    assert!(paused_unresolved["findings"][0]["evaluations"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let paused_history = String::from_utf8_lossy(
+        &fixture.cli(&["history", &task.id]).stdout,
+    )
+    .to_string();
+    assert!(paused_history.contains("STATUS INTERRUPTED"), "{paused_history}");
+    assert!(!paused_history.contains("verdict=approve"), "{paused_history}");
 
     // Resume: same run and budgets, no duplicate decisions, fresh verification.
     lifecycle::resume(&store, &task.id).await.unwrap();
@@ -1582,6 +1736,20 @@ async fn a6_pause_resume_interrupts_review_and_preserves_budgets() {
     let findings = store.advisor_findings(run.id).await.unwrap();
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].status, "resolved");
+    let resumed_round2 = fixture.cli_json(&["advisory", &task.id, "--round", "2", "--json"]);
+    let invocations = resumed_round2["rounds"].as_array().unwrap();
+    assert_eq!(invocations.len(), 2, "interrupted and completed round 2 retained");
+    assert_eq!(invocations[0]["invocation"], 1);
+    assert_eq!(invocations[0]["status"], "interrupted");
+    assert_eq!(invocations[0]["valid"], false);
+    assert_eq!(invocations[1]["invocation"], 2);
+    assert_eq!(invocations[1]["status"], "completed");
+    assert_eq!(invocations[1]["valid"], true);
+    assert_eq!(invocations[1]["verdict"], "approve");
+    assert_eq!(invocations[1]["decisions"][0]["id"], "F1");
+    assert_eq!(invocations[1]["decisions"][0]["decision"], "resolved");
+    // The interrupted invocation has no fabricated decision history.
+    assert!(invocations[0]["decisions"].as_array().unwrap().is_empty());
     // Interrupted attempt 2 was never persisted, so resume reruns attempt 2
     // (same budget position) but never resets to attempt 1 or a new run.
     let attempts: Vec<u32> = executor.impl_calls().iter().map(|c| c.attempt).collect();
@@ -1670,4 +1838,714 @@ async fn a6_manual_retry_starts_fresh_run_and_stale_candidate_is_refused() {
         ),
         "0"
     );
+}
+
+// A1: three blockers resolved over three rounds with one remaining blocker
+// evaluated for a different documented reason each round, inspectable under
+// both strict and non-strict settings.
+#[tokio::test]
+async fn a7_three_blockers_three_rounds_inspectable_both_strict_settings() {
+    let _serial = SERIAL.lock().await;
+    for strict in [false, true] {
+        let fixture = Fixture::new();
+        write_scripted_configs(&fixture, 3, 3, strict, &["test -f work.txt"]);
+        let store = fixture.init_store().await;
+        let task = fixture.submit(&store, "Inspect blockers", "# Spec\nThree findings.\n").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let executor = ScriptedAdvisorExecutor::new(
+            |req| {
+                std::fs::write(req.worktree.join("work.txt"), "ok").unwrap();
+                Ok(ok_impl())
+            },
+            move |req| {
+                let call = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                let output = match call {
+                    1 => {
+                        assert_eq!(req.round, 1);
+                        assert_eq!(req.mode, "discovery");
+                        discovery(
+                            "blockers",
+                            vec![
+                                finding("Statement one"),
+                                finding("Statement two"),
+                                finding("Statement three"),
+                            ],
+                        )
+                    }
+                    2 => {
+                        assert_eq!(req.round, 2);
+                        assert_eq!(req.mode, "verification");
+                        verification(
+                            "blockers",
+                            vec![
+                                decision("F1", true, "F1 fixed in repair after round 1"),
+                                decision("F2", false, "F2 reason: documented cause in round 2"),
+                                decision("F3", true, "F3 fixed in repair after round 1"),
+                            ],
+                            vec![],
+                        )
+                    }
+                    3 => {
+                        assert_eq!(req.round, 3);
+                        assert_eq!(req.mode, "verification");
+                        verification(
+                            "blockers",
+                            vec![decision(
+                                "F2",
+                                false,
+                                "F2 reason: different documented cause in round 3",
+                            )],
+                            vec![],
+                        )
+                    }
+                    other => panic!("unexpected review call {other}"),
+                };
+                Ok(ok_output(&output))
+            },
+        );
+        let done = fixture.run_next(&store, executor).await;
+        if strict {
+            assert_eq!(done.outcome.as_deref(), Some("EXHAUSTED"));
+            assert_eq!(done.failure_stage, Some(Stage::Advisory));
+            assert!(done.commit.is_none());
+        } else {
+            assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"));
+            assert!(done.commit.is_some());
+        }
+        let expected_outcome = if strict {
+            "strict_exhaustion"
+        } else {
+            "advisory_warnings"
+        };
+        let summary = store.advisor_summary(&task.id).await.unwrap().unwrap();
+        assert_eq!(summary.status, "EXHAUSTED");
+        assert_eq!(summary.review_outcome, expected_outcome);
+        assert_eq!(summary.strict, strict);
+        assert_eq!(summary.reviewer.as_deref(), Some("review"));
+        assert_eq!(summary.used_rounds, 3);
+        assert_eq!(summary.allowed_rounds, 3);
+        assert!(summary.duration_seconds.is_some());
+        assert_eq!(summary.finding_counts.total, 3);
+        assert_eq!(summary.finding_counts.open, 1);
+        assert_eq!(summary.finding_counts.resolved, 2);
+        assert_eq!(summary.candidate_identity.as_deref().map(str::len), Some(32));
+        assert_eq!(summary.unresolved.len(), 1);
+        let remaining = &summary.unresolved[0];
+        assert_eq!(remaining.id, "F2");
+        assert_eq!(remaining.statement, "Statement two");
+        assert_eq!(remaining.location.as_deref(), Some("work.txt:1"));
+        assert!(remaining.requirement.contains("Statement two"));
+        assert_eq!(
+            remaining.reason,
+            "F2 reason: different documented cause in round 3"
+        );
+        assert_eq!(remaining.discovered_round, 1);
+        assert_eq!(remaining.open_rounds, 3);
+
+        // CLI JSON default history.
+        let report = fixture.cli_json(&["advisory", &task.id, "--json"]);
+        assert_eq!(report["recorded"], true);
+        assert_eq!(report["legacy"], false);
+        assert_eq!(report["available_runs"], serde_json::json!([1]));
+        assert_eq!(report["run"]["review_outcome"], expected_outcome);
+        assert_eq!(report["run"]["strict"], strict);
+        assert_eq!(report["run"]["reviewer"], "review");
+        assert_eq!(report["run"]["used_rounds"], 3);
+        assert_eq!(report["run"]["allowed_rounds"], 3);
+        assert_eq!(report["run"]["finding_counts"]["open"], 1);
+        assert_eq!(report["run"]["finding_counts"]["resolved"], 2);
+        assert_eq!(report["run"]["unresolved"][0]["id"], "F2");
+        assert_eq!(report["rounds"].as_array().unwrap().len(), 3);
+        assert_eq!(report["rounds"][0]["mode"], "discovery");
+        assert_eq!(report["rounds"][0]["attempt_number"], 1);
+        assert_eq!(report["rounds"][0]["valid"], true);
+        assert_eq!(report["rounds"][0]["verdict"], "blockers");
+        assert_eq!(report["rounds"][1]["mode"], "verification");
+        assert_eq!(report["rounds"][1]["attempt_number"], 2);
+        assert_eq!(report["rounds"][2]["attempt_number"], 3);
+        assert_eq!(report["findings"].as_array().unwrap().len(), 3);
+
+        // Unresolved view: only F2 with both earlier evaluations intact.
+        let unresolved =
+            fixture.cli_json(&["advisory", &task.id, "--unresolved", "--json"]);
+        let findings = unresolved["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["id"], "F2");
+        assert_eq!(findings[0]["statement"], "Statement two");
+        assert_eq!(findings[0]["status"], "open");
+        assert_eq!(findings[0]["open_rounds"], 3);
+        assert_eq!(findings[0]["evaluations"].as_array().unwrap().len(), 2);
+        assert_eq!(findings[0]["evaluations"][0]["round_number"], 2);
+        assert_eq!(
+            findings[0]["evaluations"][0]["reason"],
+            "F2 reason: documented cause in round 2"
+        );
+        assert_eq!(findings[0]["evaluations"][1]["round_number"], 3);
+        assert_eq!(
+            findings[0]["evaluations"][1]["reason"],
+            "F2 reason: different documented cause in round 3"
+        );
+        assert!(findings[0]["evaluations"][0]["candidate_identity"]
+            .as_str()
+            .unwrap()
+            .len()
+            == 32);
+
+        // Finding detail preserves original statement, evidence, repairs and
+        // execution summaries plus final disposition.
+        let detail = fixture.cli_json(&["advisory", &task.id, "--finding", "F2", "--json"]);
+        let finding = &detail["findings"][0];
+        assert_eq!(finding["id"], "F2");
+        assert_eq!(finding["statement"], "Statement two");
+        assert!(finding["requirement"]
+            .as_str()
+            .unwrap()
+            .contains("Statement two"));
+        assert!(finding["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("Statement two"));
+        assert!(finding["expected"]
+            .as_str()
+            .unwrap()
+            .contains("Statement two"));
+        assert_eq!(finding["location"], "work.txt:1");
+        assert_eq!(finding["status"], "open");
+        assert!(finding["first_candidate_identity"].is_string());
+        let repairs = finding["repairs"].as_array().unwrap();
+        assert_eq!(repairs.len(), 2, "repairs after rounds 1 and 2: {repairs:?}");
+        assert_eq!(repairs[0]["round_number"], 1);
+        assert_eq!(repairs[0]["attempt_number"], 2);
+        assert!(repairs[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Statement two"));
+        assert_eq!(repairs[0]["execution"]["attempt_outcome"], "FAILED");
+        assert_eq!(repairs[0]["execution"]["validation_verdict"], "PASS");
+        assert_eq!(repairs[1]["round_number"], 2);
+        assert_eq!(repairs[1]["attempt_number"], 3);
+        assert_eq!(
+            repairs[1]["execution"]["attempt_outcome"],
+            if strict { "EXHAUSTED" } else { "SUCCEEDED" }
+        );
+        assert_eq!(repairs[1]["execution"]["validation_verdict"], "PASS");
+        assert_eq!(finding["evaluations"][0]["decision"], "unresolved");
+        assert_eq!(finding["evaluations"][1]["decision"], "unresolved");
+
+        // Round 2 view shows the historical decisions made in that round.
+        let round2 = fixture.cli_json(&["advisory", &task.id, "--round", "2", "--json"]);
+        assert_eq!(round2["rounds"].as_array().unwrap().len(), 1);
+        let round = &round2["rounds"][0];
+        assert_eq!(round["round_number"], 2);
+        assert_eq!(round["attempt_number"], 2);
+        assert_eq!(round["valid"], true);
+        assert_eq!(round["decisions"].as_array().unwrap().len(), 3);
+        let decisions = round["decisions"].as_array().unwrap();
+        assert_eq!(decisions[0]["id"], "F1");
+        assert_eq!(decisions[0]["decision"], "resolved");
+        assert_eq!(decisions[1]["id"], "F2");
+        assert_eq!(decisions[1]["decision"], "unresolved");
+        assert_eq!(
+            decisions[1]["reason"],
+            "F2 reason: documented cause in round 2"
+        );
+        assert_eq!(decisions[2]["id"], "F3");
+        assert_eq!(decisions[2]["decision"], "resolved");
+
+        // Show and history expose the same classification and chronology.
+        let shown = fixture.cli_json(&["show", &task.id, "--json"]);
+        assert_eq!(shown["advisory_recorded"], true);
+        assert_eq!(shown["advisory"]["review_outcome"], expected_outcome);
+        assert_eq!(shown["advisory"]["strict"], strict);
+        assert_eq!(shown["advisory"]["unresolved"][0]["id"], "F2");
+        assert_eq!(
+            shown["advisory"]["unresolved"][0]["reason"],
+            "F2 reason: different documented cause in round 3"
+        );
+        assert_eq!(shown["advisor_runs"].as_array().unwrap().len(), 1);
+        let show_text = String::from_utf8_lossy(&fixture.cli(&["show", &task.id]).stdout).to_string();
+        assert!(
+            show_text.contains(if strict {
+                "strict exhaustion"
+            } else {
+                "completed with advisory warnings"
+            }),
+            "{show_text}"
+        );
+        assert!(show_text.contains("F2: Statement two"), "{show_text}");
+        assert!(show_text.contains("different documented cause in round 3"), "{show_text}");
+        let history = fixture.cli_json(&["history", &task.id, "--json"]);
+        assert_eq!(history["advisor_runs"].as_array().unwrap().len(), 1);
+        assert_eq!(history["advisor_runs"][0]["rounds"].as_array().unwrap().len(), 3);
+        let history_text = String::from_utf8_lossy(&fixture.cli(&["history", &task.id]).stdout).to_string();
+        assert!(history_text.contains("advisor run 1"), "{history_text}");
+        assert!(history_text.contains("round 2"), "{history_text}");
+        assert!(history_text.contains("resolved F1"), "{history_text}");
+        assert!(history_text.contains("unresolved F2"), "{history_text}");
+        let advisory_text =
+            String::from_utf8_lossy(&fixture.cli(&["advisory", &task.id]).stdout).to_string();
+        assert!(advisory_text.contains("Statement two"), "{advisory_text}");
+        assert!(advisory_text.contains("round 3"), "{advisory_text}");
+
+        // MCP exposes the same summary, admission of records, and detailed history.
+        let mcp = fixture.mcp_calls(&[
+            ("get_task", serde_json::json!({"task_id": &task.id})),
+            (
+                "get_task_advisory",
+                serde_json::json!({"task_id": &task.id, "unresolved": true}),
+            ),
+        ]);
+        let detail_json = mcp_tool_json(&mcp[0]);
+        assert_eq!(detail_json["advisory_recorded"], true);
+        assert_eq!(detail_json["advisory"]["review_outcome"], expected_outcome);
+        assert_eq!(detail_json["advisory"]["unresolved"][0]["id"], "F2");
+        assert_eq!(detail_json["advisory"]["finding_counts"]["open"], 1);
+        let mcp_advisory = mcp_tool_json(&mcp[1]);
+        assert_eq!(mcp_advisory["recorded"], true);
+        assert_eq!(mcp_advisory["run"]["review_outcome"], expected_outcome);
+        assert_eq!(mcp_advisory["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(mcp_advisory["findings"][0]["id"], "F2");
+        assert_eq!(
+            mcp_advisory["findings"][0]["evaluations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+// A3: manual retry reuses round 1 and F1 in a new run without cross-run
+// attribution; disabled review, legacy task, invalid output and missing
+// selectors are never reported as approval.
+#[tokio::test]
+async fn a7_retry_runs_disambiguation_skipped_legacy_and_invalid_records() {
+    let _serial = SERIAL.lock().await;
+    // Retry run 1 / run 2 reuse round 1 and finding key F1.
+    let fixture = Fixture::new();
+    write_scripted_configs(&fixture, 1, 1, true, &["test -f work.txt"]);
+    let store = fixture.init_store().await;
+    let task = fixture.submit(&store, "Retry inspection", "# Spec\nRetry runs.\n").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let executor = ScriptedAdvisorExecutor::new(
+        |req| {
+            std::fs::write(req.worktree.join("work.txt"), "ok").unwrap();
+            Ok(ok_impl())
+        },
+        move |_req| {
+            let call = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            let statement = if call == 1 {
+                "First run statement"
+            } else {
+                "Second run statement"
+            };
+            Ok(ok_output(&discovery("blockers", vec![finding(statement)])))
+        },
+    );
+    let first = fixture.run_next(&store, executor.clone()).await;
+    assert_eq!(first.outcome.as_deref(), Some("EXHAUSTED"));
+    lifecycle::retry(&store, &task.id).await.unwrap();
+    let second = fixture.run_next(&store, executor.clone()).await;
+    assert_eq!(second.outcome.as_deref(), Some("EXHAUSTED"));
+    drop(store);
+    let reopened = fixture.reopen_store().await;
+    let summaries = reopened.advisor_summaries(&task.id).await.unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].run_number, 1);
+    assert_eq!(summaries[1].run_number, 2);
+
+    let latest = fixture.cli_json(&["advisory", &task.id, "--json"]);
+    assert_eq!(latest["run"]["run_number"], 2);
+    assert_eq!(latest["available_runs"], serde_json::json!([1, 2]));
+    assert_eq!(latest["findings"][0]["statement"], "Second run statement");
+
+    let run1 = fixture.cli_json(&["advisory", &task.id, "--run", "1", "--finding", "F1", "--json"]);
+    assert_eq!(run1["run"]["run_number"], 1);
+    assert_eq!(run1["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(run1["findings"][0]["id"], "F1");
+    assert_eq!(run1["findings"][0]["statement"], "First run statement");
+    assert!(run1["findings"][0]["evaluations"].as_array().unwrap().is_empty());
+    let run1_text = String::from_utf8_lossy(
+        &fixture
+            .cli(&["advisory", &task.id, "--run", "1", "--finding", "F1", "--json"])
+            .stdout,
+    )
+    .to_string();
+    assert!(!run1_text.contains("Second run"), "{run1_text}");
+    let run2_text = String::from_utf8_lossy(
+        &fixture
+            .cli(&["advisory", &task.id, "--run", "2", "--finding", "F1", "--json"])
+            .stdout,
+    )
+    .to_string();
+    assert!(!run2_text.contains("First run"), "{run2_text}");
+    assert!(run2_text.contains("Second run statement"), "{run2_text}");
+
+    let round1_run1 = fixture.cli_json(&["advisory", &task.id, "--run", "1", "--round", "1", "--json"]);
+    assert_eq!(round1_run1["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(round1_run1["findings"][0]["statement"], "First run statement");
+    let round1_run2 = fixture.cli_json(&["advisory", &task.id, "--run", "2", "--round", "1", "--json"]);
+    assert_eq!(round1_run2["findings"][0]["statement"], "Second run statement");
+
+    let missing_run = fixture.cli(&["advisory", &task.id, "--run", "9", "--json"]);
+    assert_eq!(missing_run.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing_run.stderr);
+    assert!(stderr.contains("not an approval"), "{stderr}");
+    assert!(stderr.contains("available runs: 1, 2"), "{stderr}");
+    let missing_finding = fixture.cli(&["advisory", &task.id, "--finding", "F9", "--json"]);
+    assert_eq!(missing_finding.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing_finding.stderr);
+    assert!(stderr.contains("no finding 'F9'"), "{stderr}");
+    assert!(stderr.contains("not an approval"), "{stderr}");
+    let missing_round = fixture.cli(&["advisory", &task.id, "--round", "7", "--json"]);
+    assert_eq!(missing_round.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing_round.stderr);
+    assert!(stderr.contains("no review round 7"), "{stderr}");
+    assert!(stderr.contains("not an approval"), "{stderr}");
+
+    // Disabled review: zero rounds, explicit skipped state.
+    let skipped_fixture = Fixture::new();
+    let impl_script = skipped_fixture.script(
+        "skipped-impl.sh",
+        "#!/bin/sh\ncat >/dev/null\necho worked > work.txt\n",
+    );
+    let review_script = skipped_fixture.script(
+        "never-review.sh",
+        "#!/bin/sh\nexit 9\n",
+    );
+    let review_command = Fixture::command(&review_script);
+    write_real_configs(
+        &skipped_fixture,
+        &impl_script,
+        &review_command,
+        10,
+        &["test -f work.txt"],
+        "[advisor]\nenabled = false\n",
+        "",
+    );
+    let skipped_store = skipped_fixture.init_store().await;
+    let skipped_task = skipped_fixture
+        .submit(&skipped_store, "Skipped", "# Spec\nSkipped review.\n")
+        .await;
+    let skipped_done = skipped_fixture
+        .run_next(&skipped_store, Arc::new(skipped_fixture.executor()))
+        .await;
+    assert_eq!(skipped_done.outcome.as_deref(), Some("SUCCEEDED"));
+    let skipped_report = skipped_fixture.cli_json(&["advisory", &skipped_task.id, "--json"]);
+    assert_eq!(skipped_report["recorded"], true);
+    assert_eq!(skipped_report["run"]["status"], "SKIPPED");
+    assert_eq!(skipped_report["run"]["review_outcome"], "skipped");
+    assert_eq!(skipped_report["run"]["used_rounds"], 0);
+    assert_eq!(skipped_report["run"]["allowed_rounds"], 0);
+    assert!(skipped_report["rounds"].as_array().unwrap().is_empty());
+    assert!(skipped_report["findings"].as_array().unwrap().is_empty());
+    assert!(skipped_report["note"]
+        .as_str()
+        .unwrap()
+        .contains("not an approval"));
+    let skipped_show =
+        String::from_utf8_lossy(&skipped_fixture.cli(&["show", &skipped_task.id]).stdout).to_string();
+    assert!(skipped_show.contains("skipped review"), "{skipped_show}");
+    let skipped_logs_out = skipped_fixture.cli(&[
+        "logs",
+        &skipped_task.id,
+        "--role",
+        "advisor",
+        "--json",
+    ]);
+    assert!(skipped_logs_out.status.success());
+    let skipped_logs: serde_json::Value =
+        serde_json::from_slice(&skipped_logs_out.stdout).unwrap();
+    let skipped_events = skipped_logs.as_array().unwrap();
+    assert!(skipped_events
+        .iter()
+        .any(|event| event["kind"] == "review_skipped" && event["run"] == 1));
+    assert!(!skipped_events
+        .iter()
+        .any(|event| event["kind"] == "review_started"));
+    assert!(skipped_events.iter().all(|event| event["round"].is_null()));
+
+    // Legacy task without any Advisor record stays distinguishable.
+    let legacy_fixture = Fixture::new();
+    write_scripted_configs(&legacy_fixture, 1, 1, false, &["test -f work.txt"]);
+    let legacy_store = legacy_fixture.init_store().await;
+    let legacy_task = legacy_fixture
+        .submit(&legacy_store, "Legacy", "# Spec\nLegacy task.\n")
+        .await;
+    let legacy_report = legacy_fixture.cli_json(&["advisory", &legacy_task.id, "--json"]);
+    assert_eq!(legacy_report["recorded"], false);
+    assert_eq!(legacy_report["legacy"], true);
+    assert!(legacy_report["run"].is_null());
+    assert!(legacy_report["rounds"].as_array().unwrap().is_empty());
+    assert!(legacy_report["note"]
+        .as_str()
+        .unwrap()
+        .contains("not an approval"));
+    let legacy_show = legacy_fixture.cli_json(&["show", &legacy_task.id, "--json"]);
+    assert_eq!(legacy_show["advisory_recorded"], false);
+    assert!(legacy_show["advisory"].is_null());
+    let legacy_show_text =
+        String::from_utf8_lossy(&legacy_fixture.cli(&["show", &legacy_task.id]).stdout).to_string();
+    assert!(legacy_show_text.contains("not recorded"), "{legacy_show_text}");
+    let legacy_history_text = String::from_utf8_lossy(
+        &legacy_fixture.cli(&["history", &legacy_task.id]).stdout,
+    )
+    .to_string();
+    assert!(legacy_history_text.contains("not recorded"), "{legacy_history_text}");
+
+    // Invalid reviewer output is recorded as an error, not a valid decision.
+    let invalid_fixture = Fixture::new();
+    write_scripted_configs(&invalid_fixture, 1, 1, false, &["test -f work.txt"]);
+    let invalid_store = invalid_fixture.init_store().await;
+    let invalid_task = invalid_fixture
+        .submit(&invalid_store, "Invalid", "# Spec\nInvalid output.\n")
+        .await;
+    let invalid_executor = ScriptedAdvisorExecutor::new(
+        |req| {
+            std::fs::write(req.worktree.join("work.txt"), "ok").unwrap();
+            Ok(ok_impl())
+        },
+        |_req| Ok(ok_output("definitely not json")),
+    );
+    let invalid_done = invalid_fixture
+        .run_next(&invalid_store, invalid_executor)
+        .await;
+    assert_eq!(invalid_done.outcome.as_deref(), Some("ERROR"));
+    let invalid_report = invalid_fixture.cli_json(&["advisory", &invalid_task.id, "--json"]);
+    assert_eq!(invalid_report["recorded"], true);
+    assert_eq!(invalid_report["run"]["review_outcome"], "execution_failure");
+    assert_eq!(invalid_report["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(invalid_report["rounds"][0]["valid"], false);
+    assert_eq!(invalid_report["rounds"][0]["status"], "error");
+    assert_eq!(invalid_report["rounds"][0]["error_kind"], "invalid_response");
+    assert!(invalid_report["rounds"][0]["decisions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let invalid_history = String::from_utf8_lossy(
+        &invalid_fixture.cli(&["history", &invalid_task.id]).stdout,
+    )
+    .to_string();
+    assert!(
+        invalid_history.contains("invalid/failed invocation"),
+        "{invalid_history}"
+    );
+}
+
+// A4: synthetic secrets in reasons and reviewer process errors stay redacted
+// across stored events, CLI, JSON and MCP; repeated inspection is read-only.
+#[tokio::test]
+async fn a7_redaction_and_read_only_inspection_for_reasons_and_process_errors() {
+    let _serial = SERIAL.lock().await;
+    let secret = "advisor-inspection-secret-54321";
+    let fixture = Fixture::new();
+    let impl_script = fixture.script(
+        "redact-impl.sh",
+        "#!/bin/sh\ncat >/dev/null\necho candidate > work.txt\n",
+    );
+    let review_script = fixture.script(
+        "redact-review.sh",
+        r#"#!/bin/sh
+if [ "$FACTORY_ADVISOR_MODE" = "discovery" ]; then
+  printf '{"verdict":"blockers","findings":[{"basis":"requirement","statement":"Guarded statement","requirement":"Req 1","evidence":"candidate misses guard","location":"work.txt:1","consequence":"unsafe","expected":"guard present"}]}'
+else
+  printf '{"verdict":"blockers","decisions":[{"id":"F1","decision":"unresolved","reason":"still broken: %s"}],"regressions":[]}' "$FACTORY_ADVISOR_SECRET"
+fi
+"#,
+    );
+    let review_command = Fixture::command(&review_script);
+    write_real_configs(
+        &fixture,
+        &impl_script,
+        &review_command,
+        10,
+        &["test -f work.txt"],
+        "[advisor]\nexecutor = \"review\"\nmax_rounds = 2\nstrict = false\n",
+        "[secrets]\nbackend = \"env\"\ninject = [\"FACTORY_ADVISOR_SECRET\"]\n",
+    );
+    let store = fixture.init_store().await;
+    let task = fixture.submit(&store, "Redacted reason", "# Spec\nRedaction.\n").await;
+    let executor = Arc::new(fixture.executor_with_secret("FACTORY_ADVISOR_SECRET", secret));
+    let done = fixture.run_next(&store, executor).await;
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"), "{:?}", done.failure_detail);
+    let summary = store.advisor_summary(&task.id).await.unwrap().unwrap();
+    assert_eq!(summary.review_outcome, "advisory_warnings");
+    assert_eq!(summary.unresolved[0].id, "F1");
+    assert!(!summary.unresolved[0].reason.contains(secret));
+    assert!(summary.unresolved[0].reason.contains("[REDACTED]"));
+
+    let events = store
+        .query_task_logs(&task.id, &factory::log_event::LogQuery::default())
+        .await
+        .unwrap();
+    let serialized_events = events
+        .iter()
+        .map(|event| event.payload.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!serialized_events.contains(secret), "{serialized_events}");
+    assert!(serialized_events.contains("[REDACTED]"), "{serialized_events}");
+    assert!(events
+        .iter()
+        .any(|event| event.kind == factory::log_event::LogKind::FindingRejected
+            && event.payload["id"] == "F1"
+            && event.payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")));
+
+    let advisory_json = fixture.cli(&["advisory", &task.id, "--finding", "F1", "--json"]);
+    assert!(advisory_json.status.success());
+    let advisory_text = String::from_utf8_lossy(&advisory_json.stdout);
+    assert!(!advisory_text.contains(secret), "{advisory_text}");
+    assert!(advisory_text.contains("[REDACTED]"), "{advisory_text}");
+    assert!(advisory_text.contains("F1"), "{advisory_text}");
+    let history = String::from_utf8_lossy(&fixture.cli(&["history", &task.id]).stdout).to_string();
+    assert!(!history.contains(secret), "{history}");
+    let logs_json = String::from_utf8_lossy(
+        &fixture.cli(&["logs", &task.id, "--json"]).stdout,
+    )
+    .to_string();
+    assert!(!logs_json.contains(secret), "{logs_json}");
+
+    let responses = fixture.mcp_calls(&[
+        (
+            "get_task_advisory",
+            serde_json::json!({"task_id": &task.id, "finding": "F1"}),
+        ),
+        (
+            "get_task_logs",
+            serde_json::json!({"task_id": &task.id, "role": "advisor", "round": 2}),
+        ),
+    ]);
+    let advisory_mcp = mcp_tool_json(&responses[0]);
+    let advisory_mcp_text = advisory_mcp.to_string();
+    assert!(!advisory_mcp_text.contains(secret), "{advisory_mcp_text}");
+    assert!(advisory_mcp_text.contains("[REDACTED]"), "{advisory_mcp_text}");
+    assert_eq!(advisory_mcp["findings"][0]["id"], "F1");
+    assert_eq!(
+        advisory_mcp["findings"][0]["statement"],
+        "Guarded statement"
+    );
+    let logs_mcp_text = responses[1].to_string();
+    assert!(!logs_mcp_text.contains(secret), "{logs_mcp_text}");
+    let logs_mcp = mcp_tool_json(&responses[1]);
+    assert!(!logs_mcp["events"].as_array().unwrap().is_empty());
+    assert!(logs_mcp["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|event| event["role"] == "advisor" && event["round"] == 2));
+
+    // Repeated read-only inspection leaves task state and counters unchanged.
+    let run = store.advisor_run_for_task(&task.id, 1).await.unwrap().unwrap();
+    let before_task = store.get_task(&task.id).await.unwrap().unwrap();
+    let before_summary = store.advisor_summary(&task.id).await.unwrap().unwrap();
+    let before_events = store.task_events(&task.id).await.unwrap();
+    let before_attempts = store.task_attempts(&task.id).await.unwrap();
+    let before_log_seq = store.max_log_seq(&task.id).await.unwrap();
+    let before_reviews = store.advisor_reviews(run.id).await.unwrap();
+    let before_findings = store.advisor_findings(run.id).await.unwrap();
+    let before_decisions = store.advisor_decisions(run.id).await.unwrap();
+    let before_repairs = store.advisor_repairs(run.id).await.unwrap();
+    for _ in 0..3 {
+        assert!(fixture.cli(&["advisory", &task.id]).status.success());
+        assert!(fixture
+            .cli(&["advisory", &task.id, "--unresolved", "--json"])
+            .status
+            .success());
+        assert!(fixture.cli(&["show", &task.id, "--json"]).status.success());
+        assert!(fixture.cli(&["history", &task.id]).status.success());
+        assert!(fixture.cli(&["logs", &task.id]).status.success());
+    }
+    let after = fixture.reopen_store().await;
+    let after_task = after.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(after_task.state, before_task.state);
+    assert_eq!(after_task.outcome, before_task.outcome);
+    assert_eq!(after_task.attempts_used, before_task.attempts_used);
+    assert_eq!(after_task.max_attempts, before_task.max_attempts);
+    assert_eq!(after_task.claim_generation, before_task.claim_generation);
+    assert_eq!(after_task.branch, before_task.branch);
+    assert_eq!(after_task.commit, before_task.commit);
+    assert_eq!(after_task.finished_at, before_task.finished_at);
+    let after_summary = after.advisor_summary(&task.id).await.unwrap().unwrap();
+    assert_eq!(after_summary.status, before_summary.status);
+    assert_eq!(after_summary.review_outcome, before_summary.review_outcome);
+    assert_eq!(after_summary.used_rounds, before_summary.used_rounds);
+    assert_eq!(after_summary.finding_counts.total, before_summary.finding_counts.total);
+    assert_eq!(after_summary.unresolved[0].reason, before_summary.unresolved[0].reason);
+    assert_eq!(after.advisor_reviews(run.id).await.unwrap().len(), before_reviews.len());
+    assert_eq!(after.advisor_findings(run.id).await.unwrap().len(), before_findings.len());
+    assert_eq!(after.advisor_decisions(run.id).await.unwrap().len(), before_decisions.len());
+    assert_eq!(after.advisor_repairs(run.id).await.unwrap().len(), before_repairs.len());
+    assert_eq!(after.task_events(&task.id).await.unwrap().len(), before_events.len());
+    assert_eq!(after.task_attempts(&task.id).await.unwrap().len(), before_attempts.len());
+    assert_eq!(after.max_log_seq(&task.id).await.unwrap(), before_log_seq);
+
+    // Process error output containing the secret is also redacted.
+    let error_fixture = Fixture::new();
+    let error_impl = error_fixture.script(
+        "error-impl.sh",
+        "#!/bin/sh\ncat >/dev/null\necho candidate > work.txt\n",
+    );
+    let error_review = error_fixture.script(
+        "error-review.sh",
+        "#!/bin/sh\necho \"$FACTORY_ADVISOR_SECRET\"\nexit 7\n",
+    );
+    let error_review_command = Fixture::command(&error_review);
+    write_real_configs(
+        &error_fixture,
+        &error_impl,
+        &error_review_command,
+        10,
+        &["test -f work.txt"],
+        "[advisor]\nexecutor = \"review\"\nmax_rounds = 1\nstrict = true\n",
+        "[secrets]\nbackend = \"env\"\ninject = [\"FACTORY_ADVISOR_SECRET\"]\n",
+    );
+    let error_store = error_fixture.init_store().await;
+    let error_task = error_fixture
+        .submit(&error_store, "Redacted error", "# Spec\nError redaction.\n")
+        .await;
+    let error_executor =
+        Arc::new(error_fixture.executor_with_secret("FACTORY_ADVISOR_SECRET", secret));
+    let error_done = error_fixture.run_next(&error_store, error_executor).await;
+    assert_eq!(error_done.outcome.as_deref(), Some("ERROR"));
+    let error_summary = error_store.advisor_summary(&error_task.id).await.unwrap().unwrap();
+    assert_eq!(error_summary.review_outcome, "execution_failure");
+    assert!(!error_summary.error_detail.as_deref().unwrap().contains(secret));
+    assert!(error_summary.error_detail.as_deref().unwrap().contains("[REDACTED]"));
+    let error_events = error_store
+        .query_task_logs(&error_task.id, &factory::log_event::LogQuery::default())
+        .await
+        .unwrap();
+    let error_events_text = error_events
+        .iter()
+        .map(|event| event.payload.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!error_events_text.contains(secret), "{error_events_text}");
+    assert!(error_events_text.contains("[REDACTED]"), "{error_events_text}");
+    assert!(error_events.iter().any(|event| {
+        event.kind == factory::log_event::LogKind::ReviewFailed
+            && event.payload["error_kind"] == "process_failure"
+            && event.payload["detail"].as_str().unwrap().contains("[REDACTED]")
+    }));
+    let error_json = error_fixture.cli(&["advisory", &error_task.id, "--json"]);
+    assert!(error_json.status.success());
+    let error_json_text = String::from_utf8_lossy(&error_json.stdout);
+    assert!(!error_json_text.contains(secret), "{error_json_text}");
+    assert!(error_json_text.contains("process_failure"), "{error_json_text}");
+    assert!(error_json_text.contains("[REDACTED]"), "{error_json_text}");
+    let error_mcp = mcp_tool_json(
+        &error_fixture.mcp_calls(&[(
+            "get_task_advisory",
+            serde_json::json!({"task_id": &error_task.id}),
+        )])[0],
+    );
+    let error_mcp_text = error_mcp.to_string();
+    assert!(!error_mcp_text.contains(secret), "{error_mcp_text}");
+    assert!(error_mcp_text.contains("[REDACTED]"), "{error_mcp_text}");
+    assert_eq!(error_mcp["run"]["review_outcome"], "execution_failure");
 }

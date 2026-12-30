@@ -208,6 +208,33 @@ The working directory contains the latest implemented working copy, including un
     with_ownership_rules(&body, has_validation)
 }
 
+/// Render the repair instructions attached to one blocking Advisor finding.
+/// Shared by the repair prompt and the persisted finding history.
+pub fn advisory_repair_finding_instructions(
+    finding: &crate::storage::AdvisorFinding,
+) -> String {
+    let mut out = format!(
+        "### {} ({})\n\n- Original finding statement: {}\n- Violated requirement or correctness condition: {}\n- Evidence: {}\n",
+        finding.finding_key,
+        finding.origin,
+        finding.statement,
+        finding.requirement,
+        finding.evidence
+    );
+    if let Some(location) = &finding.location {
+        out.push_str(&format!("- Location: {location}\n"));
+    }
+    out.push_str(&format!(
+        "- Observable consequence: {}\n- Expected behavior: {}\n",
+        finding.consequence, finding.expected
+    ));
+    if let Some(causal) = &finding.causal_evidence {
+        out.push_str(&format!("- Causal evidence: {causal}\n"));
+    }
+    out.push('\n');
+    out
+}
+
 /// Build the prompt for an automatic repair triggered by blocking Advisor
 /// findings. Carries the blocking evidence and validation status through the
 /// existing Executor repair path.
@@ -239,25 +266,7 @@ The working directory contains the latest implemented working copy, including un
         body.push_str("- (no open findings were recorded)\n");
     } else {
         for finding in findings {
-            body.push_str(&format!(
-                "### {} ({})\n\n- Original finding statement: {}\n- Violated requirement or correctness condition: {}\n- Evidence: {}\n",
-                finding.finding_key,
-                finding.origin,
-                finding.statement,
-                finding.requirement,
-                finding.evidence
-            ));
-            if let Some(location) = &finding.location {
-                body.push_str(&format!("- Location: {location}\n"));
-            }
-            body.push_str(&format!(
-                "- Observable consequence: {}\n- Expected behavior: {}\n",
-                finding.consequence, finding.expected
-            ));
-            if let Some(causal) = &finding.causal_evidence {
-                body.push_str(&format!("- Causal evidence: {causal}\n"));
-            }
-            body.push('\n');
+            body.push_str(&advisory_repair_finding_instructions(finding));
         }
     }
     body.push_str("## Latest validation status\n\n");
@@ -388,6 +397,8 @@ pub struct AdvisorRequest {
     pub permission: PermissionSection,
     pub round: u32,
     pub mode: String,
+    /// Structured log interpretation settings shared with executor output.
+    pub logging: LoggingSection,
 }
 
 /// Replaceable executor integration (R3, A3).
@@ -1056,8 +1067,15 @@ impl CommandExecutor {
         let mut stderr_reader = spawn_stream_reader(child.stderr.take(), StreamKind::Stderr, tx);
         let reporter_for_writer = reporter.clone();
         let secrets_for_writer = secret_values.clone();
+        let logging_for_writer = req.logging.clone();
         let mut writer = tokio::spawn(async move {
-            capture_advisor_stream(&mut rx, reporter_for_writer, secrets_for_writer).await
+            capture_advisor_stream(
+                &mut rx,
+                reporter_for_writer,
+                secrets_for_writer,
+                logging_for_writer,
+            )
+            .await
         });
 
         let timeout = Duration::from_secs(req.reviewer.timeout_seconds.max(1));
@@ -1183,20 +1201,37 @@ async fn capture_advisor_stream(
     rx: &mut tokio::sync::mpsc::Receiver<(StreamKind, Vec<u8>)>,
     reporter: Option<Arc<LogReporter>>,
     secrets: Vec<String>,
+    logging: LoggingSection,
 ) -> Result<String> {
     let mut redactor = StreamRedactor::new(secrets.iter().map(String::as_str));
     let mut collected = Vec::new();
+    let mut adapter = match (logging.format, &reporter) {
+        (LoggingFormat::OmpJson, Some(reporter)) => Some(OmpAdapter::new(
+            reporter.clone(),
+            logging,
+            secrets.iter().map(String::as_str),
+        )),
+        _ => None,
+    };
     while let Some((stream, bytes)) = rx.recv().await {
-        if let Some(log) = &reporter {
-            log.stream(LogKind::GenericOutput, Some(stream.as_str()), &bytes)
-                .await?;
+        match (adapter.as_mut(), stream) {
+            (Some(adapter), StreamKind::Stdout) => adapter.feed_stdout(&bytes).await?,
+            (Some(adapter), StreamKind::Stderr) => adapter.feed_stderr(&bytes).await?,
+            (None, stream) => {
+                if let Some(log) = &reporter {
+                    log.stream(LogKind::GenericOutput, Some(stream.as_str()), &bytes)
+                        .await?;
+                }
+            }
         }
         let redacted = redactor.push(&bytes);
         append_bounded(&mut collected, &redacted, ADVISOR_OUTPUT_MAX_BYTES);
     }
     let rest = redactor.finish();
     append_bounded(&mut collected, &rest, ADVISOR_OUTPUT_MAX_BYTES);
-    if let Some(log) = &reporter {
+    if let Some(adapter) = adapter {
+        let _ = adapter.finish().await?;
+    } else if let Some(log) = &reporter {
         log.finish_stream(LogKind::GenericOutput, Some("stdout"))
             .await?;
         log.finish_stream(LogKind::GenericOutput, Some("stderr"))
@@ -1834,6 +1869,8 @@ allow = ["subprocess"]
                 &crate::log_event::LogQuery {
                     after_seq: 0,
                     attempt: None,
+                    role: None,
+                    round: None,
                     kinds: Some(vec![LogKind::GenericOutput]),
                     tail: None,
                     limit: None,

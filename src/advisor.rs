@@ -634,18 +634,34 @@ fn balanced_objects(text: &str) -> Vec<String> {
     out
 }
 
+fn is_omp_event_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session"
+            | "message_start"
+            | "message_update"
+            | "message_end"
+            | "tool_execution_start"
+            | "tool_execution_end"
+    )
+}
+
 fn extract_json_value(raw: &str) -> Option<Value> {
-    let mut candidates: Vec<String> = Vec::new();
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() {
-        candidates.push(trimmed.to_string());
-    }
     // OMP JSON event stream: concatenate assistant text blocks from
-    // message_end events.
+    // message_end events. The raw event lines are transport wrappers, never
+    // the review response itself, even when the stream has a single line.
     let mut omp_text = String::new();
+    let mut saw_omp_event = false;
     for line in raw.lines() {
         if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if value.get("type").and_then(Value::as_str) == Some("message_end") {
+            let Some(kind) = value.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_omp_event_type(kind) {
+                continue;
+            }
+            saw_omp_event = true;
+            if kind == "message_end" {
                 if let Some(message) = value.get("message") {
                     if message.get("role").and_then(Value::as_str) == Some("assistant") {
                         if let Some(content) = message.get("content").and_then(Value::as_array) {
@@ -663,11 +679,17 @@ fn extract_json_value(raw: &str) -> Option<Value> {
             }
         }
     }
-    if !omp_text.trim().is_empty() {
-        candidates.push(omp_text.trim().to_string());
+    let source = if saw_omp_event {
+        omp_text.trim()
+    } else {
+        raw.trim()
+    };
+    if source.is_empty() {
+        return None;
     }
     // Fenced code blocks.
-    let mut rest = raw;
+    let mut fenced = Vec::new();
+    let mut rest = source;
     while let Some(start) = rest.find("```") {
         rest = &rest[start + 3..];
         let body = match rest.find('\n') {
@@ -675,16 +697,15 @@ fn extract_json_value(raw: &str) -> Option<Value> {
             None => rest,
         };
         if let Some(end) = body.find("```") {
-            candidates.push(body[..end].trim().to_string());
+            fenced.push(body[..end].trim().to_string());
             rest = &body[end + 3..];
         } else {
             break;
         }
     }
-    for object in balanced_objects(raw).into_iter().rev() {
-        candidates.push(object);
-    }
-    for candidate in candidates {
+    // Parse complete candidate payloads first: the full response, then any
+    // fenced block.
+    for candidate in std::iter::once(source.to_string()).chain(fenced.iter().cloned()) {
         let trimmed = candidate.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
@@ -693,6 +714,13 @@ fn extract_json_value(raw: &str) -> Option<Value> {
             if value.is_object() {
                 return Some(value);
             }
+        }
+    }
+    // Embedded-object fallback for prose or partial streams.
+    for candidate in fenced.iter().map(String::as_str).chain(std::iter::once(source)) {
+        let trimmed = candidate.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            continue;
         }
         for object in balanced_objects(trimmed).into_iter().rev() {
             if let Ok(value) = serde_json::from_str::<Value>(&object) {

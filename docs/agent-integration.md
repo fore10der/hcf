@@ -32,8 +32,9 @@ Claude-style shape — check your client's MCP configuration docs.)
 | `list_executors` | `project?` | Executor discovery metadata: global definitions when `project` is omitted, effective project definitions (including overrides and legacy `[executor]`) when supplied; returns `{default_executor, executors:[{alias, description, source, timeout_seconds, max_attempts}]}` |
 | `submit_task` | `project`, `title`, `specification`, `executor?`, `follow_up_to?`, `position?` | Queue a standalone task or a follow-up (`append` default, or `next`); returns `{task_id, project, status, executor}` |
 | `list_tasks` | `project?` | Inbox with current states, attempt counts, stored `executor`, `depends_on` and `follow_ups` |
-| `get_task` | `task_id` | Full detail incl. stored `executor`, dependencies, validation, attempts, sessions and events |
-| `get_task_logs` | `task_id`, `after_seq?`, `attempt?`, `category?`, `limit?`, `include_thinking?` | Structured task logs with sequence pagination, filters and explicit thinking access |
+| `get_task` | `task_id` | Full detail incl. stored `executor`, dependencies, validation, attempts, sessions, events and Advisor summary (`advisory`, `advisor_runs`, `advisory_recorded`) |
+| `get_task_advisory` | `task_id`, `run?`, `round?`, `finding?`, `unresolved?` | Advisor review summaries, ordered round history, finding transitions, detailed finding history (statement, evidence, decisions with reasons, repair instructions, execution summary, validation outcome, candidate identity) and unresolved blockers |
+| `get_task_logs` | `task_id`, `after_seq?`, `attempt?`, `role?`, `round?`, `category?`, `limit?`, `include_thinking?` | Structured task logs with sequence pagination, role/round/category filters and explicit thinking access |
 | `remove_task` | `task_id` | Withdraw a queued or blocked task |
 | `retry_task` | `task_id` | Retry a failed task on its branch while keeping downstream tasks blocked |
 | `insert_fix` | `task_id`, `title`, `specification` | Insert a corrective task on the same branch before a failed task |
@@ -180,11 +181,49 @@ actions.
 `next_seq` as `after_seq` to continue incrementally, or page from `0` with
 `limit` (default 200, capped at 1000) to retrieve complete histories in
 bounded responses. `category` accepts `all`, `tools`, `validation`,
-`messages`, `output`, `lifecycle`, or `thinking`. Unfiltered retrieval
-includes thinking events by default for complete history; pass
+`messages`, `output`, `lifecycle`, `advisory`, or `thinking`. Unfiltered
+retrieval includes thinking events by default for complete history; pass
 `include_thinking: false` to exclude them or `category: "thinking"` to
-retrieve them explicitly. Filters by execution `attempt` are supported.
-Payloads are pre-redacted and contain complete tool results.
+retrieve them explicitly. Filters by execution `attempt`, recorded `role`
+(`executor` or `advisor`) and Advisor review `round` are supported, and
+compose with pagination and categories while preserving task sequence
+ordering. Each event carries its recorded `role`, `run` and `round` where
+applicable; historical rows without role evidence keep `role: null` rather
+than being assigned a role by guesswork. Review lifecycle events
+(`review_started`, `review_finished`, `review_skipped`, `review_failed`,
+`finding_created`, `finding_resolved`, `finding_rejected`,
+`review_exhausted`) appear in the same stream. Payloads are pre-redacted and
+contain complete tool results.
+
+`get_task_advisory` exposes the same persisted Advisor memory as
+`factory advisory`: `{task_id, recorded, legacy, available_runs, run,
+rounds, findings, note}`. `run` selects a prior manual-retry run (defaults to
+the latest); `round` selects all invocations of one round including
+interrupted/error attempts; `finding` returns full finding history with each
+resolution decision and reason, repair instructions and execution summary,
+validation outcome, candidate identity and final disposition; `unresolved`
+selects remaining blockers with their earlier evaluations. Legacy tasks
+return `recorded: false`; unknown explicit selectors are invalid-params
+errors, never approval. Example:
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_task_advisory","arguments":{"task_id":"TASK-042","unresolved":true}}}
+```
+
+```json
+{"task_id":"TASK-042","recorded":true,"legacy":false,"available_runs":[1],
+ "run":{"run_number":1,"status":"EXHAUSTED","review_outcome":"advisory_warnings","strict":false,"used_rounds":3,"allowed_rounds":3,"finding_counts":{"total":3,"open":1,"resolved":2},"unresolved":[{"id":"F2","statement":"...","requirement":"...","reason":"still missing guard","open_rounds":3}]},
+ "rounds":[...],"findings":[{"id":"F2","status":"open","statement":"...","evaluations":[{"round_number":2,"decision":"unresolved","reason":"..."}],"repairs":[{"round_number":1,"attempt_number":2,"instructions":"...","execution":{"attempt_outcome":"SUCCEEDED","validation_verdict":"PASS"}}]}],"note":null}
+```
+
+A successful task with advisory warnings returns `review_outcome` equal to
+`"advisory_warnings"` with `status: "EXHAUSTED"` and `strict: false` (the task
+itself is `SUCCEEDED` with unresolved warnings preserved in history). Strict
+exhaustion returns `review_outcome` equal to `"strict_exhaustion"` with
+`strict: true` and task outcome
+`EXHAUSTED` at the advisory stage with its worktree preserved. Approval,
+review execution failure and skipped review return `approved`,
+`execution_failure` and `skipped` respectively.
 
 Typical loop: the client runs its summarization command (for example
 `/summarize-feature`) to turn the conversation into a standalone Markdown

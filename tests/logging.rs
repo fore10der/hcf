@@ -12,7 +12,7 @@ use factory::config::ProjectConfig;
 use factory::executor::{shell_quote, CommandExecutor};
 use factory::git::Git;
 use factory::lifecycle;
-use factory::log_event::{LogEvent, LogKind, LogQuery};
+use factory::log_event::{LogEvent, LogKind, LogQuery, LogRole};
 use factory::log_reporter::LogReporter;
 use factory::orchestrator::Orchestrator;
 use factory::projects::Projects;
@@ -467,6 +467,9 @@ fn event(task: &str, seq: i64, attempt: Option<u32>, kind: LogKind, payload: ser
         task_id: task.to_string(),
         seq,
         attempt,
+        role: None,
+        run: None,
+        round: None,
         timestamp: Some(format!("2026-01-01T00:00:{:02}.000Z", seq)),
         kind,
         stream: None,
@@ -1251,4 +1254,271 @@ validation = true
     let logs_text = String::from_utf8_lossy(&logs.stdout);
     assert!(logs_text.contains("operation not permitted"), "{logs_text}");
     assert!(logs_text.contains("(deny file-write*)"), "{logs_text}");
+}
+
+#[tokio::test]
+async fn advisor_review_logs_carry_role_run_round_and_attempt_and_filter_chronologically() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let impl_path = script_dir.path().join("advisor-impl.sh");
+    std::fs::write(
+        &impl_path,
+        "#!/bin/sh\ncat >/dev/null\nprintf 'impl attempt %s\\n' \"$FACTORY_ATTEMPT\" | tee work.txt\n",
+    )
+    .unwrap();
+    let impl_command = format!("/bin/sh {}", shell_quote(&impl_path.to_string_lossy()));
+    let validation_path = script_dir.path().join("attempt-gate.sh");
+    std::fs::write(
+        &validation_path,
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+count_file="$dir/validation-count"
+n=0
+[ -f "$count_file" ] && n=$(cat "$count_file")
+n=$((n+1))
+echo "$n" > "$count_file"
+if [ "$n" = "1" ] || [ "$n" = "4" ]; then
+  echo "validation failure on attempt $n"
+  exit 1
+fi
+echo "validation pass on attempt $n"
+exit 0
+"#,
+    )
+    .unwrap();
+    let validation = format!("/bin/sh {}", shell_quote(&validation_path.to_string_lossy()));
+    let review_path = script_dir.path().join("advisor-review.sh");
+    std::fs::write(
+        &review_path,
+        r#"#!/bin/sh
+if [ "$FACTORY_ADVISOR_ROUND" = "1" ]; then
+  escaped='{\"verdict\":\"blockers\",\"findings\":[{\"basis\":\"requirement\",\"statement\":\"First blocker\",\"requirement\":\"Req 1\",\"evidence\":\"work.txt lacks guard\",\"location\":\"work.txt:1\",\"consequence\":\"unsafe\",\"expected\":\"guard present\"}]}'
+elif [ "$FACTORY_ADVISOR_ROUND" = "2" ]; then
+  escaped='{\"verdict\":\"blockers\",\"decisions\":[{\"id\":\"F1\",\"decision\":\"unresolved\",\"reason\":\"not fixed yet\"}],\"regressions\":[]}'
+else
+  escaped='{\"verdict\":\"approve\",\"decisions\":[{\"id\":\"F1\",\"decision\":\"resolved\",\"reason\":\"fixed in attempt 4 repair\"}],\"regressions\":[]}'
+fi
+printf '{"type":"tool_execution_start","toolCallId":"adv-read","toolName":"read","args":{"path":"work.txt"}}\n'
+printf '{"type":"tool_execution_end","toolCallId":"adv-read","toolName":"read","result":{"content":[{"type":"text","text":"advisor tool result"}],"details":null},"isError":false}\n'
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"stopReason":"stop","timestamp":1}}\n' "$escaped"
+"#,
+    )
+    .unwrap();
+    let review = format!("/bin/sh {}", shell_quote(&review_path.to_string_lossy()));
+    let config = format!(
+        r#"
+[project]
+name = "{{NAME}}"
+base_branch = "main"
+default_executor = "impl"
+
+[executors.impl]
+command = {impl_command:?}
+timeout_seconds = 30
+max_attempts = 5
+
+[validation]
+commands = [{validation:?}]
+timeout_seconds = 10
+
+[permissions]
+allow = ["file_write", "network", "subprocess"]
+
+[logging]
+format = "omp-json"
+thoughts = true
+tools = true
+tool_results = true
+validation = true
+
+[advisor]
+executor = "review"
+max_rounds = 3
+strict = false
+"#
+    );
+    let case = setup_case(&config).await;
+    let machine = format!(
+        "[executors.review]\ncommand = {review:?}\ntimeout_seconds = 30\nmax_attempts = 1\n"
+    );
+    std::fs::write(case.root.join("absent-machine.toml"), machine).unwrap();
+    let task = submit(&case, "Advisor logs", "# Spec\nAdvisor log ordering.\n").await;
+    let claimed = case.store.claim_next_task().await.unwrap().unwrap();
+    let done = run_claimed(&case, claimed, command_executor(&case)).await;
+    assert_eq!(done.outcome.as_deref(), Some("SUCCEEDED"), "{:?}", done.failure_detail);
+    assert_eq!(done.attempts_used, 5);
+
+    let events = all_events(&case.store, &task.id).await;
+    assert_eq!(
+        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        (1..=events.len() as i64).collect::<Vec<_>>()
+    );
+    let advisor_events: Vec<&LogEvent> = events
+        .iter()
+        .filter(|e| e.role == Some(LogRole::Advisor))
+        .collect();
+    assert!(!advisor_events.is_empty());
+    assert!(advisor_events.iter().all(|e| e.run == Some(1)));
+    let started: Vec<&LogEvent> = advisor_events
+        .iter()
+        .copied()
+        .filter(|e| e.kind == LogKind::ReviewStarted)
+        .collect();
+    assert_eq!(started.len(), 3);
+    assert_eq!(
+        started
+            .iter()
+            .map(|e| (e.attempt, e.round))
+            .collect::<Vec<_>>(),
+        vec![(Some(2), Some(1)), (Some(3), Some(2)), (Some(5), Some(3))]
+    );
+    let finished: Vec<&LogEvent> = advisor_events
+        .iter()
+        .copied()
+        .filter(|e| e.kind == LogKind::ReviewFinished)
+        .collect();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[0].payload["round"], 1);
+    assert_eq!(finished[0].payload["verdict"], "blockers");
+    assert_eq!(finished[1].payload["round"], 2);
+    assert_eq!(finished[2].payload["verdict"], "approve");
+    assert!(advisor_events
+        .iter()
+        .any(|e| e.kind == LogKind::FindingCreated
+            && e.round == Some(1)
+            && e.payload["id"] == "F1"));
+    assert!(advisor_events
+        .iter()
+        .any(|e| e.kind == LogKind::FindingRejected
+            && e.round == Some(2)
+            && e.payload["id"] == "F1"
+            && e.payload["reason"] == "not fixed yet"));
+    assert!(advisor_events
+        .iter()
+        .any(|e| e.kind == LogKind::FindingResolved
+            && e.round == Some(3)
+            && e.payload["id"] == "F1"));
+    // Reviewer tools and messages carry the advisor role, attempt, run and round.
+    let advisor_tool = advisor_events
+        .iter()
+        .find(|e| e.kind == LogKind::ToolStarted && e.round == Some(2))
+        .expect("advisor tool event");
+    assert_eq!(advisor_tool.attempt, Some(3));
+    assert_eq!(advisor_tool.role, Some(LogRole::Advisor));
+    assert_eq!(advisor_tool.payload["tool"], "read");
+    let advisor_message = advisor_events
+        .iter()
+        .find(|e| e.kind == LogKind::AgentMessage && e.round == Some(2))
+        .expect("advisor agent message");
+    assert!(advisor_message.payload["text"]
+        .as_str()
+        .unwrap()
+        .contains("not fixed yet"));
+    // Round 2 selects attempt 3's review and nothing else.
+    let round2: Vec<&LogEvent> = events
+        .iter()
+        .filter(|e| e.round == Some(2))
+        .collect();
+    assert!(!round2.is_empty());
+    assert!(round2
+        .iter()
+        .all(|e| e.attempt == Some(3) && e.role == Some(LogRole::Advisor)));
+    assert!(round2.iter().any(|e| e.kind == LogKind::ReviewFinished));
+    // Intervening validation failures on attempt 4 sit between round 2 and round 3.
+    let round2_finished = events
+        .iter()
+        .position(|e| e.kind == LogKind::ReviewFinished && e.round == Some(2))
+        .expect("round 2 finished event");
+    let attempt4_validation_failed = events
+        .iter()
+        .position(|e| {
+            e.kind == LogKind::ValidationFinished
+                && e.attempt == Some(4)
+                && e.payload["verdict"] == "FAIL"
+        })
+        .expect("attempt 4 validation failure event");
+    let round3_started = events
+        .iter()
+        .position(|e| e.kind == LogKind::ReviewStarted && e.round == Some(3))
+        .expect("round 3 started event");
+    assert!(round2_finished < attempt4_validation_failed);
+    assert!(attempt4_validation_failed < round3_started);
+    let executor_events: Vec<&LogEvent> = events
+        .iter()
+        .filter(|e| e.role == Some(LogRole::Executor))
+        .collect();
+    assert!(!executor_events.is_empty());
+    assert!(executor_events.iter().all(|e| e.round.is_none() && e.run == Some(1)));
+    assert!(executor_events
+        .iter()
+        .any(|e| e.kind == LogKind::GenericOutput
+            && e.payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("impl attempt 5")));
+
+    // CLI role and round filters compose with JSON and follow mode.
+    let advisor_round2_json = factory(
+        &case.root,
+        &["logs", &task.id, "--role", "advisor", "--round", "2", "--json"],
+    );
+    assert!(
+        advisor_round2_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&advisor_round2_json.stderr)
+    );
+    let filtered: Vec<LogEvent> =
+        serde_json::from_slice(&advisor_round2_json.stdout).unwrap();
+    assert!(!filtered.is_empty());
+    assert!(filtered.iter().all(|e| {
+        e.role == Some(LogRole::Advisor) && e.round == Some(2) && e.attempt == Some(3)
+    }));
+    let seqs: Vec<i64> = filtered.iter().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+    let follow = factory(
+        &case.root,
+        &["logs", &task.id, "--role", "advisor", "--round", "2", "--follow", "--json"],
+    );
+    assert!(follow.status.success(), "{}", String::from_utf8_lossy(&follow.stderr));
+    let followed: Vec<LogEvent> = String::from_utf8_lossy(&follow.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<LogEvent>(line).unwrap())
+        .collect();
+    assert_eq!(
+        followed.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        filtered.iter().map(|e| e.seq).collect::<Vec<_>>()
+    );
+    let executor_json = factory(
+        &case.root,
+        &["logs", &task.id, "--role", "executor", "--attempt", "4", "--json"],
+    );
+    assert!(executor_json.status.success());
+    let executor_filtered: Vec<LogEvent> =
+        serde_json::from_slice(&executor_json.stdout).unwrap();
+    assert!(executor_filtered.iter().all(|e| {
+        e.role == Some(LogRole::Executor) && e.attempt == Some(4)
+    }));
+    assert!(executor_filtered
+        .iter()
+        .any(|e| e.kind == LogKind::ValidationFinished && e.payload["verdict"] == "FAIL"));
+    let unknown_role = factory(&case.root, &["logs", &task.id, "--role", "nobody"]);
+    assert_eq!(unknown_role.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown_role.stderr).contains("expected executor or advisor"));
+    let advisory_only = factory(
+        &case.root,
+        &["logs", &task.id, "--only", "advisory", "--json"],
+    );
+    assert!(advisory_only.status.success());
+    let advisory_kinds: Vec<LogEvent> = serde_json::from_slice(&advisory_only.stdout).unwrap();
+    assert!(!advisory_kinds.is_empty());
+    assert!(advisory_kinds
+        .iter()
+        .all(|e| LogKind::advisory_kinds().contains(&e.kind)));
+    let human = factory(
+        &case.root,
+        &["logs", &task.id, "--role", "advisor", "--round", "2"],
+    );
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("role=advisor"), "{human_text}");
+    assert!(human_text.contains("run=1"), "{human_text}");
+    assert!(human_text.contains("round=2"), "{human_text}");
 }

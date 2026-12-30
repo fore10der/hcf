@@ -6,7 +6,7 @@ use sqlx::QueryBuilder;
 use std::path::{Path, PathBuf};
 
 use crate::error::{FactoryError, Result};
-use crate::log_event::{LogEvent, LogKind, LogQuery};
+use crate::log_event::{LogEvent, LogKind, LogQuery, LogRole};
 use crate::task::{Stage, TaskState};
 
 pub fn now_iso() -> String {
@@ -292,29 +292,87 @@ pub struct AdvisorReviewCompletion {
     pub run_finished_at: Option<String>,
 }
 
+/// One persisted repair invocation associated with an Advisor finding.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct AdvisorRepair {
+    pub id: i64,
+    pub run_id: i64,
+    pub round_number: u32,
+    pub finding_key: String,
+    pub attempt_number: u32,
+    /// Redacted repair instructions delivered for this finding.
+    pub instructions: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub attempt_outcome: Option<String>,
+    pub validation_verdict: Option<String>,
+    pub error_detail: Option<String>,
+}
+
+/// Finding counts by disposition for one Advisor run.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct AdvisorFindingCounts {
+    pub total: u32,
+    pub open: u32,
+    pub resolved: u32,
+}
+
 /// Display summary of one Advisor run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct AdvisorUnresolved {
     pub id: String,
     pub statement: String,
+    pub requirement: String,
+    pub location: Option<String>,
     pub reason: String,
+    pub discovered_round: u32,
+    pub open_rounds: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct AdvisorSummary {
     pub run_uid: String,
     pub run_number: u32,
     pub status: String,
+    /// Explicit outcome classification distinguishing approval, advisory
+    /// warnings, strict exhaustion, review failure and skipped review.
+    pub review_outcome: String,
     pub reviewer: Option<String>,
     pub used_rounds: u32,
     pub allowed_rounds: u32,
     pub max_rounds: u32,
     pub strict: bool,
+    pub duration_seconds: Option<i64>,
     pub exhaustion_cause: Option<String>,
     pub error_detail: Option<String>,
+    pub finding_counts: AdvisorFindingCounts,
+    pub candidate_identity: Option<String>,
     pub unresolved: Vec<AdvisorUnresolved>,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+/// Classify an Advisor run status without consulting current configuration.
+pub fn advisor_review_outcome(status: &str, strict: bool) -> &'static str {
+    match status {
+        "SKIPPED" => "skipped",
+        "APPROVED" => "approved",
+        "EXHAUSTED" if strict => "strict_exhaustion",
+        "EXHAUSTED" => "advisory_warnings",
+        "ERROR" => "execution_failure",
+        "INTERRUPTED" => "interrupted",
+        "IN_PROGRESS" => "in_progress",
+        _ => "unknown",
+    }
+}
+
+/// Whole-second duration between two persisted RFC 3339 timestamps.
+pub fn elapsed_seconds(started_at: &str, finished_at: Option<&str>) -> Option<i64> {
+    let finished = finished_at?;
+    let seconds = parse_ts(finished)
+        .signed_duration_since(parse_ts(started_at))
+        .num_seconds();
+    Some(seconds.max(0))
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -553,7 +611,30 @@ CREATE TABLE IF NOT EXISTS advisor_decisions (
 CREATE INDEX IF NOT EXISTS idx_advisor_decisions_run ON advisor_decisions(run_id);
 "#;
 
-const SCHEMA_VERSION: i64 = 8;
+const MIGRATION_V9: &str = r#"
+ALTER TABLE task_log_events ADD COLUMN role TEXT;
+ALTER TABLE task_log_events ADD COLUMN run_number INTEGER;
+ALTER TABLE task_log_events ADD COLUMN round_number INTEGER;
+CREATE INDEX IF NOT EXISTS idx_task_log_events_role
+    ON task_log_events(task_id, role);
+CREATE TABLE IF NOT EXISTS advisor_repairs (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            INTEGER NOT NULL REFERENCES advisor_runs(id),
+    round_number      INTEGER NOT NULL,
+    finding_key       TEXT NOT NULL,
+    attempt_number    INTEGER NOT NULL,
+    instructions      TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    finished_at       TEXT,
+    attempt_outcome   TEXT,
+    validation_verdict TEXT,
+    error_detail      TEXT,
+    UNIQUE(run_id, round_number, finding_key, attempt_number)
+);
+CREATE INDEX IF NOT EXISTS idx_advisor_repairs_run ON advisor_repairs(run_id);
+"#;
+
+const SCHEMA_VERSION: i64 = 9;
 
 /// Every column needed to construct a [`TaskRecord`].
 const TASK_COLUMNS: &str = "id, project_id, title, specification, state, submitted_at, started_at, \
@@ -1014,6 +1095,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 8");
             version = 8;
+        }
+        if version < 9 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V9.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(9_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 9");
+            version = 9;
         }
         let _ = version;
         Ok(())
@@ -2051,6 +2147,12 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
+            "DELETE FROM advisor_repairs WHERE run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "DELETE FROM advisor_decisions WHERE run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
         )
         .bind(id)
@@ -2707,6 +2809,24 @@ impl Store {
         .bind(&detail)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE advisor_repairs
+             SET finished_at = ?, attempt_outcome = ?,
+                 validation_verdict = ?, error_detail = ?
+             WHERE finished_at IS NULL AND attempt_number = ?
+               AND run_id = (
+                   SELECT id FROM advisor_runs
+                   WHERE task_id = ? ORDER BY run_number DESC LIMIT 1
+               )",
+        )
+        .bind(&attempt.finished_at)
+        .bind(&attempt.outcome)
+        .bind(&attempt.validation_verdict)
+        .bind(&attempt.error_detail)
+        .bind(attempt.attempt_number as i64)
+        .bind(&attempt.task_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -3155,11 +3275,9 @@ impl Store {
         Ok(row.map(AdvisorReviewRow::into_record))
     }
 
-    /// Display summaries for every Advisor run of a task, oldest first.
-    /// Tasks without review records return an empty vector (no invented
-    /// reviews for historical tasks).
-    pub async fn advisor_summaries(&self, task_id: &str) -> Result<Vec<AdvisorSummary>> {
-        let runs = sqlx::query_as::<_, AdvisorRunRow>(
+    /// All Advisor runs of a task, oldest first.
+    pub async fn advisor_runs(&self, task_id: &str) -> Result<Vec<AdvisorRun>> {
+        let rows = sqlx::query_as::<_, AdvisorRunRow>(
             "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
                     max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
              FROM advisor_runs WHERE task_id = ? ORDER BY run_number",
@@ -3167,54 +3285,125 @@ impl Store {
         .bind(task_id)
         .fetch_all(&self.pool)
         .await?;
+        Ok(rows.into_iter().map(AdvisorRunRow::into_record).collect())
+    }
+
+    /// Persist the per-finding repair instructions recorded before one repair
+    /// attempt. Idempotent per run/round/finding/attempt.
+    pub async fn record_advisor_repair(
+        &self,
+        run_id: i64,
+        round_number: u32,
+        finding_key: &str,
+        attempt_number: u32,
+        instructions: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO advisor_repairs
+                (run_id, round_number, finding_key, attempt_number, instructions, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(run_id)
+        .bind(round_number as i64)
+        .bind(finding_key)
+        .bind(attempt_number as i64)
+        .bind(instructions)
+        .bind(now_iso())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn advisor_repairs(&self, run_id: i64) -> Result<Vec<AdvisorRepair>> {
+        let rows = sqlx::query_as::<_, AdvisorRepairRow>(
+            "SELECT id, run_id, round_number, finding_key, attempt_number, instructions,
+                    created_at, finished_at, attempt_outcome, validation_verdict, error_detail
+             FROM advisor_repairs WHERE run_id = ? ORDER BY id",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(AdvisorRepairRow::into_record).collect())
+    }
+
+    /// Display summaries for every Advisor run of a task, oldest first.
+    /// Tasks without review records return an empty vector (no invented
+    /// reviews for historical tasks).
+    pub async fn advisor_summaries(&self, task_id: &str) -> Result<Vec<AdvisorSummary>> {
+        let runs = self.advisor_runs(task_id).await?;
         let mut out = Vec::new();
         for run in runs {
-            let run = run.into_record();
-            let used_rounds = self.advisor_completed_round_count(run.id).await?;
-            let error_detail: Option<String> = sqlx::query_as::<_, (Option<String>,)>(
-                "SELECT error_detail FROM advisor_reviews
-                 WHERE run_id = ? AND status = 'error' ORDER BY id DESC LIMIT 1",
-            )
-            .bind(run.id)
-            .fetch_optional(&self.pool)
-            .await?
-            .and_then(|(detail,)| detail);
+            let reviews = self.advisor_reviews(run.id).await?;
             let findings = self.advisor_findings(run.id).await?;
+            let decisions = self.advisor_decisions(run.id).await?;
+            let used_rounds = reviews
+                .iter()
+                .filter(|review| review.status == "completed")
+                .count() as u32;
+            let error_detail = reviews
+                .iter()
+                .rev()
+                .find(|review| review.status == "error")
+                .and_then(|review| review.error_detail.clone());
+            let candidate_identity = reviews
+                .iter()
+                .rev()
+                .find(|review| review.status == "completed")
+                .map(|review| review.candidate_identity.clone());
+            let total = findings.len() as u32;
+            let open_count = findings.iter().filter(|f| f.status == "open").count() as u32;
+            let resolved_count = findings
+                .iter()
+                .filter(|f| f.status == "resolved")
+                .count() as u32;
             let mut unresolved = Vec::new();
-            for finding in findings.into_iter().filter(|f| f.status == "open") {
-                let reason: Option<String> = sqlx::query_scalar(
-                    "SELECT reason FROM advisor_decisions
-                     WHERE run_id = ? AND finding_key = ?
-                     ORDER BY round_number DESC, id DESC LIMIT 1",
-                )
-                .bind(run.id)
-                .bind(&finding.finding_key)
-                .fetch_optional(&self.pool)
-                .await?;
-                let fallback_reason = format!(
-                    "unresolved {} blocker from round {}",
-                    finding.origin, finding.discovered_round
-                );
-                let reason = reason.unwrap_or(fallback_reason);
-                let id = finding.finding_key.clone();
-                let statement = finding.statement;
+            for finding in findings.iter().filter(|f| f.status == "open") {
+                let reason = decisions
+                    .iter()
+                    .rev()
+                    .find(|decision| decision.finding_key == finding.finding_key)
+                    .map(|decision| decision.reason.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "unresolved {} blocker from round {} (no later evaluation recorded)",
+                            finding.origin, finding.discovered_round
+                        )
+                    });
+                let open_rounds = if used_rounds >= finding.discovered_round {
+                    used_rounds - finding.discovered_round + 1
+                } else {
+                    1
+                };
                 unresolved.push(AdvisorUnresolved {
-                    id,
-                    statement,
+                    id: finding.finding_key.clone(),
+                    statement: finding.statement.clone(),
+                    requirement: finding.requirement.clone(),
+                    location: finding.location.clone(),
                     reason,
+                    discovered_round: finding.discovered_round,
+                    open_rounds,
                 });
             }
+            let review_outcome = advisor_review_outcome(&run.status, run.strict).to_string();
             out.push(AdvisorSummary {
                 run_uid: run.run_uid,
                 run_number: run.run_number,
                 status: run.status,
+                review_outcome,
                 reviewer: run.reviewer_alias,
                 used_rounds,
                 allowed_rounds: run.max_rounds,
                 max_rounds: run.max_rounds,
                 strict: run.strict,
+                duration_seconds: elapsed_seconds(&run.started_at, run.finished_at.as_deref()),
                 exhaustion_cause: run.exhaustion_cause,
                 error_detail,
+                finding_counts: AdvisorFindingCounts {
+                    total,
+                    open: open_count,
+                    resolved: resolved_count,
+                },
+                candidate_identity,
                 unresolved,
                 started_at: run.started_at,
                 finished_at: run.finished_at,
@@ -3283,8 +3472,9 @@ impl Store {
             if let Some(claim_generation) = execution_generation {
                 sqlx::query(
                     "INSERT OR IGNORE INTO task_log_events
-                        (task_id, seq, attempt, timestamp, kind, stream, payload)
-                     SELECT ?, ?, ?, ?, ?, ?, ?
+                        (task_id, seq, attempt, timestamp, kind, stream, payload,
+                         role, run_number, round_number)
+                     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                      WHERE EXISTS (
                          SELECT 1 FROM tasks
                          WHERE id = ? AND claim_generation = ?
@@ -3298,6 +3488,9 @@ impl Store {
                 .bind(event.kind.as_str())
                 .bind(&event.stream)
                 .bind(&payload)
+                .bind(event.role.map(|r| r.as_str()))
+                .bind(event.run.map(|r| r as i64))
+                .bind(event.round.map(|r| r as i64))
                 .bind(&event.task_id)
                 .bind(claim_generation)
                 .execute(&mut *tx)
@@ -3305,8 +3498,9 @@ impl Store {
             } else if require_task {
                 sqlx::query(
                     "INSERT OR IGNORE INTO task_log_events
-                        (task_id, seq, attempt, timestamp, kind, stream, payload)
-                     SELECT ?, ?, ?, ?, ?, ?, ?
+                        (task_id, seq, attempt, timestamp, kind, stream, payload,
+                         role, run_number, round_number)
+                     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                      WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?)",
                 )
                 .bind(&event.task_id)
@@ -3316,14 +3510,18 @@ impl Store {
                 .bind(event.kind.as_str())
                 .bind(&event.stream)
                 .bind(&payload)
+                .bind(event.role.map(|r| r.as_str()))
+                .bind(event.run.map(|r| r as i64))
+                .bind(event.round.map(|r| r as i64))
                 .bind(&event.task_id)
                 .execute(&mut *tx)
                 .await?;
             } else {
                 sqlx::query(
                     "INSERT OR IGNORE INTO task_log_events
-                        (task_id, seq, attempt, timestamp, kind, stream, payload)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (task_id, seq, attempt, timestamp, kind, stream, payload,
+                         role, run_number, round_number)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&event.task_id)
                 .bind(event.seq)
@@ -3332,6 +3530,9 @@ impl Store {
                 .bind(event.kind.as_str())
                 .bind(&event.stream)
                 .bind(&payload)
+                .bind(event.role.map(|r| r.as_str()))
+                .bind(event.run.map(|r| r as i64))
+                .bind(event.round.map(|r| r as i64))
                 .execute(&mut *tx)
                 .await?;
             }
@@ -3354,7 +3555,8 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut qb = QueryBuilder::new(
-            "SELECT task_id, seq, attempt, timestamp, kind, stream, payload
+            "SELECT task_id, seq, attempt, timestamp, kind, stream, payload,
+                    role, run_number, round_number
              FROM task_log_events WHERE task_id = ",
         );
         qb.push_bind(task_id);
@@ -3363,6 +3565,14 @@ impl Store {
         if let Some(attempt) = query.attempt {
             qb.push(" AND attempt = ");
             qb.push_bind(attempt as i64);
+        }
+        if let Some(role) = query.role {
+            qb.push(" AND role = ");
+            qb.push_bind(role.as_str());
+        }
+        if let Some(round) = query.round {
+            qb.push(" AND round_number = ");
+            qb.push_bind(round as i64);
         }
         if let Some(kinds) = &query.kinds {
             qb.push(" AND kind IN (");
@@ -3907,6 +4117,9 @@ struct LogEventRow {
     kind: String,
     stream: Option<String>,
     payload: String,
+    role: Option<String>,
+    run_number: Option<i64>,
+    round_number: Option<i64>,
 }
 
 impl LogEventRow {
@@ -3920,10 +4133,16 @@ impl LogEventRow {
                 Value::String(self.payload.clone()),
             )]))
         });
+        // Historical rows without recorded role/scope remain unknown rather
+        // than being attributed to a role without supporting evidence.
+        let role = self.role.as_deref().and_then(LogRole::parse);
         Ok(LogEvent {
             task_id: self.task_id,
             seq: self.seq,
             attempt: self.attempt.and_then(|a| u32::try_from(a).ok()),
+            role,
+            run: self.run_number.and_then(|r| u32::try_from(r).ok()),
+            round: self.round_number.and_then(|r| u32::try_from(r).ok()),
             timestamp: self.timestamp,
             kind,
             stream: self.stream,
@@ -4033,6 +4252,39 @@ impl AdvisorDecisionRow {
             decision: self.decision,
             reason: self.reason,
             created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AdvisorRepairRow {
+    id: i64,
+    run_id: i64,
+    round_number: i64,
+    finding_key: String,
+    attempt_number: i64,
+    instructions: String,
+    created_at: String,
+    finished_at: Option<String>,
+    attempt_outcome: Option<String>,
+    validation_verdict: Option<String>,
+    error_detail: Option<String>,
+}
+
+impl AdvisorRepairRow {
+    fn into_record(self) -> AdvisorRepair {
+        AdvisorRepair {
+            id: self.id,
+            run_id: self.run_id,
+            round_number: self.round_number.max(0) as u32,
+            finding_key: self.finding_key,
+            attempt_number: self.attempt_number.max(0) as u32,
+            instructions: self.instructions,
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+            attempt_outcome: self.attempt_outcome,
+            validation_verdict: self.validation_verdict,
+            error_detail: self.error_detail,
         }
     }
 }

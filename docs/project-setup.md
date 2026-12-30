@@ -225,10 +225,19 @@ For a valid candidate with Advisor review:
 | Timeout, process failure, isolation failure, or invalid response | Advisory status `ERROR`. Stop immediately with task outcome `ERROR`, preserve diagnostics and worktree, and make no commit, fallback approval or automatic retry. |
 
 `factory show TASK-ID` (and `--json`) reports the latest `advisory` status,
-used/allowed rounds, reviewer, exhaustion cause, error detail and unresolved
-finding IDs with reasons; JSON also lists all `advisor_runs` for the task's
-retry history. Tasks executed before Advisor records existed show no invented
-reviews.
+reviewer alias, effective strictness, status, used/allowed rounds, duration,
+finding counts by disposition, exhaustion cause, error detail, reviewed
+candidate identity and unresolved finding IDs with original statement,
+requirement criterion, location, last reason and rounds open; JSON also lists
+all `advisor_runs` for the task's retry history and distinguishes approval,
+completion with advisory warnings, strict exhaustion, execution failure and
+skipped review. `factory advisory TASK-ID` (with `--unresolved`, `--round N`,
+`--finding ID`, `--run N`, `--json`) reads the persisted Advisor memory for
+rounds, decisions, repair instructions and execution summaries, while
+`factory history TASK-ID` and `factory logs TASK-ID` with `--role advisor`
+or `--role executor` and `--round N` show the same evidence chronologically
+with real roles and review rounds. Tasks executed before Advisor records
+existed show no invented reviews and are never presented as approval.
 
 Manual `factory task retry` of a failed task starts a fresh advisor run with
 fresh budgets and memory (new run identity) while preserving prior run

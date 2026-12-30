@@ -2976,6 +2976,62 @@ fn init_permission_inheritance_reloads_without_rewriting_and_project_override_wi
     );
 }
 
+#[tokio::test]
+async fn advisory_cli_reports_legacy_absence_and_rejects_unknown_selectors_safely() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = init_repo(tmp.path());
+    let out = factory(&home, &repo, &["init"]);
+    assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+    let store = Store::open(&home.join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(tmp.path().join("absent-machine.toml"));
+    let project = store.list_projects().await.unwrap().into_iter().next().unwrap();
+    let task = Projects::new(&store)
+        .submit(&project.id, "Legacy task", "# Spec\nLegacy.\n")
+        .await
+        .unwrap();
+
+    let advisory = factory(&home, &repo, &["advisory", &task.id, "--json"]);
+    assert!(advisory.status.success(), "{}", String::from_utf8_lossy(&advisory.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&advisory.stdout).unwrap();
+    assert_eq!(report["recorded"], false);
+    assert_eq!(report["legacy"], true);
+    assert!(report["run"].is_null());
+    assert!(report["rounds"].as_array().unwrap().is_empty());
+    assert!(report["note"].as_str().unwrap().contains("not an approval"));
+
+    let advisory_text = factory(&home, &repo, &["advisory", &task.id]);
+    assert!(advisory_text.status.success());
+    let text = String::from_utf8_lossy(&advisory_text.stdout);
+    assert!(text.contains("no Advisor review records"), "{text}");
+    assert!(text.contains("not an approval"), "{text}");
+
+    let shown = factory(&home, &repo, &["show", &task.id, "--json"]);
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown_json["advisory_recorded"], false);
+    assert!(shown_json["advisory"].is_null());
+    assert_eq!(shown_json["advisor_runs"], serde_json::json!([]));
+    let show_text = String::from_utf8_lossy(&factory(&home, &repo, &["show", &task.id]).stdout).to_string();
+    assert!(show_text.contains("advisory:    not recorded"), "{show_text}");
+
+    let history = factory(&home, &repo, &["history", &task.id]);
+    assert!(history.status.success());
+    let history_text = String::from_utf8_lossy(&history.stdout);
+    assert!(history_text.contains("advisory review history: not recorded"), "{history_text}");
+    let history_json = factory(&home, &repo, &["history", &task.id, "--json"]);
+    let history_value: serde_json::Value = serde_json::from_slice(&history_json.stdout).unwrap();
+    assert_eq!(history_value["advisory_recorded"], false);
+    assert_eq!(history_value["advisor_runs"], serde_json::json!([]));
+
+    let unknown = factory(&home, &repo, &["advisory", "TASK-999"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let bad_role = factory(&home, &repo, &["logs", &task.id, "--role", "other"]);
+    assert_eq!(bad_role.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_role.stderr).contains("expected executor or advisor"));
+}
+
 #[cfg(unix)]
 fn worktree_of_path(task: &factory::storage::TaskRecord) -> std::path::PathBuf {
     Path::new(task.workspace_path.as_deref().unwrap()).join("worktree")

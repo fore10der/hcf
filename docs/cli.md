@@ -181,6 +181,19 @@ validation verdicts, executor output tail, and workspace path. Historical
 tasks with no recorded assignment display no alias and are never resolved
 through today's configured default.
 
+Advisor summary detail adds reviewer alias, effective strictness, status,
+rounds used/allowed, duration, finding counts by disposition
+(`finding_counts.total/open/resolved`), exhaustion cause and the reviewed
+candidate identity. Every remaining blocker lists its stable ID, original
+statement and requirement criterion, location when recorded, the last
+concrete reason and the number of rounds it has stayed open. The
+`review_outcome` field distinguishes `approved`, completion with advisory
+warnings (`advisory_warnings` for non-strict exhaustion that finalized
+successfully), `strict_exhaustion`, `execution_failure` and `skipped`.
+JSON also carries `advisory_recorded` and all retained `advisor_runs`.
+Tasks with no persisted Advisor records show `advisory: not recorded` and
+are never presented as approved.
+
 ### `factory remove <task>`
 
 Withdraw a **queued** or **blocked** task. Running tasks are never
@@ -251,20 +264,85 @@ Recovery transitions are appended to the durable local log
 Telegram success notifications (subject to the configured event list) and
 best-effort `*_failed` alerts; discard logs locally only.
 
-### `factory history <task>`
+### `factory history <task> [--json]`
 
 Chronological event log (submitted, claimed, workspace_created,
 attempt_started, executor_finished, attempt_finished, validation_skipped,
 result_*, delivered, …), followed by the per-attempt history table showing
 attempt number, attempt outcome, executor result, validation verdict and
-error detail.
+error detail, and then the Advisor review chronology.
 
-### `factory logs <task> [--follow] [--attempt N] [--only CATEGORY] [--tail N] [--json]`
+Each retained Advisor run is shown with a run boundary header (run number,
+identity, status/outcome, strictness, reviewer, rounds and duration), followed
+by every review invocation in order with mode, associated execution attempt,
+round number (and invocation index for repeated attempts at the same round),
+verdict or failure/interrupted status, duration, candidate identity and
+finding transitions (created, resolved, unresolved). Interrupted and invalid
+invocations are shown as such rather than as valid decisions. `--json`
+returns the same events, attempts and per-run advisory reports as structured
+JSON. Tasks without Advisor records note that no record exists instead of
+implying approval.
+
+### `factory advisory <task> [--run N] [--round N] [--finding ID] [--unresolved] [--json]`
+
+Inspect persisted Advisor memory without modifying the task. Default history
+lists rounds and findings in order with reviewer, strictness, status, rounds
+used/allowed, duration, exhaustion cause, finding counts, candidate identity
+and per-round finding transitions.
+
+Optional deterministic filters:
+
+- `--run N` — inspect a prior manual-retry run (defaults to the current or
+  latest run). Repeated round numbers and finding IDs are scoped to the
+  selected run.
+- `--round N` — only the review invocations (including interrupted/error
+  attempts) for round `N`, with their historical decisions and transitions.
+- `--finding ID` — detailed history for one stable finding ID: original
+  violated statement and criterion, expected behavior, evidence, location,
+  consequence, each resolution/unresolved evaluation with reason, reviewed
+  candidate identity and validation outcome, associated repair instructions
+  and execution summary, and final disposition.
+- `--unresolved` — remaining blockers in the selected run with their earlier
+  evaluations and repair history.
+- `--json` — emit the structured report.
+
+Missing explicit records (unknown run, round or finding) exit non-zero with
+`this is not an approval`; a legacy task with no Advisor records returns a
+clear `recorded: false`/legacy notice.
+
+Non-strict exhaustion that finalized successfully:
+
+```text
+$ factory show TASK-042
+advisory:    EXHAUSTED — completed with advisory warnings (rounds 3/3, reviewer advisor, non-strict, duration 4s)
+advisory findings: 3 total, 1 open, 2 resolved
+advisory unresolved blockers:
+  F2: Original statement of the unresolved defect (location: work.txt:1) [criterion: Requirement 2]
+      open for 3 round(s) since round 1; last reason: still missing the expected guard
+```
+
+Strict exhaustion fails the task with `EXHAUSTED` at the advisory stage and
+preserves the worktree for inspection:
+
+```text
+$ factory show TASK-043
+state:       failed
+outcome:     EXHAUSTED
+failure:     advisory — advisory blockers remain after 3/3 rounds ...
+advisory:    EXHAUSTED — strict exhaustion (rounds 3/3, reviewer advisor, strict, duration 3s)
+advisory exhaustion: round_budget
+advisory unresolved blockers:
+  F1: Missing required guard (location: work.txt:1) [criterion: Requirement 1]
+      open for 3 round(s) since round 1; last reason: guard still absent in round 3
+```
+
+### `factory logs <task> [--follow] [--attempt N] [--role ROLE] [--round N] [--only CATEGORY] [--tail N] [--json]`
 
 Display structured execution logs for a task from SQLite, in observed
 chronological order across execution, validation, automatic repairs,
 manual retries, pauses/resumes and worker restarts. Each event retains its
-timestamp, execution attempt, category, stream and payload.
+timestamp, execution attempt, recorded role (`executor` or `advisor`),
+Advisor run and review round where applicable, category, stream and payload.
 
 Options:
 
@@ -272,11 +350,22 @@ Options:
   events while the task is queued, running or validating, and drain
   remaining events before exiting at a terminal state.
 - `--attempt N` — only events associated with execution attempt `N`.
+- `--role ROLE` — restrict to `executor` or `advisor`. Agent output and
+  tools carry their real role, attempt, run and review round; historical
+  rows recorded without role evidence remain unfiltered-visible with a null
+  role and are never guessed into a role.
+- `--round N` — only events associated with Advisor review round `N`.
 - `--only CATEGORY` — restrict to `tools`, `validation`, `messages`,
-  `output` or `lifecycle`.
+  `output`, `lifecycle` or `advisory`.
 - `--tail N` — only the last `N` matching events.
 - `--json` — emit structured JSON events: a JSON array for historical
   retrieval, or one JSON object per line while following.
+
+Structured review lifecycle events are persisted in task sequence order:
+`review_started`, `review_finished`, `review_skipped`, `review_failed`,
+`finding_created`, `finding_resolved`, `finding_rejected` (continuing
+rejection/unresolved decision) and `review_exhausted`. Legacy logs remain
+readable with null role/run/round.
 
 Complete event history is retained in SQLite without truncation, rotation
 or expiration; `factory show` still keeps the bounded 8,000-byte

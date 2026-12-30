@@ -1093,12 +1093,12 @@ command = {command:?}
             .fetch_one(reopened.pool())
             .await
             .unwrap();
-        assert_eq!(version, 8);
-        let v8: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_version WHERE version = 8")
+        assert_eq!(version, 9);
+        let v9: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_version WHERE version = 9")
             .fetch_one(reopened.pool())
             .await
             .unwrap();
-        assert_eq!(v8, 1);
+        assert_eq!(v9, 1);
         let a2 = reopened.get_task(&a.id).await.unwrap().unwrap();
         assert_eq!(a2.executor_alias.as_deref(), Some("alpha"));
         let b2 = reopened.get_task(&b.id).await.unwrap().unwrap();
@@ -1192,12 +1192,12 @@ max_attempts = 1
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(version, 8, "pass {pass}");
-        let v8: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_version WHERE version = 8")
+        assert_eq!(version, 9, "pass {pass}");
+        let v9: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_version WHERE version = 9")
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(v8, 1, "pass {pass}");
+        assert_eq!(v9, 1, "pass {pass}");
 
         let historical = store.get_task("TASK-001").await.unwrap().unwrap();
         assert_eq!(historical.executor_alias, None);
@@ -1219,6 +1219,9 @@ max_attempts = 1
             .await
             .unwrap();
         assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].role, None);
+        assert_eq!(logs[0].run, None);
+        assert_eq!(logs[0].round, None);
         assert_eq!(
             logs[0].payload.get("text").and_then(|v| v.as_str()),
             Some("historical log")

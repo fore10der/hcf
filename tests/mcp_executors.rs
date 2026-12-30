@@ -254,6 +254,14 @@ max_attempts = 6
     let mut client = McpClient::start(&home);
 
     let listed_tools = client.request("tools/list", json!({}));
+    let advisory_tool = tool(&listed_tools, "get_task_advisory");
+    assert!(advisory_tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("Advisor"));
+    let logs_tool = tool(&listed_tools, "get_task_logs");
+    assert!(logs_tool["inputSchema"]["properties"].get("role").is_some());
+    assert!(logs_tool["inputSchema"]["properties"].get("round").is_some());
     let submit = tool(&listed_tools, "submit_task");
     let submit_description = submit["description"].as_str().unwrap();
     for expected in [
