@@ -461,6 +461,123 @@ SQLite, or logs. Notification delivery runs asynchronously inside the
 background worker from the transactional SQLite outbox with bounded retries
 and sanitized errors.
 
+### Advisor notification events
+
+Reviewed tasks enrich the existing terminal `completed` and `failed`
+notifications with the Advisor outcome, reviewer alias, rounds used/allowed,
+resolved and remaining blocker counts, exhaustion cause, outstanding finding
+IDs with concise statements and locations, and a safe error cause. Enabling
+`completed` or `failed` is enough; no new event names are required. Ordinary
+unreviewed tasks keep their existing message format.
+
+Two terminal advisory outcomes can also be selected independently, without
+the matching terminal task event:
+
+- `advisory_exhausted` — the Advisor run ended `EXHAUSTED` (strict exhaustion
+  fails the task; non-strict exhaustion finalizes with warnings).
+- `advisory_failed` — the Advisor run ended `ERROR` (timeout, process or
+  isolation failure, or malformed/inconsistent response).
+
+When both the matching terminal event (`completed` for a warning finalization
+or `failed` for strict exhaustion/error) and the advisory outcome are
+selected, HCF enqueues one combined terminal message instead of two.
+
+Three optional intermediate events are disabled unless named explicitly:
+
+- `advisory_started` — a review round started (includes round, rounds
+  remaining and attempts remaining).
+- `advisory_changes_requested` — blockers were committed and a repair
+  transition actually occurred; never sent when no repair will run.
+- `advisory_approved` — the review approved the candidate; approval alone
+  never claims a commit, and finalization reports the real task outcome.
+
+Example selection:
+
+```toml
+[notifications.telegram]
+enabled = true
+chat_id = "123456789"
+events = [
+  "completed",
+  "failed",
+  "interrupted",
+  "advisory_exhausted",
+  "advisory_failed",
+  "advisory_started",
+  "advisory_changes_requested",
+]
+```
+
+Example warning-finalization terminal message (combined `completed` +
+non-strict `advisory_exhausted`):
+
+```text
+✅ Task completed
+
+Project: hcf
+Task: TASK-042 — Add Telegram notifications
+Status: completed
+Commit: a3f82bc
+Advisor status: EXHAUSTED
+Reviewer: review
+Rounds: 3/3
+Blockers: 2 resolved, 1 remaining (3 total)
+Task outcome: SUCCEEDED
+Exhaustion cause: round_budget — round budget exhausted
+Open findings:
+- F2 [src/notifications.rs:120]: Missing retry bound for long unicode messages
+Advisory result: HCF committed with warnings (commit a3f82bc); unresolved blockers remain.
+Details: factory show TASK-042
+```
+
+Example strict-exhaustion failure terminal message:
+
+```text
+❌ Task failed
+
+Project: hcf
+Task: TASK-043 — Strict review task
+Status: failed
+Stage: advisory
+Reason: advisory blockers remain after 2/2 rounds ...
+Advisor status: EXHAUSTED
+Reviewer: review
+Rounds: 2/2
+Blockers: 0 resolved, 1 remaining (1 total)
+Task outcome: EXHAUSTED
+Exhaustion cause: attempt_budget — attempt budget exhausted
+Open findings:
+- F1 [src/lib.rs:42]: Guard is bypassed on empty input
+Advisory result: HCF stopped for review; no commit was created. Unresolved blockers remain.
+Details: factory show TASK-043
+```
+
+Example Advisor error terminal message (`failed` + `advisory_failed`):
+
+```text
+❌ Task failed
+
+Project: hcf
+Task: TASK-044 — Review timeout
+Status: failed
+Stage: advisory
+Advisor status: ERROR
+Reviewer: review
+Rounds: 0/3
+Blockers: 0 resolved, 0 remaining (0 total)
+Task outcome: ERROR
+Advisor error: timeout — reviewer timed out; check the reviewer timeout setting and retry the task
+Advisory result: HCF stopped on advisory error; no commit was created and the work is preserved for review.
+Details: factory show TASK-044
+```
+
+Long finding lists are shortened to fit Telegram's 4096-character limit while
+keeping the total, resolved/remaining counts, the omitted finding count and a
+`factory show <task>` reference. Advisor content is redacted with the
+configured secret values; raw agent output, prompts and complete
+specifications are never sent. Delivery failures and retries never change the
+review result or task outcome.
+
 ## Background service
 
 Both platforms manage the worker through the same CLI commands, using the

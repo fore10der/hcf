@@ -375,6 +375,88 @@ pub fn elapsed_seconds(started_at: &str, finished_at: Option<&str>) -> Option<i6
     Some(seconds.max(0))
 }
 
+/// Build the display summary for one persisted Advisor run. Used both by the
+/// inspection surfaces and by notification rendering inside transactions.
+fn build_advisor_summary(
+    run: AdvisorRun,
+    reviews: &[AdvisorReview],
+    findings: &[AdvisorFinding],
+    decisions: &[AdvisorDecision],
+) -> AdvisorSummary {
+    let used_rounds = reviews
+        .iter()
+        .filter(|review| review.status == "completed")
+        .count() as u32;
+    let error_detail = reviews
+        .iter()
+        .rev()
+        .find(|review| review.status == "error")
+        .and_then(|review| review.error_detail.clone());
+    let candidate_identity = reviews
+        .iter()
+        .rev()
+        .find(|review| review.status == "completed")
+        .map(|review| review.candidate_identity.clone());
+    let total = findings.len() as u32;
+    let open_count = findings.iter().filter(|f| f.status == "open").count() as u32;
+    let resolved_count = findings
+        .iter()
+        .filter(|f| f.status == "resolved")
+        .count() as u32;
+    let mut unresolved = Vec::new();
+    for finding in findings.iter().filter(|f| f.status == "open") {
+        let reason = decisions
+            .iter()
+            .rev()
+            .find(|decision| decision.finding_key == finding.finding_key)
+            .map(|decision| decision.reason.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "unresolved {} blocker from round {} (no later evaluation recorded)",
+                    finding.origin, finding.discovered_round
+                )
+            });
+        let open_rounds = if used_rounds >= finding.discovered_round {
+            used_rounds - finding.discovered_round + 1
+        } else {
+            1
+        };
+        unresolved.push(AdvisorUnresolved {
+            id: finding.finding_key.clone(),
+            statement: finding.statement.clone(),
+            requirement: finding.requirement.clone(),
+            location: finding.location.clone(),
+            reason,
+            discovered_round: finding.discovered_round,
+            open_rounds,
+        });
+    }
+    let review_outcome = advisor_review_outcome(&run.status, run.strict).to_string();
+    AdvisorSummary {
+        run_uid: run.run_uid,
+        run_number: run.run_number,
+        status: run.status,
+        review_outcome,
+        reviewer: run.reviewer_alias,
+        used_rounds,
+        allowed_rounds: run.max_rounds,
+        max_rounds: run.max_rounds,
+        strict: run.strict,
+        duration_seconds: elapsed_seconds(&run.started_at, run.finished_at.as_deref()),
+        exhaustion_cause: run.exhaustion_cause,
+        error_detail,
+        finding_counts: AdvisorFindingCounts {
+            total,
+            open: open_count,
+            resolved: resolved_count,
+        },
+        candidate_identity,
+        unresolved,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct TaskEvent {
     pub task_id: String,
@@ -396,6 +478,11 @@ pub struct NotificationRecord {
     pub last_error: Option<String>,
     pub created_at: String,
     pub delivered_at: Option<String>,
+    /// Originating Advisor run/round binding when applicable. Content is
+    /// rendered at enqueue time and never rewritten by later task changes.
+    pub run_id: Option<i64>,
+    pub run_number: Option<u32>,
+    pub round_number: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -634,7 +721,16 @@ CREATE TABLE IF NOT EXISTS advisor_repairs (
 CREATE INDEX IF NOT EXISTS idx_advisor_repairs_run ON advisor_repairs(run_id);
 "#;
 
-const SCHEMA_VERSION: i64 = 9;
+const MIGRATION_V10: &str = r#"
+ALTER TABLE notifications ADD COLUMN run_id INTEGER;
+ALTER TABLE notifications ADD COLUMN run_number INTEGER;
+ALTER TABLE notifications ADD COLUMN round_number INTEGER;
+ALTER TABLE notifications ADD COLUMN dedupe_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe
+    ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL;
+"#;
+
+const SCHEMA_VERSION: i64 = 10;
 
 /// Every column needed to construct a [`TaskRecord`].
 const TASK_COLUMNS: &str = "id, project_id, title, specification, state, submitted_at, started_at, \
@@ -1110,6 +1206,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 9");
             version = 9;
+        }
+        if version < 10 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V10.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(10_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 10");
+            version = 10;
         }
         let _ = version;
         Ok(())
@@ -1826,8 +1937,7 @@ impl Store {
             .bind(&at)
             .execute(&mut *tx)
             .await?;
-        Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), &row.id, "running")
-            .await?;
+        self.enqueue_notification(&mut tx, &row.id, "running").await?;
         tx.commit().await?;
         let mut rec = row.into_record();
         rec.state = TaskState::Running;
@@ -1908,13 +2018,18 @@ impl Store {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
-        let outcome: Option<String> = sqlx::query_scalar("SELECT outcome FROM tasks WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if let Some(event) = notification_event_for(to, outcome.as_deref()) {
-            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+        let (outcome, generation): (Option<String>, i64) =
+            sqlx::query_as("SELECT outcome, claim_generation FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
                 .await?;
+        if let Some(event) = notification_event_for(to, outcome.as_deref()) {
+            if matches!(event, "completed" | "failed" | "interrupted") {
+                self.enqueue_terminal_notification(&mut tx, id, event, generation)
+                    .await?;
+            } else {
+                self.enqueue_notification(&mut tx, id, event).await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -1962,8 +2077,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         if let Some(event) = event {
-            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
-                .await?;
+            self.enqueue_notification(&mut tx, id, event).await?;
         }
         tx.commit().await?;
         self.get_task(id)
@@ -2082,8 +2196,7 @@ impl Store {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
-        Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, "retried")
-            .await?;
+        self.enqueue_notification(&mut tx, id, "retried").await?;
         tx.commit().await?;
         self.get_task(id)
             .await?
@@ -2365,7 +2478,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         if let Some(event) = notification_event_for(result, outcome) {
-            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
+            self.enqueue_terminal_notification(&mut tx, id, event, generation)
                 .await?;
         }
         if let Some((attempt, payload)) = success_log {
@@ -2634,8 +2747,7 @@ impl Store {
         if let Some(event) =
             notification_event_for(TaskState::Validating, outcome.as_deref())
         {
-            Self::enqueue_notification(&mut tx, self.machine_config_path.as_deref(), id, event)
-                .await?;
+            self.enqueue_notification(&mut tx, id, event).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -2664,6 +2776,7 @@ impl Store {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
+        self.enqueue_advisory_changes_requested(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2697,6 +2810,7 @@ impl Store {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
+        self.enqueue_advisory_changes_requested(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2980,6 +3094,13 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let id = inserted.last_insert_rowid();
+        self.enqueue_advisory_started(
+            &mut tx,
+            task_id,
+            start.round_number,
+            start.attempt_number,
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(id))
     }
@@ -3081,6 +3202,9 @@ impl Store {
         .bind(completion.run_id)
         .execute(&mut *tx)
         .await?;
+        if completion.run_status == "APPROVED" {
+            self.enqueue_advisory_approved(&mut tx, task_id).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -3336,78 +3460,7 @@ impl Store {
             let reviews = self.advisor_reviews(run.id).await?;
             let findings = self.advisor_findings(run.id).await?;
             let decisions = self.advisor_decisions(run.id).await?;
-            let used_rounds = reviews
-                .iter()
-                .filter(|review| review.status == "completed")
-                .count() as u32;
-            let error_detail = reviews
-                .iter()
-                .rev()
-                .find(|review| review.status == "error")
-                .and_then(|review| review.error_detail.clone());
-            let candidate_identity = reviews
-                .iter()
-                .rev()
-                .find(|review| review.status == "completed")
-                .map(|review| review.candidate_identity.clone());
-            let total = findings.len() as u32;
-            let open_count = findings.iter().filter(|f| f.status == "open").count() as u32;
-            let resolved_count = findings
-                .iter()
-                .filter(|f| f.status == "resolved")
-                .count() as u32;
-            let mut unresolved = Vec::new();
-            for finding in findings.iter().filter(|f| f.status == "open") {
-                let reason = decisions
-                    .iter()
-                    .rev()
-                    .find(|decision| decision.finding_key == finding.finding_key)
-                    .map(|decision| decision.reason.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "unresolved {} blocker from round {} (no later evaluation recorded)",
-                            finding.origin, finding.discovered_round
-                        )
-                    });
-                let open_rounds = if used_rounds >= finding.discovered_round {
-                    used_rounds - finding.discovered_round + 1
-                } else {
-                    1
-                };
-                unresolved.push(AdvisorUnresolved {
-                    id: finding.finding_key.clone(),
-                    statement: finding.statement.clone(),
-                    requirement: finding.requirement.clone(),
-                    location: finding.location.clone(),
-                    reason,
-                    discovered_round: finding.discovered_round,
-                    open_rounds,
-                });
-            }
-            let review_outcome = advisor_review_outcome(&run.status, run.strict).to_string();
-            out.push(AdvisorSummary {
-                run_uid: run.run_uid,
-                run_number: run.run_number,
-                status: run.status,
-                review_outcome,
-                reviewer: run.reviewer_alias,
-                used_rounds,
-                allowed_rounds: run.max_rounds,
-                max_rounds: run.max_rounds,
-                strict: run.strict,
-                duration_seconds: elapsed_seconds(&run.started_at, run.finished_at.as_deref()),
-                exhaustion_cause: run.exhaustion_cause,
-                error_detail,
-                finding_counts: AdvisorFindingCounts {
-                    total,
-                    open: open_count,
-                    resolved: resolved_count,
-                },
-                candidate_identity,
-                unresolved,
-                started_at: run.started_at,
-                finished_at: run.finished_at,
-            });
+            out.push(build_advisor_summary(run, &reviews, &findings, &decisions));
         }
         Ok(out)
     }
@@ -3805,6 +3858,40 @@ impl Store {
             .collect()
     }
 
+    /// Secret values redacted from outbox notification content: configured
+    /// injected secrets plus the Telegram bot token when notifications are
+    /// enabled. Missing credentials never fail enqueueing.
+    fn resolve_notification_redaction_secrets(&self) -> Vec<String> {
+        let mut secrets = self.resolve_redaction_secrets();
+        let Ok(config) = self.load_machine_config() else {
+            return secrets;
+        };
+        if !config.notifications.telegram.enabled {
+            return secrets;
+        }
+        let native = crate::secrets::NativeCredentialStore;
+        let credentials: &dyn crate::secrets::CredentialStore = match &self.credentials {
+            Some(store) => store.as_ref(),
+            None => &native,
+        };
+        let token = match &self.env_provider {
+            Some(provider) => {
+                crate::notifications::resolve_telegram_token(&config, credentials, provider.as_ref())
+            }
+            None => crate::notifications::resolve_telegram_token(
+                &config,
+                credentials,
+                &crate::secrets::system_env,
+            ),
+        };
+        if let Ok(token) = token {
+            if !token.is_empty() && !secrets.iter().any(|existing| existing == &token) {
+                secrets.push(token);
+            }
+        }
+        secrets
+    }
+
     // ----- notification outbox -----
 
     /// Insert one pending notification into the outbox within `tx`, when
@@ -3813,80 +3900,319 @@ impl Store {
     /// The caller owns the transaction, so the task state update and the
     /// outbox row commit or roll back together (transactional outbox).
     async fn enqueue_notification(
+        &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        config_path: Option<&Path>,
         task_id: &str,
         event: &str,
     ) -> Result<()> {
-        let loaded = match config_path {
-            Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
-            None => crate::secrets::MachineConfig::load_runtime(),
+        let Some(telegram) = load_telegram_config(self.machine_config_path.as_deref()) else {
+            return Ok(());
         };
-        let config = match loaded {
-            Ok(config) => config,
-            Err(e) => {
-                tracing::warn!("cannot load notification configuration: {e}");
-                return Ok(());
-            }
-        };
-        let telegram = config.notifications.telegram;
         if !telegram.enabled || !telegram.event_enabled(event) {
             return Ok(());
         }
-        let Some(row) = sqlx::query_as::<_, NotificationTaskRow>(
-            "SELECT t.id, t.project_id, t.title, COALESCE(p.name, t.project_id) AS project_name,
-                    t.started_at, t.finished_at, t.failure_stage, t.failure_detail,
-                    t.branch, t.commit_ref
-             FROM tasks t
-             LEFT JOIN projects p ON p.id = t.project_id
-             WHERE t.id = ?",
-        )
-        .bind(task_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        else {
+        let Some(row) = notification_task_row_tx(tx, task_id).await? else {
             return Ok(());
         };
-        let duration_secs = match (&row.started_at, &row.finished_at) {
-            (Some(start), Some(end)) => Some((parse_ts(end) - parse_ts(start)).num_seconds()),
-            (Some(start), None) if event != "running" => {
-                Some((Utc::now() - parse_ts(start)).num_seconds())
-            }
-            _ => None,
+        let duration_secs = notification_duration_secs(&row, event);
+        let details = notification_details(event, &row, duration_secs);
+        let secrets = self.resolve_notification_redaction_secrets();
+        let message =
+            redact_notification_text(&secrets, &crate::notifications::format_message(&details));
+        let meta = NotificationMeta {
+            run_id: None,
+            run_number: None,
+            round_number: None,
+            dedupe_key: None,
         };
-        let message = crate::notifications::format_message(&crate::notifications::NotificationDetails {
+        insert_outbox_row(
+            tx,
+            task_id,
+            Some(&row.project_id),
             event,
-            project: &row.project_name,
-            task_id: &row.id,
-            title: &row.title,
-            branch: row.branch.as_deref(),
-            duration_secs,
-            commit: row.commit_ref.as_deref(),
-            failure_stage: row.failure_stage.as_deref(),
-            failure_reason: row.failure_detail.as_deref(),
-        });
-        let now = now_iso_millis();
-        sqlx::query(
-            "INSERT INTO notifications
-                (task_id, project_id, event, message, status, attempts, next_attempt_at, created_at)
-             VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+            &message,
+            &meta,
         )
-        .bind(task_id)
-        .bind(&row.project_id)
-        .bind(event)
-        .bind(&message)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
+        .await
+    }
+
+    /// Enqueue a terminal task notification enriched with Advisor outcome
+    /// detail for reviewed tasks. When a matching advisory outcome event
+    /// (`advisory_exhausted` or `advisory_failed`) is also selected, the
+    /// combined terminal message is enqueued once; when only the advisory
+    /// outcome event is selected, one advisory notification is enqueued.
+    async fn enqueue_terminal_notification(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+        event: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let Some(telegram) = load_telegram_config(self.machine_config_path.as_deref()) else {
+            return Ok(());
+        };
+        if !telegram.enabled {
+            return Ok(());
+        }
+        let advisor = advisor_notification_data_tx(tx, task_id).await?;
+        let status = advisor
+            .as_ref()
+            .map(|data| data.run.status.as_str())
+            .unwrap_or("");
+        let reviewed = matches!(status, "APPROVED" | "EXHAUSTED" | "ERROR");
+        let advisory_event = if reviewed {
+            match status {
+                "EXHAUSTED" => Some("advisory_exhausted"),
+                "ERROR" => Some("advisory_failed"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let terminal_enabled = telegram.event_enabled(event);
+        let advisory_enabled = advisory_event
+            .map(|candidate| telegram.event_enabled(candidate))
+            .unwrap_or(false);
+        if !terminal_enabled && !advisory_enabled {
+            return Ok(());
+        }
+        let chosen_event = if terminal_enabled {
+            event
+        } else {
+            advisory_event.unwrap_or(event)
+        };
+        let Some(row) = notification_task_row_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        let duration_secs = notification_duration_secs(&row, event);
+        let secrets = self.resolve_notification_redaction_secrets();
+        let message = match advisor.as_ref().filter(|_| reviewed) {
+            Some(data) => build_advisor_notice_message(
+                &row,
+                chosen_event,
+                "outcome",
+                data,
+                &secrets,
+                data.latest_round,
+                Some(data.summary.max_rounds),
+                None,
+                None,
+                Some(event),
+                duration_secs,
+            ),
+            None => {
+                let details = notification_details(event, &row, duration_secs);
+                crate::notifications::format_message(&details)
+            }
+        };
+        let message = redact_notification_text(&secrets, &message);
+        let dedupe = if terminal_enabled {
+            format!("result:{task_id}:{generation}:{event}")
+        } else if let Some(data) = advisor.as_ref() {
+            format!("{chosen_event}:{}", data.run.run_uid)
+        } else {
+            format!("result:{task_id}:{generation}:{event}")
+        };
+        let meta = NotificationMeta {
+            run_id: advisor.as_ref().map(|data| data.run.id),
+            run_number: advisor.as_ref().map(|data| data.run.run_number),
+            round_number: advisor.as_ref().and_then(|data| data.latest_round),
+            dedupe_key: Some(dedupe.as_str()),
+        };
+        insert_outbox_row(
+            tx,
+            task_id,
+            Some(&row.project_id),
+            chosen_event,
+            &message,
+            &meta,
+        )
+        .await
+    }
+
+    /// Opt-in notification for one started Advisor review round.
+    async fn enqueue_advisory_started(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+        round_number: u32,
+        attempt_number: u32,
+    ) -> Result<()> {
+        let Some(telegram) = load_telegram_config(self.machine_config_path.as_deref()) else {
+            return Ok(());
+        };
+        if !telegram.enabled || !telegram.event_enabled("advisory_started") {
+            return Ok(());
+        }
+        let Some(data) = advisor_notification_data_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        let Some(row) = notification_task_row_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        let secrets = self.resolve_notification_redaction_secrets();
+        let allowed = data.summary.max_rounds;
+        let message = build_advisor_notice_message(
+            &row,
+            "advisory_started",
+            "started",
+            &data,
+            &secrets,
+            Some(round_number),
+            Some(allowed),
+            Some(allowed.saturating_sub(round_number)),
+            row.max_attempts
+                .map(|max| (max.max(0) as u32).saturating_sub(attempt_number)),
+            None,
+            None,
+        );
+        let message = redact_notification_text(&secrets, &message);
+        let dedupe = format!("advisory_started:{}:{round_number}", data.run.run_uid);
+        let meta = NotificationMeta {
+            run_id: Some(data.run.id),
+            run_number: Some(data.run.run_number),
+            round_number: Some(round_number),
+            dedupe_key: Some(dedupe.as_str()),
+        };
+        insert_outbox_row(
+            tx,
+            task_id,
+            Some(&row.project_id),
+            "advisory_started",
+            &message,
+            &meta,
+        )
+        .await
+    }
+
+    /// Opt-in notification that a committed repair transition follows Advisor
+    /// blockers. Called inside the repair transaction so a rejected or stale
+    /// transition never announces a repair.
+    async fn enqueue_advisory_changes_requested(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+    ) -> Result<()> {
+        let Some(telegram) = load_telegram_config(self.machine_config_path.as_deref()) else {
+            return Ok(());
+        };
+        if !telegram.enabled || !telegram.event_enabled("advisory_changes_requested") {
+            return Ok(());
+        }
+        let Some(data) = advisor_notification_data_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        if data.run.status != "IN_PROGRESS" || data.summary.finding_counts.open == 0 {
+            return Ok(());
+        }
+        let Some(round) = data.latest_round else {
+            return Ok(());
+        };
+        let Some(row) = notification_task_row_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        let secrets = self.resolve_notification_redaction_secrets();
+        let allowed = data.summary.max_rounds;
+        let message = build_advisor_notice_message(
+            &row,
+            "advisory_changes_requested",
+            "changes_requested",
+            &data,
+            &secrets,
+            Some(round),
+            Some(allowed),
+            Some(allowed.saturating_sub(round)),
+            row.max_attempts
+                .map(|max| {
+                    (max.max(0) as u32).saturating_sub(row.attempts_used.max(0) as u32)
+                }),
+            None,
+            None,
+        );
+        let message = redact_notification_text(&secrets, &message);
+        let dedupe = format!(
+            "advisory_changes_requested:{}:{round}",
+            data.run.run_uid
+        );
+        let meta = NotificationMeta {
+            run_id: Some(data.run.id),
+            run_number: Some(data.run.run_number),
+            round_number: Some(round),
+            dedupe_key: Some(dedupe.as_str()),
+        };
+        insert_outbox_row(
+            tx,
+            task_id,
+            Some(&row.project_id),
+            "advisory_changes_requested",
+            &message,
+            &meta,
+        )
+        .await
+    }
+
+    /// Opt-in notification for an approved Advisor review. Approval alone
+    /// never claims a commit; finalization reports the actual task outcome.
+    async fn enqueue_advisory_approved(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+    ) -> Result<()> {
+        let Some(telegram) = load_telegram_config(self.machine_config_path.as_deref()) else {
+            return Ok(());
+        };
+        if !telegram.enabled || !telegram.event_enabled("advisory_approved") {
+            return Ok(());
+        }
+        let Some(data) = advisor_notification_data_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        if data.run.status != "APPROVED" {
+            return Ok(());
+        }
+        let Some(row) = notification_task_row_tx(tx, task_id).await? else {
+            return Ok(());
+        };
+        let secrets = self.resolve_notification_redaction_secrets();
+        let round = data.latest_round.unwrap_or(data.summary.used_rounds);
+        let message = build_advisor_notice_message(
+            &row,
+            "advisory_approved",
+            "approved",
+            &data,
+            &secrets,
+            Some(round),
+            Some(data.summary.max_rounds),
+            Some(0),
+            None,
+            None,
+            None,
+        );
+        let message = redact_notification_text(&secrets, &message);
+        let dedupe = format!("advisory_approved:{}:{round}", data.run.run_uid);
+        let meta = NotificationMeta {
+            run_id: Some(data.run.id),
+            run_number: Some(data.run.run_number),
+            round_number: Some(round),
+            dedupe_key: Some(dedupe.as_str()),
+        };
+        insert_outbox_row(
+            tx,
+            task_id,
+            Some(&row.project_id),
+            "advisory_approved",
+            &message,
+            &meta,
+        )
+        .await
     }
 
     /// Pending notifications whose retry time has arrived.
     pub async fn due_notifications(&self, now: &str, limit: i64) -> Result<Vec<NotificationRecord>> {
         let rows = sqlx::query_as::<_, NotificationRow>(
             "SELECT id, task_id, project_id, event, message, status, attempts,
-                    next_attempt_at, last_error, created_at, delivered_at
+                    next_attempt_at, last_error, created_at, delivered_at,
+                    run_id, run_number, round_number
              FROM notifications
              WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
              ORDER BY id LIMIT ?",
@@ -3902,7 +4228,8 @@ impl Store {
     pub async fn list_notifications(&self) -> Result<Vec<NotificationRecord>> {
         let rows = sqlx::query_as::<_, NotificationRow>(
             "SELECT id, task_id, project_id, event, message, status, attempts,
-                    next_attempt_at, last_error, created_at, delivered_at
+                    next_attempt_at, last_error, created_at, delivered_at,
+                    run_id, run_number, round_number
              FROM notifications ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -4010,6 +4337,267 @@ fn notification_event_for(to: TaskState, outcome: Option<&str>) -> Option<&'stat
     }
 }
 
+struct AdvisorNotificationData {
+    run: AdvisorRun,
+    summary: AdvisorSummary,
+    error_kind: Option<String>,
+    latest_round: Option<u32>,
+}
+
+struct NotificationMeta<'a> {
+    run_id: Option<i64>,
+    run_number: Option<u32>,
+    round_number: Option<u32>,
+    dedupe_key: Option<&'a str>,
+}
+
+fn load_telegram_config(config_path: Option<&Path>) -> Option<crate::secrets::TelegramConfig> {
+    let loaded = match config_path {
+        Some(path) => crate::secrets::MachineConfig::load_runtime_from(path),
+        None => crate::secrets::MachineConfig::load_runtime(),
+    };
+    match loaded {
+        Ok(config) => Some(config.notifications.telegram),
+        Err(e) => {
+            tracing::warn!("cannot load notification configuration: {e}");
+            None
+        }
+    }
+}
+
+async fn notification_task_row_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: &str,
+) -> Result<Option<NotificationTaskRow>> {
+    let row = sqlx::query_as::<_, NotificationTaskRow>(
+        "SELECT t.id, t.project_id, t.title, COALESCE(p.name, t.project_id) AS project_name,
+                t.started_at, t.finished_at, t.failure_stage, t.failure_detail,
+                t.branch, t.commit_ref, t.outcome, t.max_attempts, t.attempts_used
+         FROM tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.id = ?",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+async fn advisor_notification_data_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: &str,
+) -> Result<Option<AdvisorNotificationData>> {
+    let retries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'manual_retry'",
+    )
+    .bind(task_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let run_number = retries.max(0) as u32 + 1;
+    let run_row = sqlx::query_as::<_, AdvisorRunRow>(
+        "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
+         FROM advisor_runs WHERE task_id = ? AND run_number = ?",
+    )
+    .bind(task_id)
+    .bind(run_number as i64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(run_row) = run_row else {
+        return Ok(None);
+    };
+    let run = run_row.into_record();
+    let review_rows = sqlx::query_as::<_, AdvisorReviewRow>(
+        "SELECT id, run_id, round_number, mode, attempt_number, started_at, finished_at,
+                status, verdict, error_kind, error_detail, candidate_identity,
+                spec_identity, validation_json, context_json, response_json,
+                repair_context_json
+         FROM advisor_reviews WHERE run_id = ? ORDER BY id",
+    )
+    .bind(run.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let reviews: Vec<AdvisorReview> = review_rows
+        .into_iter()
+        .map(AdvisorReviewRow::into_record)
+        .collect();
+    let finding_rows = sqlx::query_as::<_, AdvisorFindingRow>(
+        "SELECT id, run_id, finding_key, origin, basis, statement, requirement,
+                evidence, location, consequence, expected, causal_evidence,
+                discovered_round, discovered_attempt, status, created_at
+         FROM advisor_findings WHERE run_id = ? ORDER BY id",
+    )
+    .bind(run.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let findings: Vec<AdvisorFinding> = finding_rows
+        .into_iter()
+        .map(AdvisorFindingRow::into_record)
+        .collect();
+    let decision_rows = sqlx::query_as::<_, AdvisorDecisionRow>(
+        "SELECT id, run_id, finding_key, round_number, decision, reason, created_at
+         FROM advisor_decisions WHERE run_id = ? ORDER BY id",
+    )
+    .bind(run.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let decisions: Vec<AdvisorDecision> = decision_rows
+        .into_iter()
+        .map(AdvisorDecisionRow::into_record)
+        .collect();
+    let latest_round = reviews.iter().map(|review| review.round_number).max();
+    let error_kind = reviews
+        .iter()
+        .rev()
+        .find(|review| review.status == "error")
+        .and_then(|review| review.error_kind.clone());
+    let summary = build_advisor_summary(run.clone(), &reviews, &findings, &decisions);
+    Ok(Some(AdvisorNotificationData {
+        run,
+        summary,
+        error_kind,
+        latest_round,
+    }))
+}
+
+fn notification_duration_secs(row: &NotificationTaskRow, event: &str) -> Option<i64> {
+    match (&row.started_at, &row.finished_at) {
+        (Some(start), Some(end)) => Some((parse_ts(end) - parse_ts(start)).num_seconds()),
+        (Some(start), None) if event != "running" => {
+            Some((Utc::now() - parse_ts(start)).num_seconds())
+        }
+        _ => None,
+    }
+}
+
+fn notification_details<'a>(
+    event: &'a str,
+    row: &'a NotificationTaskRow,
+    duration_secs: Option<i64>,
+) -> crate::notifications::NotificationDetails<'a> {
+    crate::notifications::NotificationDetails {
+        event,
+        project: &row.project_name,
+        task_id: &row.id,
+        title: &row.title,
+        branch: row.branch.as_deref(),
+        duration_secs,
+        commit: row.commit_ref.as_deref(),
+        failure_stage: row.failure_stage.as_deref(),
+        failure_reason: row.failure_detail.as_deref(),
+    }
+}
+
+fn redact_notification_text(secrets: &[String], text: &str) -> String {
+    crate::task_log::redact_text(secrets.iter().map(String::as_str), text)
+}
+
+fn redacted_unresolved(secrets: &[String], summary: &AdvisorSummary) -> Vec<AdvisorUnresolved> {
+    summary
+        .unresolved
+        .iter()
+        .map(|item| AdvisorUnresolved {
+            id: item.id.clone(),
+            statement: redact_notification_text(secrets, &item.statement),
+            requirement: redact_notification_text(secrets, &item.requirement),
+            location: item
+                .location
+                .as_deref()
+                .map(|location| redact_notification_text(secrets, location)),
+            reason: redact_notification_text(secrets, &item.reason),
+            discovered_round: item.discovered_round,
+            open_rounds: item.open_rounds,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_advisor_notice_message(
+    row: &NotificationTaskRow,
+    chosen_event: &str,
+    kind: &str,
+    data: &AdvisorNotificationData,
+    secrets: &[String],
+    round: Option<u32>,
+    max_rounds: Option<u32>,
+    rounds_remaining: Option<u32>,
+    attempts_remaining: Option<u32>,
+    task_event: Option<&str>,
+    duration_secs: Option<i64>,
+) -> String {
+    let summary = &data.summary;
+    let unresolved = redacted_unresolved(secrets, summary);
+    let reviewer = summary
+        .reviewer
+        .as_deref()
+        .map(|value| redact_notification_text(secrets, value));
+    let exhaustion = summary
+        .exhaustion_cause
+        .as_deref()
+        .map(|value| redact_notification_text(secrets, value));
+    let error_kind = data
+        .error_kind
+        .as_deref()
+        .map(|value| redact_notification_text(secrets, value));
+    let error_detail = summary
+        .error_detail
+        .as_deref()
+        .map(|value| redact_notification_text(secrets, value));
+    let details = notification_details(chosen_event, row, duration_secs);
+    let advisor = crate::notifications::AdvisorNotification {
+        kind,
+        status: &summary.status,
+        reviewer: reviewer.as_deref(),
+        used_rounds: summary.used_rounds,
+        allowed_rounds: summary.allowed_rounds,
+        resolved: summary.finding_counts.resolved,
+        remaining: summary.finding_counts.open,
+        total: summary.finding_counts.total,
+        exhaustion_cause: exhaustion.as_deref(),
+        error_kind: error_kind.as_deref(),
+        error_detail: error_detail.as_deref(),
+        task_outcome: row.outcome.as_deref(),
+        task_event,
+        task_commit: row.commit_ref.as_deref(),
+        round,
+        max_rounds,
+        rounds_remaining,
+        attempts_remaining,
+        findings: &unresolved,
+    };
+    crate::notifications::format_advisor_message(&details, &advisor)
+}
+
+async fn insert_outbox_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: &str,
+    project_id: Option<&str>,
+    event: &str,
+    message: &str,
+    meta: &NotificationMeta<'_>,
+) -> Result<()> {
+    let now = now_iso_millis();
+    sqlx::query(
+        "INSERT OR IGNORE INTO notifications
+            (task_id, project_id, event, message, status, attempts, next_attempt_at,
+             created_at, run_id, run_number, round_number, dedupe_key)
+         VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(task_id)
+    .bind(project_id)
+    .bind(event)
+    .bind(message)
+    .bind(&now)
+    .bind(&now)
+    .bind(meta.run_id)
+    .bind(meta.run_number.map(i64::from))
+    .bind(meta.round_number.map(i64::from))
+    .bind(meta.dedupe_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct NotificationTaskRow {
     id: String,
@@ -4022,6 +4610,9 @@ struct NotificationTaskRow {
     failure_detail: Option<String>,
     branch: Option<String>,
     commit_ref: Option<String>,
+    outcome: Option<String>,
+    max_attempts: Option<i64>,
+    attempts_used: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -4037,6 +4628,9 @@ struct NotificationRow {
     last_error: Option<String>,
     created_at: String,
     delivered_at: Option<String>,
+    run_id: Option<i64>,
+    run_number: Option<i64>,
+    round_number: Option<i64>,
 }
 
 impl NotificationRow {
@@ -4053,6 +4647,9 @@ impl NotificationRow {
             last_error: self.last_error,
             created_at: self.created_at,
             delivered_at: self.delivered_at,
+            run_id: self.run_id,
+            run_number: self.run_number.map(|value| value.max(0) as u32),
+            round_number: self.round_number.map(|value| value.max(0) as u32),
         }
     }
 }

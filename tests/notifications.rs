@@ -13,7 +13,10 @@ use factory::notifications::{
 };
 use factory::orchestrator::Orchestrator;
 use factory::secrets::{CredentialStore, MachineConfig, SecretError};
-use factory::storage::{NewTask, Store, TaskEvidence};
+use factory::storage::{
+    AdvisorReviewCompletion, FinalizationOutcome, NewAdvisorDecision, NewAdvisorFinding,
+    NewAdvisorReviewStart, NewTask, Store, TaskEvidence,
+};
 use factory::task::{Stage, TaskState};
 use factory::worker::Worker;
 
@@ -891,6 +894,1060 @@ fn mock_telegram(
         request
     });
     (format!("http://{addr}"), handle)
+}
+
+fn advisor_finding(
+    key: &str,
+    statement: &str,
+    location: Option<&str>,
+    discovered_round: u32,
+) -> NewAdvisorFinding {
+    NewAdvisorFinding {
+        finding_key: key.to_string(),
+        origin: "discovery".to_string(),
+        basis: Some("requirement".to_string()),
+        statement: statement.to_string(),
+        requirement: "Requirement R1".to_string(),
+        evidence: "missing guard".to_string(),
+        location: location.map(str::to_string),
+        consequence: "unsafe input is accepted".to_string(),
+        expected: "reject empty input".to_string(),
+        causal_evidence: None,
+        discovered_round,
+        discovered_attempt: 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_and_complete_review(
+    store: &Store,
+    task_id: &str,
+    generation: i64,
+    run_number: u32,
+    max_rounds: u32,
+    strict: bool,
+    round_number: u32,
+    attempt_number: u32,
+    verdict: &str,
+    run_status: &str,
+    exhaustion_cause: Option<&str>,
+    findings: Vec<NewAdvisorFinding>,
+    decisions: Vec<NewAdvisorDecision>,
+) -> (i64, i64) {
+    let run = store
+        .get_or_create_advisor_run(
+            task_id,
+            run_number,
+            "IN_PROGRESS",
+            Some("review"),
+            "{}",
+            max_rounds,
+            strict,
+            "spec",
+        )
+        .await
+        .unwrap();
+    let review_id = store
+        .start_advisor_review(
+            generation,
+            task_id,
+            &NewAdvisorReviewStart {
+                run_id: run.id,
+                round_number,
+                mode: if round_number == 1 {
+                    "discovery".to_string()
+                } else {
+                    "verification".to_string()
+                },
+                attempt_number,
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                candidate_identity: format!("candidate-{round_number}"),
+                spec_identity: "spec".to_string(),
+                validation_json: None,
+                context_json: None,
+                repair_context_json: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let completed = store
+        .complete_advisor_review(
+            generation,
+            task_id,
+            &AdvisorReviewCompletion {
+                run_id: run.id,
+                review_id,
+                verdict: verdict.to_string(),
+                finished_at: "2026-01-01T00:01:00Z".to_string(),
+                response_json: None,
+                findings,
+                decisions,
+                resolved_finding_keys: Vec::new(),
+                run_status: run_status.to_string(),
+                exhaustion_cause: exhaustion_cause.map(str::to_string),
+                run_finished_at: Some("2026-01-01T00:01:00Z".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(completed, "review completion should commit");
+    (run.id, review_id)
+}
+
+async fn record_failed_advisor_review(
+    store: &Store,
+    task_id: &str,
+    generation: i64,
+    run_number: u32,
+    max_rounds: u32,
+    strict: bool,
+    kind: &str,
+    detail: &str,
+) {
+    let run = store
+        .get_or_create_advisor_run(
+            task_id,
+            run_number,
+            "IN_PROGRESS",
+            Some("review"),
+            "{}",
+            max_rounds,
+            strict,
+            "spec",
+        )
+        .await
+        .unwrap();
+    let review_id = store
+        .start_advisor_review(
+            generation,
+            task_id,
+            &NewAdvisorReviewStart {
+                run_id: run.id,
+                round_number: 1,
+                mode: "discovery".to_string(),
+                attempt_number: 1,
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                candidate_identity: "candidate-1".to_string(),
+                spec_identity: "spec".to_string(),
+                validation_json: None,
+                context_json: None,
+                repair_context_json: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded = store
+        .record_advisor_review_error(
+            generation,
+            task_id,
+            run.id,
+            review_id,
+            "2026-01-01T00:01:00Z",
+            kind,
+            detail,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(recorded, "advisor error should be recorded");
+}
+
+#[tokio::test]
+async fn advisor_terminal_notifications_enrich_existing_events_and_distinguish_outcomes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"completed\", \"failed\"]\n",
+    );
+    let store = open_store(tmp.path(), &cfg).await;
+
+    // APPROVED: existing completed notification is enriched.
+    seed_task(&store, "alpha", "TASK-APPROVED").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        2,
+        false,
+        1,
+        1,
+        "approve",
+        "APPROVED",
+        None,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let evidence = TaskEvidence {
+        branch: Some("factory/TASK-APPROVED".to_string()),
+        commit: Some("abc1234".to_string()),
+        workspace_path: None,
+        validation_json: None,
+        executor_output_tail: Some("RAW-AGENT-OUTPUT".to_string()),
+    };
+    assert_eq!(
+        store
+            .finish_owned(
+                &task.id,
+                task.claim_generation,
+                TaskState::Completed,
+                Some("SUCCEEDED"),
+                None,
+                Some(&evidence),
+            )
+            .await
+            .unwrap(),
+        FinalizationOutcome::Committed
+    );
+    let rows = store.list_notifications().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let approved = &rows[0];
+    assert_eq!(approved.event, "completed");
+    assert!(approved.message.contains("Advisor status: APPROVED"));
+    assert!(approved.message.contains("Reviewer: review"));
+    assert!(approved.message.contains("Rounds: 1/2"));
+    assert!(approved
+        .message
+        .contains("Blockers: 0 resolved, 0 remaining (0 total)"));
+    assert!(approved.message.contains("Task outcome: SUCCEEDED"));
+    assert!(approved.message.contains("Commit: abc1234"));
+    assert!(approved.message.contains("factory show TASK-APPROVED"));
+    assert!(!approved.message.contains("RAW-AGENT-OUTPUT"));
+    assert!(!approved.message.contains("advisory_approved"));
+
+    // Non-strict EXHAUSTED: completed notification reports warnings.
+    seed_task(&store, "alpha", "TASK-WARN").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        3,
+        false,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("round_budget"),
+        vec![advisor_finding(
+            "F1",
+            "Missing retry bound for unicode messages",
+            Some("src/notifications.rs:120"),
+            1,
+        )],
+        Vec::new(),
+    )
+    .await;
+    let warn_evidence = TaskEvidence {
+        branch: Some("factory/TASK-WARN".to_string()),
+        commit: Some("def5678".to_string()),
+        workspace_path: None,
+        validation_json: None,
+        executor_output_tail: None,
+    };
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&warn_evidence),
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let warn = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-WARN" && row.event == "completed")
+        .unwrap();
+    assert!(warn.message.contains("Advisor status: EXHAUSTED"));
+    assert!(warn.message.contains("Rounds: 1/3"));
+    assert!(warn.message.contains("Exhaustion cause: round_budget"));
+    assert!(warn.message.contains("round budget exhausted"));
+    assert!(warn.message.contains("F1"));
+    assert!(warn.message.contains("src/notifications.rs:120"));
+    assert!(warn
+        .message
+        .contains("Missing retry bound for unicode messages"));
+    assert!(warn.message.contains("Task outcome: SUCCEEDED"));
+    assert!(warn.message.contains("HCF committed with warnings"));
+    assert!(!warn.message.contains("advisory_exhausted"));
+
+    // Strict EXHAUSTED: failed notification explains stopped for review.
+    seed_task(&store, "alpha", "TASK-STRICT").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        true,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("attempt_budget"),
+        vec![advisor_finding("F1", "Guard is bypassed", Some("src/lib.rs:42"), 1)],
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Failed,
+            Some("EXHAUSTED"),
+            Some((Stage::Advisory, "advisory blockers remain")),
+            None,
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let strict = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-STRICT" && row.event == "failed")
+        .unwrap();
+    assert!(strict.message.contains("Advisor status: EXHAUSTED"));
+    assert!(strict.message.contains("Task outcome: EXHAUSTED"));
+    assert!(strict.message.contains("attempt_budget"));
+    assert!(strict.message.contains("stopped for review"));
+    assert!(!strict.message.contains("Commit:"));
+
+    // Advisor ERROR: timeout is reported with a safe cause.
+    seed_task(&store, "alpha", "TASK-ERROR").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    record_failed_advisor_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        3,
+        false,
+        "timeout",
+        "advisory reviewer timed out after 60s",
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Failed,
+            Some("ERROR"),
+            Some((Stage::Advisory, "advisory reviewer timed out after 60s")),
+            None,
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let failed = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-ERROR" && row.event == "failed")
+        .unwrap();
+    assert!(failed.message.contains("Advisor status: ERROR"));
+    assert!(failed.message.contains("Task outcome: ERROR"));
+    assert!(failed.message.contains("timeout"));
+    assert!(failed.message.contains("reviewer timed out"));
+    assert!(failed.message.contains("retry the task"));
+    assert!(!failed.message.contains("Commit:"));
+
+    // Ordinary unreviewed task keeps the existing completion message.
+    seed_task(&store, "alpha", "TASK-PLAIN").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let plain = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-PLAIN" && row.event == "completed")
+        .unwrap();
+    assert!(plain.message.contains("Task completed"));
+    assert!(!plain.message.contains("Advisor status"));
+}
+
+#[tokio::test]
+async fn advisor_outcome_and_lifecycle_event_selection_is_combined_and_opt_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"advisory_exhausted\"]\n",
+    );
+    let store = open_store(tmp.path(), &cfg).await;
+
+    // Only advisory_exhausted selected: one advisory message, no terminal.
+    seed_task(&store, "alpha", "TASK-ONLY").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        false,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("both"),
+        vec![advisor_finding("F1", "Still missing guard", Some("src/x.rs:1"), 1)],
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&TaskEvidence {
+                branch: None,
+                commit: Some("abc9999".to_string()),
+                workspace_path: None,
+                validation_json: None,
+                executor_output_tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event, "advisory_exhausted");
+    assert_eq!(rows[0].run_number, Some(1));
+    assert!(rows[0].message.contains("Advisor status: EXHAUSTED"));
+    assert!(rows[0].message.contains("HCF committed with warnings"));
+    assert!(rows[0].message.contains("factory show TASK-ONLY"));
+
+    // Both terminal completed and advisory_exhausted: one combined message.
+    let combined_cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"completed\", \"advisory_exhausted\"]\n",
+    );
+    let store = open_store(tmp.path(), &combined_cfg).await;
+    seed_task(&store, "alpha", "TASK-COMBINED").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        false,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("round_budget"),
+        vec![advisor_finding("F1", "Still missing guard", None, 1)],
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&TaskEvidence {
+                branch: None,
+                commit: Some("abc0000".to_string()),
+                workspace_path: None,
+                validation_json: None,
+                executor_output_tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let combined: Vec<_> = rows
+        .iter()
+        .filter(|row| row.task_id == "TASK-COMBINED")
+        .collect();
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].event, "completed");
+    assert!(combined[0].message.contains("Task completed"));
+    assert!(combined[0].message.contains("Advisor status: EXHAUSTED"));
+
+    // Intermediate events are opt-in; each committed round is distinct and
+    // the last round never announces a repair.
+    let lifecycle_cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"advisory_started\", \"advisory_changes_requested\", \"advisory_approved\"]\n",
+    );
+    let store = open_store(tmp.path(), &lifecycle_cfg).await;
+    seed_task(&store, "alpha", "TASK-ROUNDS").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        2,
+        false,
+        1,
+        1,
+        "blockers",
+        "IN_PROGRESS",
+        None,
+        vec![advisor_finding("F1", "Round one blocker", None, 1)],
+        Vec::new(),
+    )
+    .await;
+    assert!(store.set_validating_owned(&task.id, task.claim_generation).await.unwrap());
+    assert!(store
+        .set_running_for_repair_owned(
+            &task.id,
+            task.claim_generation,
+            "advisory blockers on attempt 1/2; starting repair",
+        )
+        .await
+        .unwrap());
+    // Replayed repair transition (validation repair in the same round) must
+    // not enqueue a duplicate changes-requested event.
+    assert!(store.set_validating_owned(&task.id, task.claim_generation).await.unwrap());
+    assert!(store
+        .set_running_for_repair_owned(
+            &task.id,
+            task.claim_generation,
+            "validation FAIL on attempt 1/2; starting repair",
+        )
+        .await
+        .unwrap());
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        2,
+        false,
+        2,
+        2,
+        "blockers",
+        "EXHAUSTED",
+        Some("both"),
+        Vec::new(),
+        vec![NewAdvisorDecision {
+            finding_key: "F1".to_string(),
+            round_number: 2,
+            decision: "unresolved".to_string(),
+            reason: "still missing".to_string(),
+        }],
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let round_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.task_id == "TASK-ROUNDS")
+        .collect();
+    let started: Vec<_> = round_rows
+        .iter()
+        .filter(|r| r.event == "advisory_started")
+        .collect();
+    let changes: Vec<_> = round_rows
+        .iter()
+        .filter(|r| r.event == "advisory_changes_requested")
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(started[0].round_number, Some(1));
+    assert_eq!(started[1].round_number, Some(2));
+    assert!(started[0].message.contains("Round: 1/2"));
+    assert!(started[0].message.contains("Rounds remaining: 1"));
+    assert!(changes[0].message.contains("Round: 1/2"));
+    assert!(changes[0].message.contains("Repair: HCF will run a repair attempt"));
+    assert!(round_rows.iter().all(|row| row.event != "advisory_approved"));
+
+    // Approved lifecycle message never claims a commit on its own.
+    seed_task(&store, "alpha", "TASK-APPROVE-LIFE").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        false,
+        1,
+        1,
+        "approve",
+        "APPROVED",
+        None,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let rows = store.list_notifications().await.unwrap();
+    let approved = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-APPROVE-LIFE" && row.event == "advisory_approved")
+        .unwrap();
+    assert!(approved.message.contains("Advisor approved"));
+    assert!(approved.message.contains("approval alone does not create a commit"));
+    assert!(!approved.message.contains("Commit:"));
+}
+
+#[tokio::test]
+async fn advisor_notification_is_bounded_redacted_unicode_and_reference_rich() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        tmp.path(),
+        "[secrets]\ninject = [\"ADVISOR_SECRET\"]\n\n[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"completed\"]\n",
+    );
+    let creds = FakeCreds::with_token("synthetic-telegram-token");
+    let secret = "advisor-outbox-synthetic-secret-777";
+    creds
+        .set("ADVISOR_SECRET", secret)
+        .expect("test credential set");
+    let store = Store::open(&tmp.path().join("factory.db"))
+        .await
+        .unwrap()
+        .with_machine_config_path(&cfg)
+        .with_credentials(Arc::new(creds));
+    seed_task(&store, "alpha", "TASK-LONG").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    let long_statement = format!(
+        "{secret} {}",
+        "违规 requirement statement ".repeat(40)
+    );
+    let mut findings = Vec::new();
+    for index in 0..60 {
+        findings.push(advisor_finding(
+            &format!("F{}", index + 1),
+            &format!("{long_statement} #{index}"),
+            Some(&format!("路径/file-{index}.rs:{}", index + 1)),
+            1,
+        ));
+    }
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        false,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("round_budget"),
+        findings,
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&TaskEvidence {
+                branch: None,
+                commit: Some("deadbee".to_string()),
+                workspace_path: None,
+                validation_json: None,
+                executor_output_tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let stored = &rows[0];
+    assert!(
+        stored.message.chars().count() <= factory::notifications::MAX_TELEGRAM_MESSAGE_CHARS,
+        "stored message exceeded transport bound: {}",
+        stored.message.chars().count()
+    );
+    assert!(!stored.message.contains(secret));
+    assert!(stored.message.contains("[REDACTED]"));
+    assert!(stored
+        .message
+        .contains("Blockers: 0 resolved, 60 remaining (60 total)"));
+    assert!(stored.message.contains("Open findings omitted:"));
+    assert!(stored.message.contains("factory show TASK-LONG"));
+    assert!(stored.message.contains("F1"));
+
+    // The dispatcher transmits the stored bounded, redacted payload.
+    let sender = FakeSender::always_ok();
+    let mut dispatcher = Dispatcher::with_dependencies(
+        store.clone(),
+        Arc::new(FakeCreds::with_token("synthetic-telegram-token")),
+        sender.clone(),
+    )
+    .with_config_path(&cfg);
+    dispatcher.tick().await.unwrap();
+    let calls = sender.calls();
+    assert_eq!(calls.len(), 1);
+    let sent = &calls[0].2;
+    assert!(sent.chars().count() <= factory::notifications::MAX_TELEGRAM_MESSAGE_CHARS);
+    assert!(!sent.contains(secret));
+    assert!(sent.contains("[REDACTED]"));
+    assert!(sent.contains("Open findings omitted:"));
+    assert!(sent.contains("factory show TASK-LONG"));
+}
+
+#[tokio::test]
+async fn advisor_notifications_reject_stale_finalization_replay_and_preserve_retry_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"completed\", \"failed\", \"advisory_started\", \"advisory_approved\", \"advisory_exhausted\"]\n",
+    );
+    let store = open_store(tmp.path(), &cfg).await;
+
+    // Stale finalization is rejected without a notification or task change.
+    seed_task(&store, "alpha", "TASK-STALE").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        2,
+        false,
+        1,
+        1,
+        "approve",
+        "APPROVED",
+        None,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let before = store.list_notifications().await.unwrap().len();
+    let rejected = store
+        .finish_owned(
+            &task.id,
+            task.claim_generation + 99,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected, FinalizationOutcome::Rejected);
+    assert_eq!(store.list_notifications().await.unwrap().len(), before);
+    let still_running = store.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(still_running.state, TaskState::Running);
+
+    // Replay of review start/completion dedupes logical notifications.
+    seed_task(&store, "alpha", "TASK-REPLAY").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    let run = store
+        .get_or_create_advisor_run(
+            &task.id,
+            1,
+            "IN_PROGRESS",
+            Some("review"),
+            "{}",
+            2,
+            false,
+            "spec",
+        )
+        .await
+        .unwrap();
+    let start = NewAdvisorReviewStart {
+        run_id: run.id,
+        round_number: 1,
+        mode: "discovery".to_string(),
+        attempt_number: 1,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        candidate_identity: "candidate-1".to_string(),
+        spec_identity: "spec".to_string(),
+        validation_json: None,
+        context_json: None,
+        repair_context_json: None,
+    };
+    let review_id = store
+        .start_advisor_review(task.claim_generation, &task.id, &start)
+        .await
+        .unwrap()
+        .unwrap();
+    let _second_start = store
+        .start_advisor_review(task.claim_generation, &task.id, &start)
+        .await
+        .unwrap()
+        .unwrap();
+    let completion = AdvisorReviewCompletion {
+        run_id: run.id,
+        review_id,
+        verdict: "approve".to_string(),
+        finished_at: "2026-01-01T00:01:00Z".to_string(),
+        response_json: None,
+        findings: Vec::new(),
+        decisions: Vec::new(),
+        resolved_finding_keys: Vec::new(),
+        run_status: "APPROVED".to_string(),
+        exhaustion_cause: None,
+        run_finished_at: Some("2026-01-01T00:01:00Z".to_string()),
+    };
+    assert!(store
+        .complete_advisor_review(task.claim_generation, &task.id, &completion)
+        .await
+        .unwrap());
+    assert!(store
+        .complete_advisor_review(task.claim_generation, &task.id, &completion)
+        .await
+        .unwrap());
+    let rows = store.list_notifications().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.task_id == "TASK-REPLAY" && row.event == "advisory_started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.task_id == "TASK-REPLAY" && row.event == "advisory_approved")
+            .count(),
+        1
+    );
+
+    // Delayed dispatch across a manual retry keeps the original run content,
+    // preserves rate limiting and notifies the new valid run.
+    sqlx::query("DELETE FROM notifications")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    write_config(
+        tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"completed\", \"failed\", \"advisory_exhausted\"]\n",
+    );
+    seed_task(&store, "alpha", "TASK-RETRY").await;
+    let task = store.claim_next_task().await.unwrap().unwrap();
+    start_and_complete_review(
+        &store,
+        &task.id,
+        task.claim_generation,
+        1,
+        1,
+        true,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("round_budget"),
+        vec![advisor_finding("F1", "First run blocker", None, 1)],
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &task.id,
+            task.claim_generation,
+            TaskState::Failed,
+            Some("EXHAUSTED"),
+            Some((Stage::Advisory, "strict exhaustion")),
+            None,
+        )
+        .await
+        .unwrap();
+    let first_rows = store.list_notifications().await.unwrap();
+    let first = first_rows
+        .iter()
+        .find(|row| row.task_id == "TASK-RETRY" && row.event == "failed")
+        .unwrap();
+    let original_message = first.message.clone();
+    assert_eq!(first.run_number, Some(1));
+    assert!(original_message.contains("stopped for review"));
+
+    // A later task/title change must not rewrite the pending notification.
+    sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
+        .bind("Renamed after notification")
+        .bind(&task.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let retried = store.retry_task(&task.id, Some("owner retry")).await.unwrap();
+    assert_eq!(retried.state, TaskState::Queued);
+    let claimed = store.claim_next_task().await.unwrap().unwrap();
+    assert_eq!(claimed.id, "TASK-RETRY");
+    start_and_complete_review(
+        &store,
+        &claimed.id,
+        claimed.claim_generation,
+        2,
+        1,
+        false,
+        1,
+        1,
+        "blockers",
+        "EXHAUSTED",
+        Some("round_budget"),
+        vec![advisor_finding("F1", "Second run blocker", None, 1)],
+        Vec::new(),
+    )
+    .await;
+    store
+        .finish_owned(
+            &claimed.id,
+            claimed.claim_generation,
+            TaskState::Completed,
+            Some("SUCCEEDED"),
+            None,
+            Some(&TaskEvidence {
+                branch: None,
+                commit: Some("feed123".to_string()),
+                workspace_path: None,
+                validation_json: None,
+                executor_output_tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let rows = store.list_notifications().await.unwrap();
+    let retry_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.task_id == "TASK-RETRY"
+                && matches!(row.event.as_str(), "completed" | "failed" | "advisory_exhausted" | "advisory_failed")
+        })
+        .collect();
+    assert_eq!(retry_rows.len(), 2);
+    assert_eq!(retry_rows[0].run_number, Some(1));
+    assert_eq!(retry_rows[0].message, original_message);
+    assert!(!retry_rows[0].message.contains("Renamed after notification"));
+    assert_eq!(retry_rows[1].run_number, Some(2));
+    assert_eq!(retry_rows[1].event, "completed");
+    assert!(retry_rows[1].message.contains("HCF committed with warnings"));
+    assert!(retry_rows[1].message.contains("Second run blocker"));
+
+    let sender = FakeSender::with_responses(vec![
+        Err(TelegramError {
+            retry_after_secs: Some(7),
+            message: "Telegram API error 429: rate limited".to_string(),
+        }),
+        Ok(()),
+        Ok(()),
+    ]);
+    let mut dispatcher = Dispatcher::with_dependencies(
+        store.clone(),
+        Arc::new(FakeCreds::with_token("synthetic-telegram-token")),
+        sender.clone(),
+    )
+    .with_config_path(&cfg);
+    dispatcher.tick().await.unwrap();
+    assert_eq!(sender.calls().len(), 2);
+    let rows = store.list_notifications().await.unwrap();
+    let first_row = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-RETRY" && row.run_number == Some(1) && row.event == "failed")
+        .unwrap();
+    assert_eq!(first_row.status, "pending");
+    assert_eq!(first_row.attempts, 1);
+    let second_row = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-RETRY" && row.run_number == Some(2) && row.event == "completed")
+        .unwrap();
+    assert_eq!(second_row.status, "delivered");
+
+    sqlx::query("UPDATE notifications SET next_attempt_at = ? WHERE id = ?")
+        .bind("2000-01-01T00:00:00.000Z")
+        .bind(first_row.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    dispatcher.tick().await.unwrap();
+    assert_eq!(sender.calls().len(), 3);
+    assert_eq!(sender.calls()[2].2, original_message);
+    let rows = store.list_notifications().await.unwrap();
+    let delivered_first = rows
+        .iter()
+        .find(|row| row.task_id == "TASK-RETRY" && row.run_number == Some(1) && row.event == "failed")
+        .unwrap();
+    assert_eq!(delivered_first.status, "delivered");
+    assert_eq!(delivered_first.attempts, 2);
+    let final_task = store.get_task("TASK-RETRY").await.unwrap().unwrap();
+    assert_eq!(final_task.outcome.as_deref(), Some("SUCCEEDED"));
+    assert_eq!(final_task.commit.as_deref(), Some("feed123"));
+
+    // A rollback during a notification insert rejects the whole review
+    // transition and leaves no orphaned review or outbox row.
+    let rollback_tmp = tempfile::tempdir().unwrap();
+    let rollback_cfg = write_config(
+        rollback_tmp.path(),
+        "[notifications.telegram]\nenabled = true\nchat_id = \"42\"\nevents = [\"advisory_started\"]\n",
+    );
+    let rollback_store = open_store(rollback_tmp.path(), &rollback_cfg).await;
+    seed_task(&rollback_store, "alpha", "TASK-ROLLBACK").await;
+    let rb_task = rollback_store.claim_next_task().await.unwrap().unwrap();
+    let rb_run = rollback_store
+        .get_or_create_advisor_run(
+            &rb_task.id,
+            1,
+            "IN_PROGRESS",
+            Some("review"),
+            "{}",
+            1,
+            false,
+            "spec",
+        )
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE notifications")
+        .execute(rollback_store.pool())
+        .await
+        .unwrap();
+    let err = rollback_store
+        .start_advisor_review(
+            rb_task.claim_generation,
+            &rb_task.id,
+            &NewAdvisorReviewStart {
+                run_id: rb_run.id,
+                round_number: 1,
+                mode: "discovery".to_string(),
+                attempt_number: 1,
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                candidate_identity: "candidate-1".to_string(),
+                spec_identity: "spec".to_string(),
+                validation_json: None,
+                context_json: None,
+                repair_context_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("notifications"), "{err}");
+    assert!(rollback_store
+        .advisor_reviews(rb_run.id)
+        .await
+        .unwrap()
+        .is_empty());
+    let rb_after = rollback_store
+        .get_task("TASK-ROLLBACK")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rb_after.state, TaskState::Running);
 }
 
 #[tokio::test]
