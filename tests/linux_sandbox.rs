@@ -71,6 +71,7 @@ fn config(command: &str, allow: &[&str]) -> ProjectConfig {
         }),
         executors: Default::default(),
         validation: Default::default(),
+        advisor: None,
         permissions: Some(PermissionSection {
             allow: allow.iter().map(|s| s.to_string()).collect(),
         }),

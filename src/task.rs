@@ -116,6 +116,7 @@ pub enum Stage {
     ExecutionTimeout,
     Session,
     Validation,
+    Advisory,
     ChangeVerification,
     CommitCreation,
 }
@@ -130,6 +131,7 @@ impl Stage {
             Stage::ExecutionTimeout => "execution_timeout",
             Stage::Session => "session",
             Stage::Validation => "validation",
+            Stage::Advisory => "advisory",
             Stage::ChangeVerification => "change_verification",
             Stage::CommitCreation => "commit_creation",
         }
@@ -144,6 +146,7 @@ impl Stage {
             "execution_timeout" => Some(Stage::ExecutionTimeout),
             "session" => Some(Stage::Session),
             "validation" => Some(Stage::Validation),
+            "advisory" => Some(Stage::Advisory),
             "change_verification" => Some(Stage::ChangeVerification),
             "commit_creation" => Some(Stage::CommitCreation),
             _ => None,

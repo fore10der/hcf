@@ -1,17 +1,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::{ExecutorCatalog, ExecutorSection, ProjectConfig};
+use crate::advisor::{
+    self, ParsedReview, ReviewMode, ReviewPromptInput,
+};
+use crate::config::{
+    AdvisorResolution, ExecutorCatalog, ExecutorSection, ProjectConfig, ResolvedExecutor,
+};
 use crate::error::{FactoryError, Result};
 use crate::executor::{
-    build_executor_prompt, build_follow_up_prompt, build_repair_prompt, ExecutionOutcome,
-    ExecutionRequest, Executor, SessionRequest,
+    build_advisory_repair_prompt, build_executor_prompt, build_follow_up_prompt,
+    build_repair_prompt, AdvisorRequest, ExecutionOutcome, ExecutionRequest, Executor,
+    SessionRequest,
 };
 use crate::git::Git;
 use crate::log_event::LogKind;
 use crate::log_reporter::LogReporter;
 use crate::storage::{
-    now_iso, FinalizationOutcome, NewAttempt, Store, TaskEvidence, TaskRecord,
+    now_iso, AdvisorDecision, AdvisorFinding, AdvisorReviewCompletion, FinalizationOutcome,
+    NewAdvisorDecision, NewAdvisorFinding, NewAdvisorReviewStart, NewAttempt, Store,
+    TaskEvidence, TaskRecord,
 };
 use crate::task::{Stage, TaskState};
 use crate::task_lock::TaskLock;
@@ -90,6 +98,110 @@ fn is_directory_empty(path: &Path) -> std::result::Result<bool, String> {
 enum FailureOutcome {
     Exhausted,
     Error,
+}
+
+enum ReviewStep {
+    Finalize {
+        expected_candidate: Option<String>,
+        warnings: Vec<String>,
+    },
+    Repair {
+        findings: Vec<AdvisorFinding>,
+        validation_report: Option<ValidationReport>,
+    },
+    Stopped,
+}
+
+enum ReviewAttemptResult {
+    Valid {
+        parsed: ParsedReview,
+        response_json: String,
+    },
+    Error {
+        kind: String,
+        detail: String,
+        response_json: Option<String>,
+    },
+}
+
+fn classify_advisory_error(e: &FactoryError) -> &'static str {
+    match e {
+        FactoryError::SandboxUnavailable { .. } | FactoryError::UnsupportedOperation { .. } => {
+            "isolation_failure"
+        }
+        _ => "process_failure",
+    }
+}
+
+fn cap_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("\n…[truncated]\n");
+        out
+    }
+}
+
+fn next_finding_index(findings: &[AdvisorFinding]) -> u32 {
+    findings
+        .iter()
+        .filter_map(|finding| {
+            finding
+                .finding_key
+                .trim_start_matches('F')
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn unresolved_warning_lines(
+    findings: &[AdvisorFinding],
+    decisions: &[AdvisorDecision],
+) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|finding| finding.status == "open")
+        .map(|finding| {
+            let reason = decisions
+                .iter()
+                .rev()
+                .find(|decision| decision.finding_key == finding.finding_key)
+                .map(|decision| decision.reason.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "unresolved {} blocker from round {}",
+                        finding.origin, finding.discovered_round
+                    )
+                });
+            format!(
+                "{}: {} — {}",
+                finding.finding_key, finding.statement, reason
+            )
+        })
+        .collect()
+}
+
+fn project_rules_text(project_config_path: &Path, project_config_text: &str) -> String {
+    let mut out = String::new();
+    out.push_str("Project configuration (`.factory/config.toml`):\n```toml\n");
+    out.push_str(project_config_text.trim_end());
+    out.push_str("\n```\n");
+    if let Some(repo) = project_config_path.parent().and_then(|p| p.parent()) {
+        for name in ["AGENTS.md", "CLAUDE.md", ".factory/rules.md"] {
+            let path = repo.join(name);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push_str(&format!(
+                    "\nProject rule file `{name}`:\n```\n{}\n```\n",
+                    text.trim_end()
+                ));
+            }
+        }
+    }
+    out
 }
 
 impl FailureOutcome {
@@ -377,6 +489,14 @@ impl Orchestrator {
             .map_err(|e| setup(Stage::ExecutorStartup, format!("invalid machine configuration: {e}")))?;
         let catalog = ExecutorCatalog::new(&config, &machine)
             .map_err(|e| setup(Stage::ExecutorStartup, e.to_string()))?;
+        let advisor_resolution = crate::config::resolve_advisor(&config, &machine, &catalog)
+            .map_err(|e| {
+                setup(
+                    Stage::Advisory,
+                    format!("invalid advisor configuration: {e}"),
+                )
+            })?;
+        let project_config_text = std::fs::read_to_string(&project_config_path).unwrap_or_default();
         let (resolved, historical_unassigned) = match task.executor_alias.as_deref() {
             Some(alias) => (
                 catalog.resolve(Some(alias)).map_err(|e| {
@@ -1000,6 +1120,8 @@ impl Orchestrator {
         let mut latest_report: Option<ValidationReport> = latest_validation_json
             .as_deref()
             .and_then(ValidationReport::from_json);
+        let mut pending_advisory_repair: Option<(Vec<AdvisorFinding>, Option<ValidationReport>)> =
+            None;
 
         if attempts_used >= max_attempts {
             let detail = format!(
@@ -1042,15 +1164,34 @@ impl Orchestrator {
                 }
                 prompt
             } else {
-                let report = latest_report.clone().unwrap_or_else(|| fallback_repair_report(task));
-                build_repair_prompt(
-                    &task.specification,
-                    &report,
-                    attempt,
-                    max_attempts,
-                    is_persistent,
-                    has_validation,
-                )
+                if pending_advisory_repair.is_none() && advisor_resolution.enabled {
+                    pending_advisory_repair = self
+                        .reconstruct_advisory_repair(task, &advisor_resolution)
+                        .await
+                        .map_err(|e| setup(Stage::Advisory, e.to_string()))?;
+                }
+                if let Some((findings, report)) = pending_advisory_repair.take() {
+                    build_advisory_repair_prompt(
+                        &task.specification,
+                        &findings,
+                        report.as_ref(),
+                        attempt,
+                        max_attempts,
+                        is_persistent,
+                        has_validation,
+                    )
+                } else {
+                    let report =
+                        latest_report.clone().unwrap_or_else(|| fallback_repair_report(task));
+                    build_repair_prompt(
+                        &task.specification,
+                        &report,
+                        attempt,
+                        max_attempts,
+                        is_persistent,
+                        has_validation,
+                    )
+                }
             };
 
             reporter.set_attempt(attempt);
@@ -1428,22 +1569,65 @@ impl Orchestrator {
                         )
                         .await;
                 }
-                return self
-                    .commit_and_finish(
+                let step = self
+                    .review_before_finalize(
                         task,
                         reporter,
                         &ws,
-                        repo,
-                        &started_at,
+                        &config,
+                        &machine,
+                        &machine_config_path,
+                        &advisor_resolution,
+                        &resolved,
+                        &project_config_path,
+                        &project_config_text,
+                        preceding.as_deref(),
+                        has_validation,
                         attempt,
                         max_attempts,
-                        Some(&outcome),
-                        evidence_tail,
-                        report_json,
+                        &started_at,
+                        &outcome,
+                        evidence_tail.clone(),
+                        report_json.clone(),
                         Some("SKIPPED"),
-                        session_id,
+                        Some(&report),
+                        session_id.clone(),
                     )
-                    .await;
+                    .await?;
+                match step {
+                    ReviewStep::Finalize {
+                        expected_candidate,
+                        warnings,
+                    } => {
+                        return self
+                            .commit_and_finish(
+                                task,
+                                reporter,
+                                &ws,
+                                repo,
+                                &started_at,
+                                attempt,
+                                max_attempts,
+                                Some(&outcome),
+                                evidence_tail,
+                                report_json,
+                                Some("SKIPPED"),
+                                session_id,
+                                expected_candidate,
+                                warnings,
+                            )
+                            .await;
+                    }
+                    ReviewStep::Repair {
+                        findings,
+                        validation_report,
+                    } => {
+                        pending_advisory_repair = Some((findings, validation_report));
+                        attempts_used = attempt;
+                        continue;
+                    }
+                    ReviewStep::Stopped => return Ok(()),
+                }
             }
 
             if !self
@@ -1522,22 +1706,65 @@ impl Orchestrator {
                             )
                             .await;
                     }
-                    return self
-                        .commit_and_finish(
+                    let step = self
+                        .review_before_finalize(
                             task,
                             reporter,
                             &ws,
-                            repo,
-                            &started_at,
+                            &config,
+                            &machine,
+                            &machine_config_path,
+                            &advisor_resolution,
+                            &resolved,
+                            &project_config_path,
+                            &project_config_text,
+                            preceding.as_deref(),
+                            has_validation,
                             attempt,
                             max_attempts,
-                            Some(&outcome),
-                            evidence_tail,
-                            validation_json,
+                            &started_at,
+                            &outcome,
+                            evidence_tail.clone(),
+                            validation_json.clone(),
                             Some(&verdict_str),
-                            session_id,
+                            Some(&report),
+                            session_id.clone(),
                         )
-                        .await;
+                        .await?;
+                    match step {
+                        ReviewStep::Finalize {
+                            expected_candidate,
+                            warnings,
+                        } => {
+                            return self
+                                .commit_and_finish(
+                                    task,
+                                    reporter,
+                                    &ws,
+                                    repo,
+                                    &started_at,
+                                    attempt,
+                                    max_attempts,
+                                    Some(&outcome),
+                                    evidence_tail,
+                                    validation_json,
+                                    Some(&verdict_str),
+                                    session_id,
+                                    expected_candidate,
+                                    warnings,
+                                )
+                                .await;
+                        }
+                        ReviewStep::Repair {
+                            findings,
+                            validation_report,
+                        } => {
+                            pending_advisory_repair = Some((findings, validation_report));
+                            attempts_used = attempt;
+                            continue;
+                        }
+                        ReviewStep::Stopped => return Ok(()),
+                    }
                 }
                 (_, Some(ValidationVerdict::Fail)) => {
                     let detail = validation_failure_summary(&report);
@@ -1777,6 +2004,789 @@ impl Orchestrator {
         ))
     }
 
+    async fn reconstruct_advisory_repair(
+        &self,
+        task: &TaskRecord,
+        advisor: &AdvisorResolution,
+    ) -> Result<Option<(Vec<AdvisorFinding>, Option<ValidationReport>)>> {
+        if !advisor.enabled {
+            return Ok(None);
+        }
+        let run_number = self.store.advisor_run_number(&task.id).await?;
+        let Some(run) = self.store.advisor_run_for_task(&task.id, run_number).await? else {
+            return Ok(None);
+        };
+        let findings = self.store.advisor_findings(run.id).await?;
+        let open: Vec<AdvisorFinding> = findings
+            .into_iter()
+            .filter(|finding| finding.status == "open")
+            .collect();
+        if open.is_empty() {
+            return Ok(None);
+        }
+        let Some(latest) = self.store.advisor_latest_completed_review(run.id).await? else {
+            return Ok(None);
+        };
+        if latest.verdict.as_deref() != Some("blockers") {
+            return Ok(None);
+        }
+        let last_report = task
+            .validation_json
+            .as_deref()
+            .and_then(ValidationReport::from_json);
+        if let Some(report) = &last_report {
+            if matches!(
+                report.verdict,
+                Some(ValidationVerdict::Fail) | Some(ValidationVerdict::Error)
+            ) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((open, last_report)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn review_before_finalize(
+        &self,
+        task: &TaskRecord,
+        reporter: &Arc<LogReporter>,
+        ws: &TaskWorkspace,
+        config: &ProjectConfig,
+        machine: &crate::secrets::MachineConfig,
+        machine_config_path: &Path,
+        advisor: &AdvisorResolution,
+        resolved_impl: &ResolvedExecutor,
+        project_config_path: &Path,
+        project_config_text: &str,
+        preceding_context: Option<&str>,
+        has_validation: bool,
+        attempt: u32,
+        max_attempts: u32,
+        started_at: &str,
+        execution_outcome: &ExecutionOutcome,
+        evidence_tail: Option<String>,
+        validation_json: Option<String>,
+        validation_verdict: Option<&str>,
+        validation_report: Option<&ValidationReport>,
+        session_id: Option<String>,
+    ) -> std::result::Result<ReviewStep, PipelineFailure> {
+        let run_number = self
+            .store
+            .advisor_run_number(&task.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let spec_identity = advisor::content_hash(task.specification.as_bytes());
+
+        if !advisor.enabled {
+            let policy_json = serde_json::to_string(&advisor.policy)
+                .unwrap_or_else(|_| "{}".to_string());
+            let _ = self
+                .store
+                .get_or_create_advisor_run(
+                    &task.id,
+                    run_number,
+                    "SKIPPED",
+                    advisor.policy.executor.as_deref(),
+                    &policy_json,
+                    0,
+                    advisor.policy.strict,
+                    &spec_identity,
+                )
+                .await
+                .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+            return Ok(ReviewStep::Finalize {
+                expected_candidate: None,
+                warnings: Vec::new(),
+            });
+        }
+
+        let Some(resolved_advisor) = advisor.resolved.as_ref() else {
+            return Err(stage_fail_full(
+                FailureOutcome::Error,
+                Stage::Advisory,
+                "advisor review is enabled but the reviewer alias was not resolved".to_string(),
+                ws,
+                validation_json,
+                evidence_tail,
+            ));
+        };
+        let policy_json =
+            serde_json::to_string(&advisor.policy).unwrap_or_else(|_| "{}".to_string());
+        let run = self
+            .store
+            .get_or_create_advisor_run(
+                &task.id,
+                run_number,
+                "IN_PROGRESS",
+                Some(&resolved_advisor.alias),
+                &policy_json,
+                advisor.policy.max_rounds,
+                advisor.policy.strict,
+                &spec_identity,
+            )
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let max_rounds = if run.max_rounds > 0 {
+            run.max_rounds
+        } else {
+            advisor.policy.max_rounds.max(1)
+        };
+        let strict = run.strict;
+        let used_rounds = self
+            .store
+            .advisor_completed_round_count(run.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let round_number = used_rounds + 1;
+        let mode = if used_rounds == 0 {
+            ReviewMode::Discovery
+        } else {
+            ReviewMode::Verification
+        };
+        let findings = self
+            .store
+            .advisor_findings(run.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let previous_decisions = self
+            .store
+            .advisor_decisions(run.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let open_findings: Vec<AdvisorFinding> = findings
+            .iter()
+            .filter(|finding| finding.status == "open")
+            .cloned()
+            .collect();
+        let open_ids: Vec<String> = open_findings
+            .iter()
+            .map(|finding| finding.finding_key.clone())
+            .collect();
+
+        if self.task_stopped(task).await? {
+            return Ok(ReviewStep::Stopped);
+        }
+
+        let run_dir = ws.dir.join("advisor").join(format!("run-{run_number}"));
+        let snap_dir = run_dir.join(format!("snap-{round_number}"));
+        let capture = advisor::capture_candidate(
+            &self.git,
+            &ws.worktree,
+            &ws.base_rev,
+            Some(&snap_dir),
+        )
+        .await
+        .map_err(|e| {
+            stage_fail_full(
+                FailureOutcome::Error,
+                Stage::Advisory,
+                format!("failed to capture candidate for advisory review: {e}"),
+                ws,
+                validation_json.clone(),
+                evidence_tail.clone(),
+            )
+        })?;
+        let changes_since_prior = if round_number > 1 {
+            let prev = run_dir.join(format!("snap-{}", round_number - 1));
+            advisor::diff_snapshots(&self.git, &prev, &snap_dir)
+                .await
+                .unwrap_or_else(|e| {
+                    format!("(unable to compute changes since prior review: {e})\n")
+                })
+        } else {
+            String::new()
+        };
+
+        let fallback_report = ValidationReport::skipped();
+        let report_ref: &ValidationReport = validation_report.unwrap_or(&fallback_report);
+        let validation_label = if !has_validation || report_ref.skipped {
+            "SKIPPED (no validation commands configured)".to_string()
+        } else {
+            report_ref.verdict_str().to_string()
+        };
+        let repair_summary = if mode == ReviewMode::Verification {
+            format!(
+                "Implementation/repair attempt {} of {} (executor alias '{}') produced the current candidate after advisory round {} reported blockers. Latest validation: {}.",
+                attempt,
+                max_attempts,
+                resolved_impl.alias,
+                round_number.saturating_sub(1),
+                validation_label
+            )
+        } else {
+            String::new()
+        };
+        let project_rules = project_rules_text(project_config_path, project_config_text);
+        let mut read_only_context = format!(
+            "Candidate worktree: {}\nStarting revision: {}\nThe candidate checkout and original checkout are read-only for the reviewer; only the isolated scratch directory is writable.\n",
+            ws.worktree.display(),
+            ws.base_rev
+        );
+        if let Some(context) = preceding_context {
+            read_only_context.push('\n');
+            read_only_context.push_str(context);
+        }
+        let prompt = advisor::build_review_prompt(&ReviewPromptInput {
+            task_id: &task.id,
+            specification: &task.specification,
+            project_rules: &project_rules,
+            diff: &capture.diff,
+            changes_since_prior: &changes_since_prior,
+            validation: report_ref,
+            has_validation,
+            read_only_context: &read_only_context,
+            round: round_number,
+            max_rounds,
+            mode,
+            open_findings: &open_findings,
+            previous_decisions: &previous_decisions,
+            repair_summary: &repair_summary,
+        });
+        let context_value = serde_json::json!({
+            "round": round_number,
+            "max_rounds": max_rounds,
+            "mode": mode.as_str(),
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "open_ids": &open_ids,
+            "previous_decisions": previous_decisions.iter().map(|d| serde_json::json!({
+                "id": &d.finding_key,
+                "round": d.round_number,
+                "decision": &d.decision,
+                "reason": &d.reason,
+            })).collect::<Vec<_>>(),
+            "repair_summary": &repair_summary,
+            "changes_since_prior": cap_text(&changes_since_prior, 64_000),
+            "validation": report_ref,
+            "candidate_identity": &capture.identity,
+            "spec_identity": &spec_identity,
+            "candidate_paths": &capture.paths,
+        });
+        let context_json = reporter.redact_text(
+            &serde_json::to_string(&context_value).unwrap_or_default(),
+        );
+        let repair_context_json = if mode == ReviewMode::Verification {
+            Some(reporter.redact_text(
+                &serde_json::to_string(&serde_json::json!({
+                    "repair_summary": &repair_summary,
+                    "changes_since_prior": cap_text(&changes_since_prior, 64_000),
+                    "open_ids": &open_ids,
+                    "latest_validation": &validation_label,
+                }))
+                .unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
+
+        let effective_permission = crate::config::effective_permissions(
+            config.permissions.as_ref(),
+            project_config_path,
+            machine.permissions.as_ref(),
+            machine_config_path,
+        )
+        .map_err(|e| {
+            stage_fail_full(
+                FailureOutcome::Error,
+                Stage::Advisory,
+                format!("invalid permissions for advisory review: {e}"),
+                ws,
+                validation_json.clone(),
+                evidence_tail.clone(),
+            )
+        })?;
+        let invocation_seq = self
+            .store
+            .advisor_review_count(run.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?
+            + 1;
+        let scratch_dir = run_dir.join(format!("scratch-r{round_number}-{invocation_seq}"));
+        if scratch_dir.exists() {
+            let _ = std::fs::remove_dir_all(&scratch_dir);
+        }
+        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
+            stage_fail_full(
+                FailureOutcome::Error,
+                Stage::Advisory,
+                format!(
+                    "cannot create isolated advisor scratch directory {}: {e}",
+                    scratch_dir.display()
+                ),
+                ws,
+                validation_json.clone(),
+                evidence_tail.clone(),
+            )
+        })?;
+        let review_started_at = now_iso();
+        let start = NewAdvisorReviewStart {
+            run_id: run.id,
+            round_number,
+            mode: mode.as_str().to_string(),
+            attempt_number: attempt,
+            started_at: review_started_at,
+            candidate_identity: capture.identity.clone(),
+            spec_identity: spec_identity.clone(),
+            validation_json: validation_json.clone(),
+            context_json: Some(context_json),
+            repair_context_json,
+        };
+        let Some(review_id) = self
+            .store
+            .start_advisor_review(task.claim_generation, &task.id, &start)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?
+        else {
+            return Ok(ReviewStep::Stopped);
+        };
+        let request = AdvisorRequest {
+            task_id: task.id.clone(),
+            worktree: ws.worktree.clone(),
+            scratch_dir,
+            spec_path: ws.dir.join("specification.md"),
+            prompt,
+            reviewer: resolved_advisor.executor.clone(),
+            project_name: config.project.name.clone(),
+            base_branch: config.project.base_branch.clone(),
+            permission: effective_permission,
+            round: round_number,
+            mode: mode.as_str().to_string(),
+        };
+        let review_result = self.executor.review(request, Some(reporter.clone())).await;
+        let finished_at = now_iso();
+
+        let current = self
+            .store
+            .get_task(&task.id)
+            .await
+            .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+        let still_owned = matches!(
+            &current,
+            Some(t)
+                if t.claim_generation == task.claim_generation
+                    && matches!(t.state, TaskState::Running | TaskState::Validating)
+        );
+        if !still_owned {
+            if let Some(t) = &current {
+                if t.claim_generation == task.claim_generation
+                    && matches!(t.state, TaskState::Paused | TaskState::Discarding)
+                {
+                    let detail = match &review_result {
+                        Ok(outcome) if outcome.timed_out => {
+                            "advisory invocation interrupted by owner action".to_string()
+                        }
+                        Ok(outcome) if !outcome.success => format!(
+                            "advisory invocation interrupted by owner action (exit code {:?})",
+                            outcome.exit_code
+                        ),
+                        Ok(_) => "advisory invocation interrupted by owner action".to_string(),
+                        Err(e) => format!("advisory invocation interrupted by owner action: {e}"),
+                    };
+                    let redacted = reporter.redact_text(&detail);
+                    let _ = self
+                        .store
+                        .record_advisor_review_interrupted(
+                            review_id,
+                            task.claim_generation,
+                            &redacted,
+                        )
+                        .await;
+                }
+            }
+            return Ok(ReviewStep::Stopped);
+        }
+
+        let attempt_result = match review_result {
+            Err(e) => ReviewAttemptResult::Error {
+                kind: classify_advisory_error(&e).to_string(),
+                detail: reporter.redact_text(&format!("advisory review failed: {e}")),
+                response_json: None,
+            },
+            Ok(outcome) if outcome.timed_out => ReviewAttemptResult::Error {
+                kind: "timeout".to_string(),
+                detail: reporter.redact_text(&outcome.output),
+                response_json: None,
+            },
+            Ok(outcome) if !outcome.success => {
+                let tail = reporter.redact_text(&outcome.output);
+                ReviewAttemptResult::Error {
+                    kind: "process_failure".to_string(),
+                    detail: format!(
+                        "advisory reviewer exited with code {:?}: {}",
+                        outcome.exit_code,
+                        tail.trim()
+                    ),
+                    response_json: (!tail.trim().is_empty()).then_some(tail),
+                }
+            }
+            Ok(outcome) => {
+                let raw = reporter.redact_text(&outcome.output);
+                let parsed = match mode {
+                    ReviewMode::Discovery => {
+                        advisor::parse_discovery_response(&raw).map(ParsedReview::Discovery)
+                    }
+                    ReviewMode::Verification => {
+                        advisor::parse_verification_response(&raw, &open_ids)
+                            .map(ParsedReview::Verification)
+                    }
+                };
+                match parsed {
+                    Ok(parsed) => ReviewAttemptResult::Valid {
+                        parsed,
+                        response_json: raw,
+                    },
+                    Err(message) => ReviewAttemptResult::Error {
+                        kind: "invalid_response".to_string(),
+                        detail: reporter.redact_text(&format!(
+                            "invalid advisory response: {message}"
+                        )),
+                        response_json: Some(raw),
+                    },
+                }
+            }
+        };
+
+        match attempt_result {
+            ReviewAttemptResult::Error {
+                kind,
+                detail,
+                response_json,
+            } => {
+                let capped_response = response_json.as_deref().map(|r| cap_text(r, 100_000));
+                let recorded = self
+                    .store
+                    .record_advisor_review_error(
+                        task.claim_generation,
+                        &task.id,
+                        run.id,
+                        review_id,
+                        &finished_at,
+                        &kind,
+                        &detail,
+                        capped_response.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+                if !recorded {
+                    return Ok(ReviewStep::Stopped);
+                }
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
+                        "advisory_error",
+                        &format!("{kind}: {detail}"),
+                    )
+                    .await;
+                self.persist_attempt_outcome(
+                    task,
+                    reporter,
+                    ws,
+                    attempt,
+                    max_attempts,
+                    started_at,
+                    Some(execution_outcome),
+                    evidence_tail.clone(),
+                    validation_json.clone(),
+                    validation_verdict,
+                    session_id,
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                if self.task_stopped(task).await? {
+                    return Ok(ReviewStep::Stopped);
+                }
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::Advisory,
+                    detail,
+                    ws,
+                    validation_json,
+                    evidence_tail,
+                ));
+            }
+            ReviewAttemptResult::Valid {
+                parsed,
+                response_json,
+            } => {
+                let mut next_index = next_finding_index(&findings);
+                let make_finding = |details: &advisor::FindingDetails,
+                                    origin: &str,
+                                    key: String|
+                 -> NewAdvisorFinding {
+                    NewAdvisorFinding {
+                        finding_key: key,
+                        origin: origin.to_string(),
+                        basis: details.basis.as_ref().map(|v| reporter.redact_text(v)),
+                        statement: reporter.redact_text(&details.statement),
+                        requirement: reporter.redact_text(&details.requirement),
+                        evidence: reporter.redact_text(&details.evidence),
+                        location: details.location.as_ref().map(|v| reporter.redact_text(v)),
+                        consequence: reporter.redact_text(&details.consequence),
+                        expected: reporter.redact_text(&details.expected),
+                        causal_evidence: details
+                            .causal_evidence
+                            .as_ref()
+                            .map(|v| reporter.redact_text(v)),
+                        discovered_round: round_number,
+                        discovered_attempt: attempt,
+                    }
+                };
+                let (verdict_str, approved, new_findings, new_decisions, resolved_keys) =
+                    match parsed {
+                        ParsedReview::Discovery(discovery) => {
+                            let verdict = discovery.verdict.clone();
+                            let mut new_findings = Vec::new();
+                            for details in &discovery.findings {
+                                let key = format!("F{next_index}");
+                                next_index += 1;
+                                new_findings.push(make_finding(details, "discovery", key));
+                            }
+                            let approved = verdict == advisor::ReviewVerdict::Approve;
+                            (
+                                verdict.as_str().to_string(),
+                                approved,
+                                new_findings,
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        }
+                        ParsedReview::Verification(verification) => {
+                            let verdict = verification.verdict.clone();
+                            let mut new_decisions = Vec::new();
+                            let mut resolved_keys = Vec::new();
+                            for decision in &verification.decisions {
+                                let value = if decision.resolved {
+                                    "resolved"
+                                } else {
+                                    "unresolved"
+                                };
+                                if decision.resolved {
+                                    resolved_keys.push(decision.id.clone());
+                                }
+                                new_decisions.push(NewAdvisorDecision {
+                                    finding_key: decision.id.clone(),
+                                    round_number,
+                                    decision: value.to_string(),
+                                    reason: reporter.redact_text(&decision.reason),
+                                });
+                            }
+                            let mut new_findings = Vec::new();
+                            for details in &verification.regressions {
+                                let key = format!("F{next_index}");
+                                next_index += 1;
+                                new_findings
+                                    .push(make_finding(details, "repair_regression", key));
+                            }
+                            let approved = verdict == advisor::ReviewVerdict::Approve;
+                            (
+                                verdict.as_str().to_string(),
+                                approved,
+                                new_findings,
+                                new_decisions,
+                                resolved_keys,
+                            )
+                        }
+                    };
+                let round_remaining = round_number < max_rounds;
+                let attempt_remaining = attempt < max_attempts;
+                let (run_status, exhaustion_cause, run_finished_at) = if approved {
+                    (
+                        "APPROVED".to_string(),
+                        None,
+                        Some(finished_at.clone()),
+                    )
+                } else if round_remaining && attempt_remaining {
+                    ("IN_PROGRESS".to_string(), None, None)
+                } else {
+                    let cause = match (round_remaining, attempt_remaining) {
+                        (false, false) => "both",
+                        (false, true) => "round_budget",
+                        (true, false) => "attempt_budget",
+                        _ => unreachable!("at least one budget is exhausted"),
+                    };
+                    (
+                        "EXHAUSTED".to_string(),
+                        Some(cause.to_string()),
+                        Some(finished_at.clone()),
+                    )
+                };
+                let completion = AdvisorReviewCompletion {
+                    run_id: run.id,
+                    review_id,
+                    verdict: verdict_str,
+                    finished_at: finished_at.clone(),
+                    response_json: Some(cap_text(&response_json, 100_000)),
+                    findings: new_findings,
+                    decisions: new_decisions,
+                    resolved_finding_keys: resolved_keys,
+                    run_status: run_status.clone(),
+                    exhaustion_cause: exhaustion_cause.clone(),
+                    run_finished_at: run_finished_at.clone(),
+                };
+                let committed = self
+                    .store
+                    .complete_advisor_review(
+                        task.claim_generation,
+                        &task.id,
+                        &completion,
+                    )
+                    .await
+                    .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+                if !committed {
+                    return Ok(ReviewStep::Stopped);
+                }
+                if approved {
+                    let _ = self
+                        .store
+                        .record_event_owned(
+                            &task.id,
+                            task.claim_generation,
+                            "advisory_approved",
+                            &format!(
+                                "round {round_number}/{max_rounds} reviewer '{}' approved candidate {}",
+                                resolved_advisor.alias, capture.identity
+                            ),
+                        )
+                        .await;
+                    return Ok(ReviewStep::Finalize {
+                        expected_candidate: Some(capture.identity),
+                        warnings: Vec::new(),
+                    });
+                }
+                let after_findings = self
+                    .store
+                    .advisor_findings(run.id)
+                    .await
+                    .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+                let after_decisions = self
+                    .store
+                    .advisor_decisions(run.id)
+                    .await
+                    .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+                if run_status == "IN_PROGRESS" {
+                    let open_after: Vec<AdvisorFinding> = after_findings
+                        .into_iter()
+                        .filter(|finding| finding.status == "open")
+                        .collect();
+                    let ids = open_after
+                        .iter()
+                        .map(|finding| finding.finding_key.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let detail = format!(
+                        "advisory round {round_number}/{max_rounds} blocked on: {ids}"
+                    );
+                    self.persist_attempt_outcome(
+                        task,
+                        reporter,
+                        ws,
+                        attempt,
+                        max_attempts,
+                        started_at,
+                        Some(execution_outcome),
+                        evidence_tail.clone(),
+                        validation_json.clone(),
+                        validation_verdict,
+                        session_id.clone(),
+                        "FAILED",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    let still_active = self
+                        .store
+                        .set_running_for_repair_owned(
+                            &task.id,
+                            task.claim_generation,
+                            &format!(
+                                "advisory blockers on attempt {attempt}/{max_attempts}; starting repair"
+                            ),
+                        )
+                        .await
+                        .map_err(|e| stage_setup(Stage::Advisory, e.to_string()))?;
+                    if !still_active {
+                        return Ok(ReviewStep::Stopped);
+                    }
+                    let _ = self
+                        .store
+                        .record_event_owned(
+                            &task.id,
+                            task.claim_generation,
+                            "advisory_blocked",
+                            &format!("round {round_number}/{max_rounds}: {detail}"),
+                        )
+                        .await;
+                    return Ok(ReviewStep::Repair {
+                        findings: open_after,
+                        validation_report: validation_report.cloned(),
+                    });
+                }
+                let warnings = unresolved_warning_lines(&after_findings, &after_decisions);
+                let cause = exhaustion_cause.as_deref().unwrap_or("both");
+                let ids: Vec<String> = after_findings
+                    .iter()
+                    .filter(|finding| finding.status == "open")
+                    .map(|finding| finding.finding_key.clone())
+                    .collect();
+                let _ = self
+                    .store
+                    .record_event_owned(
+                        &task.id,
+                        task.claim_generation,
+                        "advisory_exhausted",
+                        &format!(
+                            "exhaustion_cause={cause}; unresolved={}; strict={strict}",
+                            if ids.is_empty() {
+                                "none".to_string()
+                            } else {
+                                ids.join(",")
+                            }
+                        ),
+                    )
+                    .await;
+                if strict {
+                    let detail = format!(
+                        "advisory blockers remain after {round_number}/{max_rounds} rounds and {attempt}/{max_attempts} attempts (exhaustion cause: {cause}); unresolved: {}",
+                        warnings.join(" | ")
+                    );
+                    self.persist_attempt_outcome(
+                        task,
+                        reporter,
+                        ws,
+                        attempt,
+                        max_attempts,
+                        started_at,
+                        Some(execution_outcome),
+                        evidence_tail.clone(),
+                        validation_json.clone(),
+                        validation_verdict,
+                        session_id,
+                        "EXHAUSTED",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    if self.task_stopped(task).await? {
+                        return Ok(ReviewStep::Stopped);
+                    }
+                    return Err(stage_fail_full(
+                        FailureOutcome::Exhausted,
+                        Stage::Advisory,
+                        detail,
+                        ws,
+                        validation_json,
+                        evidence_tail,
+                    ));
+                }
+                return Ok(ReviewStep::Finalize {
+                    expected_candidate: Some(capture.identity),
+                    warnings,
+                });
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn commit_and_finish(
         &self,
@@ -1792,6 +2802,8 @@ impl Orchestrator {
         validation_json: Option<String>,
         validation_verdict: Option<&str>,
         session_id: Option<String>,
+        expected_candidate: Option<String>,
+        warnings: Vec<String>,
     ) -> std::result::Result<(), PipelineFailure> {
         // Hold the per-task lock across the ownership check, commit, final
         // evidence and worktree cleanup so owner pause/resume/discard and a
@@ -1801,6 +2813,70 @@ impl Orchestrator {
         let lock = TaskLock::acquire(&task.id).await?;
         if self.task_stopped(task).await? {
             return Ok(());
+        }
+        if let Some(expected) = expected_candidate.as_deref() {
+            let current = match advisor::candidate_identity(&self.git, &ws.worktree, &ws.base_rev)
+                .await
+            {
+                Ok(identity) => identity,
+                Err(e) => {
+                    let detail =
+                        format!("failed to re-verify candidate content before finalization: {e}");
+                    self.persist_attempt_outcome(
+                        task,
+                        reporter,
+                        ws,
+                        attempt,
+                        max_attempts,
+                        started_at,
+                        outcome,
+                        evidence_tail.clone(),
+                        validation_json.clone(),
+                        validation_verdict,
+                        session_id.clone(),
+                        "ERROR",
+                        Some(detail.clone()),
+                    )
+                    .await?;
+                    return Err(stage_fail_full(
+                        FailureOutcome::Error,
+                        Stage::Advisory,
+                        detail,
+                        ws,
+                        validation_json,
+                        evidence_tail,
+                    ));
+                }
+            };
+            if current != expected {
+                let detail = format!(
+                    "candidate content changed after advisory review (reviewed {expected}, current {current}); refusing stale advisory decision and not committing"
+                );
+                self.persist_attempt_outcome(
+                    task,
+                    reporter,
+                    ws,
+                    attempt,
+                    max_attempts,
+                    started_at,
+                    outcome,
+                    evidence_tail.clone(),
+                    validation_json.clone(),
+                    validation_verdict,
+                    session_id,
+                    "ERROR",
+                    Some(detail.clone()),
+                )
+                .await?;
+                return Err(stage_fail_full(
+                    FailureOutcome::Error,
+                    Stage::Advisory,
+                    detail,
+                    ws,
+                    validation_json,
+                    evidence_tail,
+                ));
+            }
         }
         let message = format!("factory({}): {}", task.id, task.title);
         let commit = match self.git.commit_all(&ws.worktree, &message, &lock).await {
@@ -1869,12 +2945,16 @@ impl Orchestrator {
             stage: Stage::Execution,
             detail: format!("task log persistence failed: {e}"),
         })?;
-        let payload = reporter.redact_value(&serde_json::json!({
+        let mut payload_json = serde_json::json!({
             "outcome": "SUCCEEDED",
             "state": "completed",
             "branch": &ws.branch,
             "commit": &commit,
-        }));
+        });
+        if !warnings.is_empty() {
+            payload_json["advisory_warnings"] = serde_json::json!(warnings);
+        }
+        let payload = reporter.redact_value(&payload_json);
         let finalized = self
             .store
             .finish_success_owned(&task.id, task.claim_generation, &evidence, attempt, payload)

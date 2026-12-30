@@ -145,6 +145,102 @@ A machine with no global executors still initializes usable projects: the
 generated configuration contains the self-contained `[executors.local]` template
 shown above.
 
+## Optional Advisor review
+
+Humble Code Factory can run a bounded independent Advisor review after
+implementation and validation, before Factory-owned finalization. Review is
+disabled unless configured; a project with no Advisor performs no review
+rounds and makes zero reviewer invocations.
+
+```toml
+# $FACTORY_HOME/config.toml (default ~/.factory/config.toml)
+[advisor]
+executor = "review"   # an already defined executor alias
+max_rounds = 3        # positive integer; default 3
+strict = false        # default false
+```
+
+```toml
+# <repository>/.factory/config.toml
+[advisor]
+executor = "review"   # optional override of the global alias
+max_rounds = 2
+strict = true
+```
+
+- An absent effective `[advisor]` section or `enabled = false` means
+  `SKIPPED`: zero Advisor invocations and no review cost. A project can
+  disable an inherited global review with `[advisor] enabled = false`.
+- Project Advisor fields override the corresponding global fields and inherit
+  omitted fields. Executor aliases keep the existing whole-definition
+  resolution: a local `[executors.review]` replaces the complete matching
+  global definition.
+- A configured alias enables review by default. When enabled,
+  `advisor.executor` must name a resolvable alias and `advisor.max_rounds`
+  must be greater than zero; invalid settings are rejected instead of
+  falling back to the implementation executor. The same alias may be
+  selected explicitly for both implementation and review.
+- Every review invocation is a fresh read-only process. HCF never reuses
+  implementation conversations, persistent session state, or resume
+  arguments, even when the reviewer alias has a `[session]` section; a
+  persistent alias's start arguments run only against its own fresh isolated
+  session directory. The
+  existing OS sandbox denies writes to the candidate, the original checkout,
+  Git metadata and Factory state; only an isolated per-invocation scratch
+  and session directory is writable. Unavailable sandbox enforcement fails
+  closed.
+- The reviewer receives the original specification, applicable project rules
+  (`.factory/config.toml` and `AGENTS.md`/`CLAUDE.md`/`.factory/rules.md` when
+  present), the task diff against its starting revision, and validation
+  status/results (including an explicit `SKIPPED` when no validation commands
+  are configured). Blocking findings are limited to unmet explicit
+  requirements/acceptance criteria, demonstrable introduced defects, or
+  explicit project-rule violations, with the violated wording/reference,
+  evidence, location, consequence and expected behavior. Suggestions never
+  block or trigger repairs.
+- Discovery runs once per run and assigns stable IDs (`F1`, `F2`, …). After a
+  validated repair, verification receives outstanding findings, previous
+  decisions, repair context, changes since the prior review and latest
+  validation; it must decide every open ID with a reason. Resolved items
+  cannot be reopened and new ordinary blockers are rejected. Newly introduced
+  critical repair regressions may be recorded only with causal evidence and
+  count against the same budgets. Malformed, incomplete or inconsistent
+  responses are Advisor errors.
+
+### Outcomes and budgets
+
+Execution attempts (implementation and every repair, regardless of trigger)
+and Advisor review rounds are separate budgets. An Advisor invocation never
+consumes an execution attempt, and the reviewer alias's `max_attempts` never
+extends the implementation budget.
+
+For a valid candidate with Advisor review:
+
+| Outcome | Behavior |
+|---|---|
+| `APPROVED` | Proceed to normal Factory finalization and `SUCCEEDED` only when commit/finalization succeeds. |
+| Blockers with round and execution budget remaining | Persist decisions and send blocking evidence to the normal repair path, validate the repair, then run verification. |
+| Blockers exhausted, `strict = false` (default) | Advisory status `EXHAUSTED`. Finalize normally with visible unresolved warnings; report `SUCCEEDED` only if finalization succeeds. Exhaustion cause records whether `round_budget`, `attempt_budget` or `both` prevented repair. |
+| Blockers exhausted, `strict = true` | Advisory status `EXHAUSTED`. Fail with task outcome `EXHAUSTED` at the advisory stage; preserve the worktree and evidence for human review, with no commit and no successor release. |
+| Timeout, process failure, isolation failure, or invalid response | Advisory status `ERROR`. Stop immediately with task outcome `ERROR`, preserve diagnostics and worktree, and make no commit, fallback approval or automatic retry. |
+
+`factory show TASK-ID` (and `--json`) reports the latest `advisory` status,
+used/allowed rounds, reviewer, exhaustion cause, error detail and unresolved
+finding IDs with reasons; JSON also lists all `advisor_runs` for the task's
+retry history. Tasks executed before Advisor records existed show no invented
+reviews.
+
+Manual `factory task retry` of a failed task starts a fresh advisor run with
+fresh budgets and memory (new run identity) while preserving prior run
+history and the existing workspace recovery behavior. Pause/resume keeps the
+same run, completed evidence, decisions and budgets; an interrupted
+invocation is recorded separately and does not publish decisions or consume
+a completed round. Advisor decisions are bound to the reviewed candidate
+content (including new files); if the candidate changes before finalization,
+stale approval or exhaustion is refused and the task fails without a commit.
+Secrets resolved for executors are redacted before Advisor records and
+diagnostics are persisted or displayed.
+
 ### Optional migration from `[executor]` to `[executors.legacy]`
 
 Runtime support for `[executor]` remains; conversion is optional and never

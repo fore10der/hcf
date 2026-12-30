@@ -442,6 +442,128 @@ impl Git {
         Ok(())
     }
 
+    /// All files changed relative to `base_rev` in the working tree (tracked
+    /// modifications/deletions plus untracked non-ignored files), sorted.
+    pub async fn changed_paths(&self, worktree: &Path, base_rev: &str) -> Result<Vec<String>> {
+        let out = self
+            .run_output(
+                Some(worktree),
+                &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    base_rev,
+                    "--",
+                ],
+                None,
+            )
+            .await?;
+        if !out.success && out.exit_code != Some(1) {
+            return Err(FactoryError::Git {
+                args: format!("diff --name-only --no-renames -z {base_rev} --"),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        let mut paths: Vec<String> = out
+            .stdout
+            .split('\0')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        paths.extend(self.untracked_paths(worktree).await?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Untracked non-ignored files in the worktree, sorted.
+    pub async fn untracked_paths(&self, worktree: &Path) -> Result<Vec<String>> {
+        let out = self
+            .run_output(
+                Some(worktree),
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                None,
+            )
+            .await?;
+        if !out.success {
+            return Err(FactoryError::Git {
+                args: "ls-files --others --exclude-standard -z".to_string(),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        let mut paths: Vec<String> = out
+            .stdout
+            .split('\0')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Full unified diff between `base_rev` and the worktree for tracked
+    /// files (the task diff against its starting revision).
+    pub async fn diff_against(&self, worktree: &Path, base_rev: &str) -> Result<String> {
+        let out = self
+            .run_output(
+                Some(worktree),
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    base_rev,
+                    "--",
+                ],
+                None,
+            )
+            .await?;
+        if !out.success && out.exit_code != Some(1) {
+            return Err(FactoryError::Git {
+                args: format!("diff --no-color --no-ext-diff --no-renames {base_rev} --"),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    /// Unified diff between two directories or files without requiring a Git
+    /// repository. Exit status 1 (differences) is a successful comparison.
+    pub async fn diff_no_index(&self, left: &Path, right: &Path) -> Result<String> {
+        let left_text = left.to_string_lossy().into_owned();
+        let right_text = right.to_string_lossy().into_owned();
+        let out = self
+            .run_output(
+                None,
+                &[
+                    "diff",
+                    "--no-index",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--",
+                    &left_text,
+                    &right_text,
+                ],
+                None,
+            )
+            .await?;
+        if !matches!(out.exit_code, Some(0) | Some(1)) {
+            return Err(FactoryError::Git {
+                args: format!(
+                    "diff --no-index -- {} {}",
+                    left.display(),
+                    right.display()
+                ),
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout)
+    }
+
     /// True when the worktree has tracked changes, staged changes or new
     /// files (i.e. an implementation exists). Empty implementations must not
     /// produce commits (R32).

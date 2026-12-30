@@ -29,6 +29,10 @@ pub struct MachineConfig {
     pub execution: ExecutionSection,
     #[serde(default)]
     pub executors: BTreeMap<String, ExecutorSection>,
+    /// Optional machine-wide Advisor review configuration inherited by
+    /// projects unless overridden field-by-field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<crate::config::AdvisorSection>,
     /// Optional machine-wide permissions. Projects replace these as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionSection>,
@@ -325,6 +329,22 @@ impl MachineConfig {
                     path: path.display().to_string(),
                     message: "execution.default_executor must not be empty".to_string(),
                 });
+            }
+        }
+        if let Some(advisor) = &self.advisor {
+            if advisor.max_rounds == Some(0) {
+                return Err(FactoryError::InvalidConfig {
+                    path: path.display().to_string(),
+                    message: "advisor.max_rounds must be greater than 0".to_string(),
+                });
+            }
+            if let Some(executor) = &advisor.executor {
+                if executor.trim().is_empty() {
+                    return Err(FactoryError::InvalidConfig {
+                        path: path.display().to_string(),
+                        message: "advisor.executor must not be empty".to_string(),
+                    });
+                }
             }
         }
         for (alias, definition) in &self.executors {

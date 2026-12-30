@@ -21,12 +21,170 @@ pub struct ProjectConfig {
     pub executors: BTreeMap<String, ExecutorSection>,
     #[serde(default)]
     pub validation: ValidationSection,
+    /// Optional Advisor review configuration. Project fields override
+    /// corresponding global fields; omitted fields are inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<AdvisorSection>,
     /// Explicit project permissions replace global permissions. Omission is
     /// distinct from an explicitly empty `allow` list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionSection>,
     #[serde(default)]
     pub logging: LoggingSection,
+}
+
+/// Optional independent planning/review Advisor section in machine and
+/// project configuration. Omitted fields inherit from the other level.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvisorSection {
+    /// Explicit enable/disable switch. A configured executor alias enables
+    /// review by default; `false` disables review even when inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Executor alias used for independent review invocations. Never
+    /// implicitly substituted with the implementation executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    /// Maximum number of completed review rounds in one run. Defaults to 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    /// When true, exhausted blockers fail the task instead of finalizing
+    /// with visible unresolved warnings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+/// Effective Advisor policy after project-over-global field resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdvisorPolicy {
+    pub enabled: bool,
+    pub executor: Option<String>,
+    pub max_rounds: u32,
+    pub strict: bool,
+}
+
+/// Resolved Advisor reviewer and effective policy for one task execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAdvisor {
+    pub alias: String,
+    pub source: ExecutorSource,
+    pub executor: ExecutorSection,
+    pub policy: AdvisorPolicy,
+}
+
+/// Complete effective Advisor configuration for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisorResolution {
+    pub enabled: bool,
+    pub policy: AdvisorPolicy,
+    pub resolved: Option<ResolvedAdvisor>,
+}
+
+/// Resolve effective Advisor settings from project and machine configuration.
+///
+/// An absent effective section or explicit `enabled = false` resolves to
+/// disabled with no reviewer. When enabled, an explicitly configured,
+/// resolvable executor alias and a positive round limit are required.
+pub fn resolve_advisor(
+    project: &ProjectConfig,
+    machine: &crate::secrets::MachineConfig,
+    catalog: &ExecutorCatalog,
+) -> Result<AdvisorResolution> {
+    let project_section = project.advisor.as_ref();
+    let global_section = machine.advisor.as_ref();
+    let section_present = |section: Option<&AdvisorSection>| {
+        section
+            .map(|a| {
+                a.enabled.is_some()
+                    || a.executor.is_some()
+                    || a.max_rounds.is_some()
+                    || a.strict.is_some()
+            })
+            .unwrap_or(false)
+    };
+    let present = section_present(project_section) || section_present(global_section);
+    if !present {
+        return Ok(AdvisorResolution {
+            enabled: false,
+            policy: AdvisorPolicy {
+                enabled: false,
+                executor: None,
+                max_rounds: 0,
+                strict: false,
+            },
+            resolved: None,
+        });
+    }
+    let enabled_opt = project_section
+        .and_then(|a| a.enabled)
+        .or_else(|| global_section.and_then(|a| a.enabled));
+    let alias_opt = project_section
+        .and_then(|a| a.executor.clone())
+        .or_else(|| global_section.and_then(|a| a.executor.clone()));
+    let configured_rounds = project_section
+        .and_then(|a| a.max_rounds)
+        .or_else(|| global_section.and_then(|a| a.max_rounds));
+    let strict = project_section
+        .and_then(|a| a.strict)
+        .or_else(|| global_section.and_then(|a| a.strict))
+        .unwrap_or(false);
+    if let Some(alias) = &alias_opt {
+        if alias.trim().is_empty() {
+            return Err(FactoryError::user(
+                "advisor.executor must not be empty; remove enabled review or name a configured executor alias",
+            ));
+        }
+    }
+    if configured_rounds == Some(0) {
+        return Err(FactoryError::user(
+            "advisor.max_rounds must be greater than 0",
+        ));
+    }
+    if enabled_opt == Some(false) {
+        return Ok(AdvisorResolution {
+            enabled: false,
+            policy: AdvisorPolicy {
+                enabled: false,
+                executor: alias_opt,
+                max_rounds: 0,
+                strict,
+            },
+            resolved: None,
+        });
+    }
+    let max_rounds = configured_rounds.unwrap_or(3);
+    if max_rounds == 0 {
+        return Err(FactoryError::user(
+            "advisor.max_rounds must be greater than 0",
+        ));
+    }
+    let Some(alias) = alias_opt else {
+        return Err(FactoryError::user(
+            "advisor.executor must name a configured executor alias when advisory review is enabled",
+        ));
+    };
+    let resolved = catalog.resolve(Some(&alias)).map_err(|e| {
+        FactoryError::user(format!(
+            "advisor.executor '{alias}' is not a resolvable executor alias: {e}"
+        ))
+    })?;
+    let policy = AdvisorPolicy {
+        enabled: true,
+        executor: Some(resolved.alias.clone()),
+        max_rounds,
+        strict,
+    };
+    Ok(AdvisorResolution {
+        enabled: true,
+        policy: policy.clone(),
+        resolved: Some(ResolvedAdvisor {
+            alias: resolved.alias.clone(),
+            source: resolved.source,
+            executor: resolved.executor,
+            policy,
+        }),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,10 +458,15 @@ impl ExecutorCatalog {
         for (alias, resolved) in aliases.iter_mut() {
             resolved.default = default_alias.as_deref() == Some(alias.as_str());
         }
-        Ok(Self {
+        let catalog = Self {
             aliases,
             default_alias,
-        })
+        };
+        // Validate the effective Advisor section whenever executor aliases
+        // are resolved, so invalid rounds or missing aliases fail clearly
+        // before a task is accepted or executed.
+        resolve_advisor(project, machine, &catalog)?;
+        Ok(catalog)
     }
 
     /// Effective catalog for a registered project repository. An existing
@@ -331,6 +494,7 @@ impl ExecutorCatalog {
             executor: None,
             executors: BTreeMap::new(),
             validation: ValidationSection::default(),
+            advisor: None,
             permissions: None,
             logging: LoggingSection::default(),
         };
@@ -734,6 +898,20 @@ impl ProjectConfig {
             return Err(FactoryError::user(
                 "validation.timeout_seconds must be greater than 0",
             ));
+        }
+        if let Some(advisor) = &self.advisor {
+            if advisor.max_rounds == Some(0) {
+                return Err(FactoryError::user(
+                    "advisor.max_rounds must be greater than 0",
+                ));
+            }
+            if let Some(executor) = &advisor.executor {
+                if executor.trim().is_empty() {
+                    return Err(FactoryError::user(
+                        "advisor.executor must not be empty",
+                    ));
+                }
+            }
         }
         if let Some(permissions) = &self.permissions {
             permissions.validate_at("project", path)?;

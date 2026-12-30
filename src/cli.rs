@@ -663,6 +663,8 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
         .ok_or_else(|| FactoryError::UnknownTask(task.to_string()))?;
     let events = store.task_events(task).await?;
     let attempts = store.task_attempts(task).await?;
+    let advisor_runs = store.advisor_summaries(task).await?;
+    let advisory = advisor_runs.last().cloned();
     let validation_report = t
         .validation_json
         .as_ref()
@@ -685,6 +687,8 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
             "follow_ups": t.follow_ups,
             "validation": t.validation_json.as_ref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()),
             "executor_output_tail": t.executor_output_tail,
+            "advisory": &advisory,
+            "advisor_runs": &advisor_runs,
             "attempts": attempts,
             "events": events,
         });
@@ -777,6 +781,29 @@ async fn cmd_show(task: &str, json: bool) -> Result<std::process::ExitCode> {
                 "  attempt {}: {} (validation {verdict}){detail}",
                 a.attempt_number, a.outcome
             );
+        }
+    }
+    if let Some(summary) = &advisory {
+        let reviewer = summary
+            .reviewer
+            .as_deref()
+            .map(|r| format!(", reviewer {r}"))
+            .unwrap_or_default();
+        println!(
+            "advisory:    {} ({}/{} rounds{reviewer})",
+            summary.status, summary.used_rounds, summary.max_rounds
+        );
+        if let Some(cause) = &summary.exhaustion_cause {
+            println!("advisory exhaustion: {cause}");
+        }
+        if let Some(detail) = &summary.error_detail {
+            println!("advisory error: {detail}");
+        }
+        if !summary.unresolved.is_empty() {
+            println!("advisory unresolved warnings:");
+            for warning in &summary.unresolved {
+                println!("  {}: {} — {}", warning.id, warning.statement, warning.reason);
+            }
         }
     }
     if let Some(tail) = &t.executor_output_tail {

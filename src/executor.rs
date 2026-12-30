@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::config::{
-    LoggingFormat, LoggingSection, PermissionSection, ProjectConfig, SessionMode,
+    ExecutorSection, LoggingFormat, LoggingSection, PermissionSection, ProjectConfig, SessionMode,
 };
 use crate::error::{FactoryError, Result};
 use crate::log_adapters::omp::OmpAdapter;
@@ -16,7 +16,7 @@ use crate::log_event::LogKind;
 use crate::log_reporter::LogReporter;
 use crate::notifications::{TELEGRAM_SECRET_NAME, TELEGRAM_TOKEN_ENV_NAME};
 use crate::secrets::{self, CredentialStore, MachineConfig, NativeCredentialStore};
-use crate::task_log::{CapturedOutput, OutputPreview};
+use crate::task_log::{CapturedOutput, OutputPreview, StreamRedactor};
 use crate::validation::ValidationReport;
 
 /// Mandatory Git ownership instructions included in every executor prompt.
@@ -208,6 +208,78 @@ The working directory contains the latest implemented working copy, including un
     with_ownership_rules(&body, has_validation)
 }
 
+/// Build the prompt for an automatic repair triggered by blocking Advisor
+/// findings. Carries the blocking evidence and validation status through the
+/// existing Executor repair path.
+#[allow(clippy::too_many_arguments)]
+pub fn build_advisory_repair_prompt(
+    specification: &str,
+    findings: &[crate::storage::AdvisorFinding],
+    validation: Option<&ValidationReport>,
+    attempt: u32,
+    max_attempts: u32,
+    persistent: bool,
+    has_validation: bool,
+) -> String {
+    let context = if persistent {
+        "This is a follow-up message in the same persistent executor conversation. Continue from the existing implementation; the original task requirements below remain unchanged."
+    } else {
+        "This is a fresh stateless executor invocation. The original task requirements and the Advisor blocking findings are provided below."
+    };
+    let mut body = format!(
+        "# Automatic repair — attempt {attempt} of {max_attempts}\n\n\
+{context}\n\n\
+The working directory contains the latest implemented working copy, including uncommitted modifications, additions, and deletions. Preserve and build on all of it; do not reset, re-clone, or start over.\n\n\
+## Original task requirements (unchanged)\n\n\
+{specification}\n\n\
+## Advisory blocking findings (from round review of attempt {})\n\n",
+        attempt.saturating_sub(1)
+    );
+    if findings.is_empty() {
+        body.push_str("- (no open findings were recorded)\n");
+    } else {
+        for finding in findings {
+            body.push_str(&format!(
+                "### {} ({})\n\n- Original finding statement: {}\n- Violated requirement or correctness condition: {}\n- Evidence: {}\n",
+                finding.finding_key,
+                finding.origin,
+                finding.statement,
+                finding.requirement,
+                finding.evidence
+            ));
+            if let Some(location) = &finding.location {
+                body.push_str(&format!("- Location: {location}\n"));
+            }
+            body.push_str(&format!(
+                "- Observable consequence: {}\n- Expected behavior: {}\n",
+                finding.consequence, finding.expected
+            ));
+            if let Some(causal) = &finding.causal_evidence {
+                body.push_str(&format!("- Causal evidence: {causal}\n"));
+            }
+            body.push('\n');
+        }
+    }
+    body.push_str("## Latest validation status\n\n");
+    match validation {
+        Some(report) => body.push_str(&format_validation_feedback(report)),
+        None => body.push_str("Validation was skipped.\n"),
+    }
+    if body.starts_with("# Automatic") && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(
+        "## Repair instructions (mandatory)\n\n\
+- Repair the existing implementation in place so every blocking finding above is resolved.\n\
+- Address only the stated findings; do not add unrelated refactoring, features, or speculative changes.\n\
+- Do NOT weaken assertions, skip or delete tests, or change acceptance criteria.\n\
+- Do NOT modify `.factory/config.toml` or any validation configuration.\n\
+- Keep the original task requirements intact.\n\
+- Leave all implementation changes uncommitted; Code Factory independently validates the result and creates the commit.",
+    );
+    with_ownership_rules(&body, has_validation)
+}
+
 /// Session context handed to an executor integration.
 #[derive(Debug, Clone)]
 pub struct SessionRequest {
@@ -295,6 +367,29 @@ impl ExecutionRequest {
     }
 }
 
+/// Request handed to an executor integration for one read-only Advisor
+/// invocation. Session configuration is intentionally absent: every Advisor
+/// invocation receives a fresh isolated scratch/session directory and never
+/// inherits implementation conversations or resume arguments.
+#[derive(Debug, Clone)]
+pub struct AdvisorRequest {
+    pub task_id: String,
+    pub worktree: PathBuf,
+    pub scratch_dir: PathBuf,
+    pub spec_path: PathBuf,
+    /// Full review prompt delivered on stdin.
+    pub prompt: String,
+    /// Resolved reviewer executor definition (command, timeout, env).
+    pub reviewer: ExecutorSection,
+    pub project_name: String,
+    pub base_branch: String,
+    /// Effective execution permissions used for network/subprocess policy;
+    /// file writes are always denied except the isolated scratch directory.
+    pub permission: PermissionSection,
+    pub round: u32,
+    pub mode: String,
+}
+
 /// Replaceable executor integration (R3, A3).
 ///
 /// The orchestrator depends only on this trait; the concrete coding-agent
@@ -312,6 +407,18 @@ pub trait Executor: Send + Sync {
         _log: Option<Arc<LogReporter>>,
     ) -> Result<ExecutionOutcome> {
         self.execute(req).await
+    }
+
+    /// Execute one isolated read-only Advisor invocation. Implementations
+    /// that do not support advisory review fail closed.
+    async fn review(
+        &self,
+        _req: AdvisorRequest,
+        _log: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
+        Err(FactoryError::user(
+            "this executor implementation does not support advisory review",
+        ))
     }
 }
 
@@ -425,6 +532,79 @@ impl CommandExecutor {
         };
         resolved.map_err(|e| FactoryError::Secret(e.to_string()))
     }
+
+    /// Apply credential controls and configured environment shared by
+    /// implementation and Advisor invocations. Returns secret values for
+    /// stream redaction and installs them on the task reporter.
+    fn apply_secret_env(
+        &self,
+        cmd: &mut tokio::process::Command,
+        machine_config: &MachineConfig,
+        extra_env: &std::collections::BTreeMap<String, String>,
+        reporter: Option<&Arc<LogReporter>>,
+        attempt: Option<u32>,
+    ) -> Result<Vec<String>> {
+        // Machine-wide allowlisted secrets: resolved through the configured
+        // backend immediately before each spawn so rotation applies to the
+        // next invocation. Values go only into this child's environment and
+        // the streaming redactor, never the worker's global environment.
+        let resolved = self.resolve_secrets(machine_config)?;
+        let allowed: BTreeSet<String> = resolved
+            .values
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let telegram_names = [TELEGRAM_TOKEN_ENV_NAME, TELEGRAM_SECRET_NAME];
+        let env_mode = resolved.backend == secrets::SecretBackend::Env;
+        let is_forbidden = |name: &str| -> bool {
+            if telegram_names.contains(&name) {
+                return true;
+            }
+            env_mode
+                && !allowed.contains(name)
+                && (resolved.env_file_keys.contains(name)
+                    || secrets::is_credential_like_env_name(name))
+        };
+        // Account for inherited environment: remove credentials that are not
+        // authorized for executors. The Telegram bot token is never exposed,
+        // and env mode also strips non-allowlisted env-file keys and
+        // credential-like ambient variables. Operational variables remain.
+        if env_mode {
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if is_forbidden(&key) {
+                    cmd.env_remove(&*key);
+                }
+            }
+        } else {
+            for name in telegram_names.iter() {
+                cmd.env_remove(*name);
+            }
+        }
+        // Applicable project environment (R28): ambient environment plus
+        // configured additions; credentials stay ambient, never in config.
+        for (k, v) in extra_env {
+            if is_forbidden(k) {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        for (name, value) in &resolved.values {
+            cmd.env(name, value);
+        }
+        let secret_values: Vec<String> = resolved
+            .values
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect();
+        if let Some(log) = reporter {
+            log.set_secrets(&secret_values);
+            if let Some(attempt) = attempt {
+                log.set_attempt(attempt);
+            }
+        }
+        Ok(secret_values)
+    }
 }
 
 impl Default for CommandExecutor {
@@ -501,6 +681,14 @@ impl Executor for CommandExecutor {
         log: Option<Arc<LogReporter>>,
     ) -> Result<ExecutionOutcome> {
         self.run(req, log).await
+    }
+
+    async fn review(
+        &self,
+        req: AdvisorRequest,
+        log: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
+        self.review_run(req, log).await
     }
 }
 
@@ -607,51 +795,8 @@ impl CommandExecutor {
             .env("GIT_OPTIONAL_LOCKS", "0")
             // Unattended: executors must not prompt (R28).
             .env("CI", "1");
-        // Machine-wide allowlisted secrets: resolved through the configured
-        // backend immediately before each spawn so rotation applies to the
-        // next task. Values go only into this child's environment and the
-        // streaming redactor, never the worker's global environment.
-        let resolved = self.resolve_secrets(&machine_config)?;
-        let allowed: BTreeSet<String> = resolved
-            .values
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect();
-        let telegram_names = [TELEGRAM_TOKEN_ENV_NAME, TELEGRAM_SECRET_NAME];
-        let env_mode = resolved.backend == secrets::SecretBackend::Env;
-        let is_forbidden = |name: &str| -> bool {
-            if telegram_names.contains(&name) {
-                return true;
-            }
-            env_mode
-                && !allowed.contains(name)
-                && (resolved.env_file_keys.contains(name)
-                    || secrets::is_credential_like_env_name(name))
-        };
-        // Account for inherited environment: remove credentials that are not
-        // authorized for executors. The Telegram bot token is never exposed,
-        // and env mode also strips non-allowlisted env-file keys and
-        // credential-like ambient variables. Operational variables remain.
-        if env_mode {
-            for (key, _) in std::env::vars_os() {
-                let key = key.to_string_lossy();
-                if is_forbidden(&key) {
-                    cmd.env_remove(&*key);
-                }
-            }
-        } else {
-            for name in telegram_names.iter() {
-                cmd.env_remove(*name);
-            }
-        }
-        // Applicable project environment (R28): ambient environment plus
-        // configured additions; credentials stay ambient, never in config.
-        for (k, v) in &executor.env {
-            if is_forbidden(k) {
-                continue;
-            }
-            cmd.env(k, v);
-        }
+        let secret_values =
+            self.apply_secret_env(&mut cmd, &machine_config, &executor.env, reporter.as_ref(), Some(attempt))?;
         // Factory-owned session context cannot be overridden by project env.
         if persistent {
             cmd.env("FACTORY_SESSION_DIR", &session.session_dir);
@@ -663,18 +808,6 @@ impl CommandExecutor {
         } else {
             cmd.env_remove("FACTORY_SESSION_DIR");
             cmd.env_remove("FACTORY_SESSION_PATH");
-        }
-        for (name, value) in &resolved.values {
-            cmd.env(name, value);
-        }
-        let secret_values: Vec<String> = resolved
-            .values
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect();
-        if let Some(log) = &reporter {
-            log.set_secrets(&secret_values);
-            log.set_attempt(attempt);
         }
 
         let pid_path = self.task_pid_path(&task_id)?;
@@ -797,6 +930,180 @@ impl CommandExecutor {
         }
         Ok(outcome)
     }
+
+    /// Run one fresh read-only Advisor invocation. Never restores or reuses
+    /// implementation sessions or resume arguments; every invocation gets
+    /// its own isolated scratch/session directory writable only inside the
+    /// mandatory OS sandbox.
+    async fn review_run(
+        &self,
+        req: AdvisorRequest,
+        reporter: Option<Arc<LogReporter>>,
+    ) -> Result<ExecutionOutcome> {
+        let machine_config = match &self.machine_config_path {
+            Some(path) => MachineConfig::load_runtime_from(path)?,
+            None => MachineConfig::load_runtime()?,
+        };
+        if self.sandbox_override == Some(false) {
+            return Err(FactoryError::SandboxUnavailable {
+                message: crate::sandbox::unavailable_message(),
+            });
+        }
+        let mut effective_command = req.reviewer.command.trim_end().to_owned();
+        if effective_command.is_empty() {
+            return Err(FactoryError::user(
+                "advisor executor command must not be empty",
+            ));
+        }
+        // A fresh session per invocation may use the alias's start args with
+        // a dedicated FACTORY_SESSION_DIR, but never restart or resume args.
+        if req.reviewer.session.is_persistent() {
+            let start_args = req.reviewer.session.start_args();
+            if !start_args.is_empty() {
+                effective_command.push(' ');
+                effective_command.push_str(start_args);
+            }
+        }
+        let session_dir = req.scratch_dir.join("session");
+        let tmp_dir = req.scratch_dir.join("tmp");
+        for dir in [&req.scratch_dir, &session_dir, &tmp_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| FactoryError::SandboxUnavailable {
+                message: format!(
+                    "cannot create isolated advisor scratch directory {}: {e}",
+                    dir.display()
+                ),
+            })?;
+        }
+        let skip_probe = self.sandbox_override == Some(true);
+        let mut launch = crate::sandbox::prepare_read_only(
+            &req.permission,
+            &req.worktree,
+            &req.scratch_dir,
+            &effective_command,
+            skip_probe,
+        )?;
+
+        let mut cmd = launch.command();
+        cmd.current_dir(&req.worktree)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("FACTORY_TASK_ID", &req.task_id)
+            .env("FACTORY_SPEC_PATH", &req.spec_path)
+            .env("FACTORY_WORKTREE", &req.worktree)
+            .env("FACTORY_PROJECT_NAME", &req.project_name)
+            .env("FACTORY_BASE_BRANCH", &req.base_branch)
+            .env("FACTORY_ADVISOR_ROUND", req.round.to_string())
+            .env("FACTORY_ADVISOR_MODE", &req.mode)
+            .env("FACTORY_SESSION_DIR", &session_dir)
+            .env("TMPDIR", &tmp_dir)
+            .env("TMP", &tmp_dir)
+            .env("TEMP", &tmp_dir)
+            .env_remove("FACTORY_SESSION_PATH")
+            .env_remove("FACTORY_ATTEMPT")
+            .env_remove("FACTORY_MAX_ATTEMPTS")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("CI", "1");
+        let secret_values = self.apply_secret_env(
+            &mut cmd,
+            &machine_config,
+            &req.reviewer.env,
+            reporter.as_ref(),
+            None,
+        )?;
+        // Factory-owned isolation and session contexts cannot be overridden
+        // by reviewer environment configuration.
+        cmd.env("FACTORY_SESSION_DIR", &session_dir);
+        cmd.env_remove("FACTORY_SESSION_PATH");
+        cmd.env("TMPDIR", &tmp_dir);
+        cmd.env("TMP", &tmp_dir);
+        cmd.env("TEMP", &tmp_dir);
+
+        let pid_path = self.task_pid_path(&req.task_id)?;
+        if let Some(parent) = pid_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let meta_path = self.task_pid_meta_path(&req.task_id)?;
+        cmd.process_group(0);
+        let mut child = cmd.spawn().map_err(|e| FactoryError::ExecutorStartup {
+            command: req.reviewer.command.clone(),
+            message: e.to_string(),
+        })?;
+        launch.close_inherited_fds();
+        let pgid = child.id().expect("newly spawned advisor") as i32;
+        let group = crate::executor_group::ExecutorGroup::publish(pgid, pid_path, meta_path)
+            .map_err(|e| {
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                FactoryError::ExecutorStartup {
+                    command: req.reviewer.command.clone(),
+                    message: format!("cannot register advisor process group: {e}"),
+                }
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let prompt = req.prompt.clone();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(StreamKind, Vec<u8>)>(64);
+        let mut stdout_reader =
+            spawn_stream_reader(child.stdout.take(), StreamKind::Stdout, tx.clone());
+        let mut stderr_reader = spawn_stream_reader(child.stderr.take(), StreamKind::Stderr, tx);
+        let reporter_for_writer = reporter.clone();
+        let secrets_for_writer = secret_values.clone();
+        let mut writer = tokio::spawn(async move {
+            capture_advisor_stream(&mut rx, reporter_for_writer, secrets_for_writer).await
+        });
+
+        let timeout = Duration::from_secs(req.reviewer.timeout_seconds.max(1));
+        let run = async {
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| FactoryError::user(format!("advisory execution failed: {e}")))?;
+            let _ = (&mut stdout_reader).await;
+            let _ = (&mut stderr_reader).await;
+            let captured = (&mut writer)
+                .await
+                .map_err(|e| FactoryError::user(format!("advisory log capture failed: {e}")))??;
+            Ok::<_, FactoryError>((status, captured))
+        };
+        match tokio::time::timeout(timeout, run).await {
+            Ok(Ok((status, output))) => Ok(ExecutionOutcome {
+                success: status.success(),
+                timed_out: false,
+                exit_code: status.code(),
+                output,
+                session_id: None,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_elapsed) => {
+                group.terminate();
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                let drain = async {
+                    let _ = (&mut stdout_reader).await;
+                    let _ = (&mut stderr_reader).await;
+                    (&mut writer).await
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+                Ok(ExecutionOutcome {
+                    success: false,
+                    timed_out: true,
+                    exit_code: None,
+                    output: format!(
+                        "advisory review timed out after {}s; process group terminated",
+                        req.reviewer.timeout_seconds
+                    ),
+                    session_id: None,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,6 +1166,45 @@ async fn capture_stream(
     }
 }
 
+const ADVISOR_OUTPUT_MAX_BYTES: usize = 512 * 1024;
+
+fn append_bounded(out: &mut Vec<u8>, bytes: &[u8], max: usize) {
+    if out.len() >= max || bytes.is_empty() {
+        return;
+    }
+    let take = (max - out.len()).min(bytes.len());
+    out.extend_from_slice(&bytes[..take]);
+}
+
+/// Capture the full redacted Advisor output (bounded) while forwarding it to
+/// the task log. Unlike the implementation preview this preserves complete
+/// structured responses for parsing.
+async fn capture_advisor_stream(
+    rx: &mut tokio::sync::mpsc::Receiver<(StreamKind, Vec<u8>)>,
+    reporter: Option<Arc<LogReporter>>,
+    secrets: Vec<String>,
+) -> Result<String> {
+    let mut redactor = StreamRedactor::new(secrets.iter().map(String::as_str));
+    let mut collected = Vec::new();
+    while let Some((stream, bytes)) = rx.recv().await {
+        if let Some(log) = &reporter {
+            log.stream(LogKind::GenericOutput, Some(stream.as_str()), &bytes)
+                .await?;
+        }
+        let redacted = redactor.push(&bytes);
+        append_bounded(&mut collected, &redacted, ADVISOR_OUTPUT_MAX_BYTES);
+    }
+    let rest = redactor.finish();
+    append_bounded(&mut collected, &rest, ADVISOR_OUTPUT_MAX_BYTES);
+    if let Some(log) = &reporter {
+        log.finish_stream(LogKind::GenericOutput, Some("stdout"))
+            .await?;
+        log.finish_stream(LogKind::GenericOutput, Some("stderr"))
+            .await?;
+    }
+    Ok(String::from_utf8_lossy(&collected).into_owned())
+}
+
 /// Incrementally forward one child output stream into the capture channel.
 fn spawn_stream_reader<R>(
     reader: Option<R>,
@@ -917,6 +1263,7 @@ mod tests {
             }),
             executors: Default::default(),
             validation: Default::default(),
+            advisor: None,
             permissions: Some(PermissionSection {
                 allow: vec!["file_write".into(), "git_read".into()],
             }),

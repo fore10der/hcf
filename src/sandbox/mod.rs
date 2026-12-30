@@ -15,9 +15,9 @@ mod macos;
 mod linux;
 
 #[cfg(target_os = "macos")]
-pub use macos::{prepare, sandbox_profile, unavailable_message};
+pub use macos::{prepare, prepare_read_only, sandbox_profile, unavailable_message};
 #[cfg(target_os = "linux")]
-pub use linux::{prepare, unavailable_message};
+pub use linux::{prepare, prepare_read_only, unavailable_message};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported {
@@ -39,10 +39,22 @@ mod unsupported {
             message: unavailable_message(),
         })
     }
+
+    pub fn prepare_read_only(
+        _permissions: &PermissionSection,
+        _worktree: &Path,
+        _scratch: &Path,
+        _command: &str,
+        _skip_probe: bool,
+    ) -> Result<SandboxLaunch> {
+        Err(FactoryError::SandboxUnavailable {
+            message: unavailable_message(),
+        })
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub use unsupported::{prepare, unavailable_message};
+pub use unsupported::{prepare, prepare_read_only, unavailable_message};
 
 /// Permission decisions derived once from the shared effective configuration.
 ///

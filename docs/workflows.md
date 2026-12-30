@@ -203,3 +203,17 @@ git status --short          # note your dirty state; it stays untouched
    retain diagnostics and available workspace evidence. Permission-related
    output alone never causes an `ERROR` outcome; denied-operation handling is
    determined by the executor exit status and validation.
+
+7. With an optional `[advisor]` section (see
+   [project-setup.md](project-setup.md#optional-advisor-review)), a valid
+   candidate is reviewed read-only after validation and before commit.
+   Zero findings approves immediately; blockers trigger an ordinary repair
+   attempt within the existing implementation attempt budget and a fresh
+   verification round within `max_rounds`. If blockers remain when a budget
+   is exhausted, `strict = false` finalizes with visible unresolved warnings
+   while `strict = true` fails `EXHAUSTED` at the advisory stage with the
+   worktree preserved. Advisor timeout, process/isolation failure or malformed
+   output fails `ERROR` immediately with no commit or automatic retry.
+   `factory task retry` starts a new advisory run with fresh budgets while
+   preserving prior run history; pause/resume keeps the same run, completed
+   decisions and budgets.

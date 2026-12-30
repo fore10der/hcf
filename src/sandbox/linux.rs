@@ -32,13 +32,45 @@ pub fn prepare(
     command: &str,
     skip_probe: bool,
 ) -> Result<SandboxLaunch> {
+    prepare_inner(permissions, worktree, command, skip_probe, None)
+}
+
+/// Prepare a read-only Advisor launch with a writable isolated scratch
+/// directory. Fails closed when Bubblewrap + seccomp enforcement is
+/// unavailable.
+pub fn prepare_read_only(
+    permissions: &PermissionSection,
+    worktree: &Path,
+    scratch: &Path,
+    command: &str,
+    skip_probe: bool,
+) -> Result<SandboxLaunch> {
+    std::fs::create_dir_all(scratch).map_err(|e| {
+        sandbox_err(format!(
+            "cannot create isolated advisor scratch directory {}: {e}",
+            scratch.display()
+        ))
+    })?;
+    prepare_inner(permissions, worktree, command, skip_probe, Some(scratch))
+}
+
+fn prepare_inner(
+    permissions: &PermissionSection,
+    worktree: &Path,
+    command: &str,
+    skip_probe: bool,
+    read_only_scratch: Option<&Path>,
+) -> Result<SandboxLaunch> {
     if !sandbox_env_enabled() {
         return Err(sandbox_err(
             "FACTORY_SANDBOX=0 disables the mandatory Bubblewrap + seccomp sandbox; unset FACTORY_SANDBOX or set it to 1 to execute tasks",
         ));
     }
     let bwrap = find_bwrap()?;
-    let policy = SandboxPolicy::from_permissions(permissions);
+    let mut policy = SandboxPolicy::from_permissions(permissions);
+    if read_only_scratch.is_some() {
+        policy.file_write = false;
+    }
     if !skip_probe {
         verify_bwrap(&bwrap, &policy)?;
     }
@@ -55,6 +87,13 @@ pub fn prepare(
         launch.push_arg("--ro-bind");
         launch.push_arg("/");
         launch.push_arg("/");
+    }
+    if let Some(scratch) = read_only_scratch {
+        // Overlay the isolated Factory-owned scratch directory on the
+        // read-only root so only this location is writable.
+        launch.push_arg("--bind");
+        launch.push_arg(scratch.as_os_str().to_os_string());
+        launch.push_arg(scratch.as_os_str().to_os_string());
     }
     // Provide standard device nodes inside the sandbox regardless of the
     // bind flags applied to the root filesystem.

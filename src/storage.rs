@@ -162,6 +162,161 @@ pub struct NewAttempt {
     pub error_detail: Option<String>,
 }
 
+/// Durable Advisor review run identity and effective policy snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorRun {
+    pub id: i64,
+    pub run_uid: String,
+    pub task_id: String,
+    pub run_number: u32,
+    pub status: String,
+    pub reviewer_alias: Option<String>,
+    pub policy_json: String,
+    pub max_rounds: u32,
+    pub strict: bool,
+    pub exhaustion_cause: Option<String>,
+    pub spec_identity: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// One original blocking finding with a stable per-run identifier.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorFinding {
+    pub id: i64,
+    pub run_id: i64,
+    pub finding_key: String,
+    pub origin: String,
+    pub basis: Option<String>,
+    pub statement: String,
+    pub requirement: String,
+    pub evidence: String,
+    pub location: Option<String>,
+    pub consequence: String,
+    pub expected: String,
+    pub causal_evidence: Option<String>,
+    pub discovered_round: u32,
+    pub discovered_attempt: u32,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// One reasoned decision for an open finding in a verification round.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorDecision {
+    pub id: i64,
+    pub run_id: i64,
+    pub finding_key: String,
+    pub round_number: u32,
+    pub decision: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+/// One durable Advisor invocation record (completed, error or interrupted).
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorReview {
+    pub id: i64,
+    pub run_id: i64,
+    pub round_number: u32,
+    pub mode: String,
+    pub attempt_number: u32,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub verdict: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_detail: Option<String>,
+    pub candidate_identity: String,
+    pub spec_identity: String,
+    pub validation_json: Option<String>,
+    pub context_json: Option<String>,
+    pub response_json: Option<String>,
+    pub repair_context_json: Option<String>,
+}
+
+/// Input to start one attempt at an Advisor invocation.
+#[derive(Debug, Clone)]
+pub struct NewAdvisorReviewStart {
+    pub run_id: i64,
+    pub round_number: u32,
+    pub mode: String,
+    pub attempt_number: u32,
+    pub started_at: String,
+    pub candidate_identity: String,
+    pub spec_identity: String,
+    pub validation_json: Option<String>,
+    pub context_json: Option<String>,
+    pub repair_context_json: Option<String>,
+}
+
+/// New original finding statement to persist.
+#[derive(Debug, Clone)]
+pub struct NewAdvisorFinding {
+    pub finding_key: String,
+    pub origin: String,
+    pub basis: Option<String>,
+    pub statement: String,
+    pub requirement: String,
+    pub evidence: String,
+    pub location: Option<String>,
+    pub consequence: String,
+    pub expected: String,
+    pub causal_evidence: Option<String>,
+    pub discovered_round: u32,
+    pub discovered_attempt: u32,
+}
+
+/// New reasoned decision to persist for one open finding.
+#[derive(Debug, Clone)]
+pub struct NewAdvisorDecision {
+    pub finding_key: String,
+    pub round_number: u32,
+    pub decision: String,
+    pub reason: String,
+}
+
+/// Atomic completion payload for one valid Advisor review round.
+#[derive(Debug, Clone)]
+pub struct AdvisorReviewCompletion {
+    pub run_id: i64,
+    pub review_id: i64,
+    pub verdict: String,
+    pub finished_at: String,
+    pub response_json: Option<String>,
+    pub findings: Vec<NewAdvisorFinding>,
+    pub decisions: Vec<NewAdvisorDecision>,
+    pub resolved_finding_keys: Vec<String>,
+    pub run_status: String,
+    pub exhaustion_cause: Option<String>,
+    pub run_finished_at: Option<String>,
+}
+
+/// Display summary of one Advisor run.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorUnresolved {
+    pub id: String,
+    pub statement: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvisorSummary {
+    pub run_uid: String,
+    pub run_number: u32,
+    pub status: String,
+    pub reviewer: Option<String>,
+    pub used_rounds: u32,
+    pub allowed_rounds: u32,
+    pub max_rounds: u32,
+    pub strict: bool,
+    pub exhaustion_cause: Option<String>,
+    pub error_detail: Option<String>,
+    pub unresolved: Vec<AdvisorUnresolved>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct TaskEvent {
     pub task_id: String,
@@ -325,7 +480,80 @@ const MIGRATION_V7: &str = r#"
 ALTER TABLE tasks ADD COLUMN executor_alias TEXT;
 "#;
 
-const SCHEMA_VERSION: i64 = 7;
+const MIGRATION_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS advisor_runs (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_uid           TEXT NOT NULL UNIQUE,
+    task_id           TEXT NOT NULL REFERENCES tasks(id),
+    run_number        INTEGER NOT NULL,
+    status            TEXT NOT NULL,
+    reviewer_alias    TEXT,
+    policy_json       TEXT NOT NULL,
+    max_rounds        INTEGER NOT NULL DEFAULT 0,
+    strict            INTEGER NOT NULL DEFAULT 0,
+    exhaustion_cause  TEXT,
+    spec_identity     TEXT NOT NULL DEFAULT '',
+    started_at        TEXT NOT NULL,
+    finished_at       TEXT,
+    UNIQUE(task_id, run_number)
+);
+CREATE INDEX IF NOT EXISTS idx_advisor_runs_task ON advisor_runs(task_id);
+CREATE TABLE IF NOT EXISTS advisor_reviews (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id              INTEGER NOT NULL REFERENCES advisor_runs(id),
+    round_number        INTEGER NOT NULL,
+    mode                TEXT NOT NULL,
+    attempt_number      INTEGER NOT NULL,
+    started_at          TEXT NOT NULL,
+    finished_at         TEXT,
+    status              TEXT NOT NULL,
+    verdict             TEXT,
+    error_kind          TEXT,
+    error_detail        TEXT,
+    candidate_identity  TEXT NOT NULL DEFAULT '',
+    spec_identity       TEXT NOT NULL DEFAULT '',
+    validation_json     TEXT,
+    context_json        TEXT,
+    response_json       TEXT,
+    repair_context_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_reviews_completed
+    ON advisor_reviews(run_id, round_number) WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_advisor_reviews_run ON advisor_reviews(run_id);
+CREATE TABLE IF NOT EXISTS advisor_findings (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            INTEGER NOT NULL REFERENCES advisor_runs(id),
+    finding_key       TEXT NOT NULL,
+    origin            TEXT NOT NULL,
+    basis             TEXT,
+    statement         TEXT NOT NULL,
+    requirement       TEXT NOT NULL,
+    evidence          TEXT NOT NULL,
+    location          TEXT,
+    consequence       TEXT NOT NULL,
+    expected          TEXT NOT NULL,
+    causal_evidence   TEXT,
+    discovered_round  INTEGER NOT NULL,
+    discovered_attempt INTEGER NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'open',
+    created_at        TEXT NOT NULL,
+    UNIQUE(run_id, finding_key)
+);
+CREATE INDEX IF NOT EXISTS idx_advisor_findings_run ON advisor_findings(run_id);
+CREATE TABLE IF NOT EXISTS advisor_decisions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        INTEGER NOT NULL REFERENCES advisor_runs(id),
+    finding_key   TEXT NOT NULL,
+    round_number  INTEGER NOT NULL,
+    decision      TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE(run_id, finding_key, round_number)
+);
+CREATE INDEX IF NOT EXISTS idx_advisor_decisions_run ON advisor_decisions(run_id);
+"#;
+
+const SCHEMA_VERSION: i64 = 8;
 
 /// Every column needed to construct a [`TaskRecord`].
 const TASK_COLUMNS: &str = "id, project_id, title, specification, state, submitted_at, started_at, \
@@ -771,6 +999,21 @@ impl Store {
             tx.commit().await?;
             tracing::info!("migrated schema {version} -> 7");
             version = 7;
+        }
+        if version < 8 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for stmt in MIGRATION_V8.split(';') {
+                if !stmt.trim().is_empty() {
+                    sqlx::query(stmt).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+                .bind(8_i64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!("migrated schema {version} -> 8");
+            version = 8;
         }
         let _ = version;
         Ok(())
@@ -1807,6 +2050,28 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM advisor_decisions WHERE run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM advisor_findings WHERE run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM advisor_reviews WHERE run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM advisor_runs WHERE task_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let deleted = sqlx::query("DELETE FROM tasks WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -2153,6 +2418,7 @@ impl Store {
                     None,
                 )
                 .await?;
+            self.mark_interrupted_advisor_reviews(&rec.id).await?;
             if outcome == FinalizationOutcome::Committed {
                 if let Some(mut t) = self.get_task(&rec.id).await? {
                     if t.state == TaskState::Terminal
@@ -2458,6 +2724,507 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(AttemptRow::into_record).collect())
+    }
+
+    // ----- Advisor review records -----
+
+    /// Run number for the task's current manual-retry cycle. Pause/resume
+    /// keeps the same run; each manual retry starts a fresh run.
+    pub async fn advisor_run_number(&self, task_id: &str) -> Result<u32> {
+        let retries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'manual_retry'",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(retries.max(0) as u32 + 1)
+    }
+
+    /// Fetch or create the Advisor run for one task retry cycle. Existing
+    /// runs keep their recorded identity and policy snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_or_create_advisor_run(
+        &self,
+        task_id: &str,
+        run_number: u32,
+        status: &str,
+        reviewer_alias: Option<&str>,
+        policy_json: &str,
+        max_rounds: u32,
+        strict: bool,
+        spec_identity: &str,
+    ) -> Result<AdvisorRun> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query_as::<_, AdvisorRunRow>(
+            "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                    max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
+             FROM advisor_runs WHERE task_id = ? AND run_number = ?",
+        )
+        .bind(task_id)
+        .bind(run_number as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            tx.commit().await?;
+            return Ok(row.into_record());
+        }
+        let run_uid = format!("{task_id}#run-{run_number}");
+        let started_at = now_iso();
+        sqlx::query(
+            "INSERT INTO advisor_runs
+                (run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                 max_rounds, strict, spec_identity, started_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run_uid)
+        .bind(task_id)
+        .bind(run_number as i64)
+        .bind(status)
+        .bind(reviewer_alias)
+        .bind(policy_json)
+        .bind(max_rounds as i64)
+        .bind(if strict { 1_i64 } else { 0_i64 })
+        .bind(spec_identity)
+        .bind(&started_at)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query_as::<_, AdvisorRunRow>(
+            "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                    max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
+             FROM advisor_runs WHERE task_id = ? AND run_number = ?",
+        )
+        .bind(task_id)
+        .bind(run_number as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.into_record())
+    }
+
+    pub async fn advisor_run_for_task(
+        &self,
+        task_id: &str,
+        run_number: u32,
+    ) -> Result<Option<AdvisorRun>> {
+        let row = sqlx::query_as::<_, AdvisorRunRow>(
+            "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                    max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
+             FROM advisor_runs WHERE task_id = ? AND run_number = ?",
+        )
+        .bind(task_id)
+        .bind(run_number as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(AdvisorRunRow::into_record))
+    }
+
+    /// Record the start of one Advisor invocation only while the current
+    /// execution owns the task.
+    pub async fn start_advisor_review(
+        &self,
+        expected_generation: i64,
+        task_id: &str,
+        start: &NewAdvisorReviewStart,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owned: Option<i64> = sqlx::query_scalar(
+            "SELECT claim_generation FROM tasks
+             WHERE id = ? AND claim_generation = ?
+               AND state IN ('running', 'validating')",
+        )
+        .bind(task_id)
+        .bind(expected_generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO advisor_reviews
+                (run_id, round_number, mode, attempt_number, started_at, status,
+                 candidate_identity, spec_identity, validation_json, context_json,
+                 repair_context_json)
+             VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?)",
+        )
+        .bind(start.run_id)
+        .bind(start.round_number as i64)
+        .bind(&start.mode)
+        .bind(start.attempt_number as i64)
+        .bind(&start.started_at)
+        .bind(&start.candidate_identity)
+        .bind(&start.spec_identity)
+        .bind(&start.validation_json)
+        .bind(&start.context_json)
+        .bind(&start.repair_context_json)
+        .execute(&mut *tx)
+        .await?;
+        let id = inserted.last_insert_rowid();
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// Atomically publish one valid completed review: review row, new
+    /// findings, decisions, resolved statuses and run state are committed
+    /// only while the current execution still owns the task.
+    pub async fn complete_advisor_review(
+        &self,
+        expected_generation: i64,
+        task_id: &str,
+        completion: &AdvisorReviewCompletion,
+    ) -> Result<bool> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owned: Option<i64> = sqlx::query_scalar(
+            "SELECT claim_generation FROM tasks
+             WHERE id = ? AND claim_generation = ?
+               AND state IN ('running', 'validating')",
+        )
+        .bind(task_id)
+        .bind(expected_generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE advisor_reviews
+             SET status = 'completed', verdict = ?, finished_at = ?, response_json = ?
+             WHERE id = ? AND status = 'started'",
+        )
+        .bind(&completion.verdict)
+        .bind(&completion.finished_at)
+        .bind(&completion.response_json)
+        .bind(completion.review_id)
+        .execute(&mut *tx)
+        .await?;
+        for finding in &completion.findings {
+            sqlx::query(
+                "INSERT INTO advisor_findings
+                    (run_id, finding_key, origin, basis, statement, requirement, evidence,
+                     location, consequence, expected, causal_evidence, discovered_round,
+                     discovered_attempt, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            )
+            .bind(completion.run_id)
+            .bind(&finding.finding_key)
+            .bind(&finding.origin)
+            .bind(&finding.basis)
+            .bind(&finding.statement)
+            .bind(&finding.requirement)
+            .bind(&finding.evidence)
+            .bind(&finding.location)
+            .bind(&finding.consequence)
+            .bind(&finding.expected)
+            .bind(&finding.causal_evidence)
+            .bind(finding.discovered_round as i64)
+            .bind(finding.discovered_attempt as i64)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for decision in &completion.decisions {
+            sqlx::query(
+                "INSERT INTO advisor_decisions
+                    (run_id, finding_key, round_number, decision, reason, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(completion.run_id)
+            .bind(&decision.finding_key)
+            .bind(decision.round_number as i64)
+            .bind(&decision.decision)
+            .bind(&decision.reason)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for key in &completion.resolved_finding_keys {
+            sqlx::query(
+                "UPDATE advisor_findings SET status = 'resolved'
+                 WHERE run_id = ? AND finding_key = ?",
+            )
+            .bind(completion.run_id)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE advisor_runs
+             SET status = ?, exhaustion_cause = ?,
+                 finished_at = COALESCE(?, finished_at)
+             WHERE id = ?",
+        )
+        .bind(&completion.run_status)
+        .bind(&completion.exhaustion_cause)
+        .bind(&completion.run_finished_at)
+        .bind(completion.run_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Record a non-interruption Advisor invocation error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_advisor_review_error(
+        &self,
+        expected_generation: i64,
+        task_id: &str,
+        run_id: i64,
+        review_id: i64,
+        finished_at: &str,
+        error_kind: &str,
+        error_detail: &str,
+        response_json: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owned: Option<i64> = sqlx::query_scalar(
+            "SELECT claim_generation FROM tasks
+             WHERE id = ? AND claim_generation = ?
+               AND state IN ('running', 'validating')",
+        )
+        .bind(task_id)
+        .bind(expected_generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE advisor_reviews
+             SET status = 'error', finished_at = ?, error_kind = ?, error_detail = ?,
+                 response_json = ?
+             WHERE id = ? AND status = 'started'",
+        )
+        .bind(finished_at)
+        .bind(error_kind)
+        .bind(error_detail)
+        .bind(response_json)
+        .bind(review_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE advisor_runs SET status = 'ERROR', finished_at = ? WHERE id = ?",
+        )
+        .bind(finished_at)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Record an interrupted invocation separately without publishing any
+    /// decision or consuming a completed review round.
+    pub async fn record_advisor_review_interrupted(
+        &self,
+        review_id: i64,
+        expected_generation: i64,
+        detail: &str,
+    ) -> Result<bool> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE advisor_reviews
+             SET status = 'interrupted', finished_at = ?, error_kind = 'interrupted',
+                 error_detail = ?
+             WHERE id = ? AND status = 'started'
+               AND run_id IN (
+                   SELECT r.id FROM advisor_runs r
+                   JOIN tasks t ON t.id = r.task_id
+                   WHERE t.claim_generation = ?
+                     AND t.state IN ('paused', 'discarding', 'running', 'validating')
+               )",
+        )
+        .bind(&at)
+        .bind(detail)
+        .bind(review_id)
+        .bind(expected_generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Mark any in-flight Advisor invocation as interrupted during worker
+    /// restart reconciliation.
+    pub async fn mark_interrupted_advisor_reviews(&self, task_id: &str) -> Result<()> {
+        let at = now_iso();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE advisor_reviews
+             SET status = 'interrupted', finished_at = ?, error_kind = 'worker_interrupted',
+                 error_detail = 'worker interrupted during advisory review'
+             WHERE status = 'started'
+               AND run_id IN (SELECT id FROM advisor_runs WHERE task_id = ?)",
+        )
+        .bind(&at)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE advisor_runs SET status = 'INTERRUPTED', finished_at = ?
+             WHERE task_id = ? AND status = 'IN_PROGRESS'",
+        )
+        .bind(&at)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn advisor_completed_round_count(&self, run_id: i64) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM advisor_reviews WHERE run_id = ? AND status = 'completed'",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn advisor_review_count(&self, run_id: i64) -> Result<u32> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM advisor_reviews WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn advisor_findings(&self, run_id: i64) -> Result<Vec<AdvisorFinding>> {
+        let rows = sqlx::query_as::<_, AdvisorFindingRow>(
+            "SELECT id, run_id, finding_key, origin, basis, statement, requirement,
+                    evidence, location, consequence, expected, causal_evidence,
+                    discovered_round, discovered_attempt, status, created_at
+             FROM advisor_findings WHERE run_id = ? ORDER BY id",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(AdvisorFindingRow::into_record).collect())
+    }
+
+    pub async fn advisor_decisions(&self, run_id: i64) -> Result<Vec<AdvisorDecision>> {
+        let rows = sqlx::query_as::<_, AdvisorDecisionRow>(
+            "SELECT id, run_id, finding_key, round_number, decision, reason, created_at
+             FROM advisor_decisions WHERE run_id = ? ORDER BY id",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(AdvisorDecisionRow::into_record)
+            .collect())
+    }
+
+    pub async fn advisor_reviews(&self, run_id: i64) -> Result<Vec<AdvisorReview>> {
+        let rows = sqlx::query_as::<_, AdvisorReviewRow>(
+            "SELECT id, run_id, round_number, mode, attempt_number, started_at, finished_at,
+                    status, verdict, error_kind, error_detail, candidate_identity,
+                    spec_identity, validation_json, context_json, response_json,
+                    repair_context_json
+             FROM advisor_reviews WHERE run_id = ? ORDER BY id",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(AdvisorReviewRow::into_record).collect())
+    }
+
+    pub async fn advisor_latest_completed_review(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<AdvisorReview>> {
+        let row = sqlx::query_as::<_, AdvisorReviewRow>(
+            "SELECT id, run_id, round_number, mode, attempt_number, started_at, finished_at,
+                    status, verdict, error_kind, error_detail, candidate_identity,
+                    spec_identity, validation_json, context_json, response_json,
+                    repair_context_json
+             FROM advisor_reviews
+             WHERE run_id = ? AND status = 'completed'
+             ORDER BY round_number DESC, id DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(AdvisorReviewRow::into_record))
+    }
+
+    /// Display summaries for every Advisor run of a task, oldest first.
+    /// Tasks without review records return an empty vector (no invented
+    /// reviews for historical tasks).
+    pub async fn advisor_summaries(&self, task_id: &str) -> Result<Vec<AdvisorSummary>> {
+        let runs = sqlx::query_as::<_, AdvisorRunRow>(
+            "SELECT id, run_uid, task_id, run_number, status, reviewer_alias, policy_json,
+                    max_rounds, strict, exhaustion_cause, spec_identity, started_at, finished_at
+             FROM advisor_runs WHERE task_id = ? ORDER BY run_number",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for run in runs {
+            let run = run.into_record();
+            let used_rounds = self.advisor_completed_round_count(run.id).await?;
+            let error_detail: Option<String> = sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT error_detail FROM advisor_reviews
+                 WHERE run_id = ? AND status = 'error' ORDER BY id DESC LIMIT 1",
+            )
+            .bind(run.id)
+            .fetch_optional(&self.pool)
+            .await?
+            .and_then(|(detail,)| detail);
+            let findings = self.advisor_findings(run.id).await?;
+            let mut unresolved = Vec::new();
+            for finding in findings.into_iter().filter(|f| f.status == "open") {
+                let reason: Option<String> = sqlx::query_scalar(
+                    "SELECT reason FROM advisor_decisions
+                     WHERE run_id = ? AND finding_key = ?
+                     ORDER BY round_number DESC, id DESC LIMIT 1",
+                )
+                .bind(run.id)
+                .bind(&finding.finding_key)
+                .fetch_optional(&self.pool)
+                .await?;
+                let fallback_reason = format!(
+                    "unresolved {} blocker from round {}",
+                    finding.origin, finding.discovered_round
+                );
+                let reason = reason.unwrap_or(fallback_reason);
+                let id = finding.finding_key.clone();
+                let statement = finding.statement;
+                unresolved.push(AdvisorUnresolved {
+                    id,
+                    statement,
+                    reason,
+                });
+            }
+            out.push(AdvisorSummary {
+                run_uid: run.run_uid,
+                run_number: run.run_number,
+                status: run.status,
+                reviewer: run.reviewer_alias,
+                used_rounds,
+                allowed_rounds: run.max_rounds,
+                max_rounds: run.max_rounds,
+                strict: run.strict,
+                exhaustion_cause: run.exhaustion_cause,
+                error_detail,
+                unresolved,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn advisor_summary(&self, task_id: &str) -> Result<Option<AdvisorSummary>> {
+        Ok(self.advisor_summaries(task_id).await?.pop())
     }
 
     // ----- structured task logs -----
@@ -3162,6 +3929,156 @@ impl LogEventRow {
             stream: self.stream,
             payload,
         })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AdvisorRunRow {
+    id: i64,
+    run_uid: String,
+    task_id: String,
+    run_number: i64,
+    status: String,
+    reviewer_alias: Option<String>,
+    policy_json: String,
+    max_rounds: i64,
+    strict: i64,
+    exhaustion_cause: Option<String>,
+    spec_identity: String,
+    started_at: String,
+    finished_at: Option<String>,
+}
+
+impl AdvisorRunRow {
+    fn into_record(self) -> AdvisorRun {
+        AdvisorRun {
+            id: self.id,
+            run_uid: self.run_uid,
+            task_id: self.task_id,
+            run_number: self.run_number.max(0) as u32,
+            status: self.status,
+            reviewer_alias: self.reviewer_alias,
+            policy_json: self.policy_json,
+            max_rounds: self.max_rounds.max(0) as u32,
+            strict: self.strict != 0,
+            exhaustion_cause: self.exhaustion_cause,
+            spec_identity: self.spec_identity,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AdvisorFindingRow {
+    id: i64,
+    run_id: i64,
+    finding_key: String,
+    origin: String,
+    basis: Option<String>,
+    statement: String,
+    requirement: String,
+    evidence: String,
+    location: Option<String>,
+    consequence: String,
+    expected: String,
+    causal_evidence: Option<String>,
+    discovered_round: i64,
+    discovered_attempt: i64,
+    status: String,
+    created_at: String,
+}
+
+impl AdvisorFindingRow {
+    fn into_record(self) -> AdvisorFinding {
+        AdvisorFinding {
+            id: self.id,
+            run_id: self.run_id,
+            finding_key: self.finding_key,
+            origin: self.origin,
+            basis: self.basis,
+            statement: self.statement,
+            requirement: self.requirement,
+            evidence: self.evidence,
+            location: self.location,
+            consequence: self.consequence,
+            expected: self.expected,
+            causal_evidence: self.causal_evidence,
+            discovered_round: self.discovered_round.max(0) as u32,
+            discovered_attempt: self.discovered_attempt.max(0) as u32,
+            status: self.status,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AdvisorDecisionRow {
+    id: i64,
+    run_id: i64,
+    finding_key: String,
+    round_number: i64,
+    decision: String,
+    reason: String,
+    created_at: String,
+}
+
+impl AdvisorDecisionRow {
+    fn into_record(self) -> AdvisorDecision {
+        AdvisorDecision {
+            id: self.id,
+            run_id: self.run_id,
+            finding_key: self.finding_key,
+            round_number: self.round_number.max(0) as u32,
+            decision: self.decision,
+            reason: self.reason,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AdvisorReviewRow {
+    id: i64,
+    run_id: i64,
+    round_number: i64,
+    mode: String,
+    attempt_number: i64,
+    started_at: String,
+    finished_at: Option<String>,
+    status: String,
+    verdict: Option<String>,
+    error_kind: Option<String>,
+    error_detail: Option<String>,
+    candidate_identity: String,
+    spec_identity: String,
+    validation_json: Option<String>,
+    context_json: Option<String>,
+    response_json: Option<String>,
+    repair_context_json: Option<String>,
+}
+
+impl AdvisorReviewRow {
+    fn into_record(self) -> AdvisorReview {
+        AdvisorReview {
+            id: self.id,
+            run_id: self.run_id,
+            round_number: self.round_number.max(0) as u32,
+            mode: self.mode,
+            attempt_number: self.attempt_number.max(0) as u32,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            status: self.status,
+            verdict: self.verdict,
+            error_kind: self.error_kind,
+            error_detail: self.error_detail,
+            candidate_identity: self.candidate_identity,
+            spec_identity: self.spec_identity,
+            validation_json: self.validation_json,
+            context_json: self.context_json,
+            response_json: self.response_json,
+            repair_context_json: self.repair_context_json,
+        }
     }
 }
 
